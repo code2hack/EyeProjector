@@ -97,7 +97,7 @@ object Wire {
     const val SCRCPY_VERSION = "5.0.1"
     const val H264 = 0x68323634
     const val MAX_PAYLOAD = 1024 * 1024
-    const val GEOMETRY = 0
+    const val GEOMETRY = 0 // Stamp is the receiver power revision applied to this decoder epoch.
     const val VIDEO = 1
     // Channel 2 (forwarded audio) is retired.
     const val TAP = 3

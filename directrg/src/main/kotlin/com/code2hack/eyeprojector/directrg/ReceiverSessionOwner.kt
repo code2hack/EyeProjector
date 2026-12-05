@@ -149,9 +149,16 @@ internal class ReceiverSessionOwner(
     fun powerChanged(interactive: Boolean) {
         if (closed || androidInteractive == interactive) return
         androidInteractive = interactive
-        if (!interactive) displayed = false
+        if (!interactive) {
+            displayed = false
+            windowGeneration.incrementAndGet()
+        }
         advanceInputRevision()
         session?.power(interactive)
+        if (!interactive) {
+            try { output?.invalidate() }
+            catch (_: Exception) { failOutput(); return }
+        }
         publish()
     }
     fun snapshot() = Snapshot(session, attachment.epoch, peer, requested,
@@ -201,7 +208,9 @@ internal class ReceiverSessionOwner(
             // then has a newer NONE even if this selected fact waits before application.
             val sourceRevision = usabilityRevision.incrementAndGet()
             // Direct projection has the same window authority even without an activation demand.
-            val shown = androidInteractive && session != null && (d == null || attachment.epoch == d.ownerEpoch) && uiUsable && (localPanel || currentDisplayed)
+            val current = session
+            val shown = androidInteractive && current != null && (d == null || attachment.epoch == d.ownerEpoch) &&
+                uiUsable && (localPanel || currentDisplayed && current.projectedVideoReady())
             val marker = listOf(d, incarnation, attachment.epoch, windowGeneration.get(), inputRevision, listener, uiUsable, localPanel, displayed, mediaState, androidInteractive)
             if (marker != lastReport) {
                 lastReport = marker
@@ -291,7 +300,7 @@ internal class ReceiverSessionOwner(
             requested = feature?.intent() != null || feature?.directive?.desired == true
             mediaState = if (requested) "RETRYING_PEER" else if (state.phase == SessionPhase.FAILED) "PEER_FAILED" else "DISCONNECTED"
         }
-        if (session != null && mediaState == "STREAMING" && state.phase != SessionPhase.STREAMING)
+        if (session?.projectedVideoReady() == true && mediaState == "STREAMING" && state.phase != SessionPhase.STREAMING)
             client.command(SessionControl.Operation.RENDERED, state.epoch)
         if (attachment.available(state)) startProjection(state.epoch)
         if (feature != null && requested && state.detail in setOf("PAIRING_REQUIRED", "MISSING", "UNAVAILABLE", "UPDATE_REQUIRED", "AUTHORIZATION_REQUIRED", "SHELL_REQUIRED"))
@@ -300,6 +309,10 @@ internal class ReceiverSessionOwner(
     }
 
     /** Failure feedback belongs to its captured input context, just like the Function itself. */
+
+    private fun canPresent(original: ReceiverVideoOutput?, surface: Surface, generation: Long): Boolean =
+        !closed && androidInteractive && !currentDisplayed && output === original && window === surface &&
+            windowGeneration.get() == generation && mediaState == "STREAMING" && session?.projectedVideoReady() == true
 
     private fun startProjection(epoch: String) {
         requested = false; mediaState = "CONNECTING"; displayed = false
@@ -319,7 +332,7 @@ internal class ReceiverSessionOwner(
                 } catch (_: Throwable) { null }
                 deliver {
                     if (receipt == null) {
-                        if (!closed && !currentDisplayed && output === nextOutput && window === surface && windowGeneration.get() == generation && mediaState == "STREAMING") {
+                        if (canPresent(nextOutput, surface, generation)) {
                             displayedGeneration = generation; displayed = true; session?.presentation(true); publish()
                         }
                     } else {
@@ -327,7 +340,7 @@ internal class ReceiverSessionOwner(
                         var entered = false
                         var completed = false
                         try {
-                            if (!closed && !currentDisplayed && output === nextOutput && window === surface && windowGeneration.get() == generation && mediaState == "STREAMING") {
+                            if (canPresent(nextOutput, surface, generation)) {
                                 entered = true
                                 displayedGeneration = generation; displayed = true; session?.presentation(true); publish()
                             }
@@ -352,7 +365,7 @@ internal class ReceiverSessionOwner(
             } } })
             nextOutput = video; output = video
             video.attach(window, windowGeneration.get())
-            val next = ProjectionSession(directory, video.surface, { source, value -> deliver {
+            val next = ProjectionSession(directory, video.surface, { source, value ->
                 if (!closed && session === source) {
                     mediaState = value
                     if (value == "STREAMING") {
@@ -365,7 +378,7 @@ internal class ReceiverSessionOwner(
                     }
                     publish()
                 }
-            } }, { source, _ ->
+            }, { source, _ ->
                 // Fence old queued window callbacks and publish NONE before replacement input facts.
                 windowGeneration.incrementAndGet()
                 source.presentation(false)
@@ -392,7 +405,7 @@ internal class ReceiverSessionOwner(
                         wakeIfPending()
                         publish()
                     }
-                } }, interactiveState = interactiveState)
+                } }, interactiveState = interactiveState, deliverState = deliver)
             // This source record exists even with the optional window observer disabled.
             // A synchronous camera callback can retire it before attachProjection returns.
             val originalMedia = if (cameraOwner != null) MediaOriginal(next, video) else null

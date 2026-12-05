@@ -23,6 +23,8 @@ class SurfaceDecoder(
     private val dropped: () -> Unit = {},
 ) : Closeable {
     private val running = AtomicBoolean(true)
+    private val releasing = AtomicBoolean()
+    private val inputOperations = Any()
     private val videoClock = VideoClock()
     private val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
     private val received = LinkedHashMap<Long, Long>()
@@ -160,7 +162,7 @@ class SurfaceDecoder(
             .put("presentationTargetMonoNs", presentationTargetNs)
     }
 
-    fun enqueue(packet: ScrcpyRecord.Packet, receivedAt: Long) {
+    fun enqueue(packet: ScrcpyRecord.Packet, receivedAt: Long) = synchronized(inputOperations) {
         check(running.get())
         val index = inputBuffer()
         val buffer = codec.getInputBuffer(index) ?: error("No decoder buffer")
@@ -179,14 +181,18 @@ class SurfaceDecoder(
         }
     }
 
+    /** Retire output and unblock input promptly, before the owner can release native resources. */
+    internal fun stopDecoding() { running.set(false) }
+
     override fun close() {
-        if (!running.compareAndSet(true, false)) return
+        stopDecoding()
+        if (!releasing.compareAndSet(false, true)) return
         var interrupted = false
         try {
             if (Thread.currentThread() !== outputThread) outputThread.join(1000)
         } catch (_: InterruptedException) { interrupted = true }
         finally {
-            try { runCatching { codec.stop() }; codec.release() }
+            try { synchronized(inputOperations) { runCatching { codec.stop() }; codec.release() } }
             finally {
                 synchronized(received) { received.clear(); released.clear() }
                 if (interrupted) Thread.currentThread().interrupt()

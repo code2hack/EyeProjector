@@ -1005,7 +1005,8 @@ private class Session(
 
     @Synchronized private fun send(frame: Frame): Boolean {
         check(running.get())
-        if (frame.channel == Wire.VIDEO && !videoPower.permits(producingVideoEpoch)) return false
+        if ((frame.channel == Wire.GEOMETRY || frame.channel == Wire.VIDEO) &&
+            !videoPower.permits(producingVideoEpoch)) return false
         val attempt = writes.begin(frame.channel, frame.payload.size)
         lastWriteChannel.set(frame.channel.toLong())
         var failure: Throwable? = null
@@ -1201,7 +1202,7 @@ private class Session(
                                 inputControls.geometry(record.geometry)
                                 geometry.set(record.geometry)
                             }
-                            send(Frame(Wire.GEOMETRY, payload = record.geometry.bytes()))
+                            send(Frame(Wire.GEOMETRY, videoPower.revision, record.geometry.bytes()))
                         }
                         if (source != null) runCatching { recordManagedProjection() }
                     }
