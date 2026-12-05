@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import com.code2hack.eyeprojector.directhost.activation.PhoneHidOrigin
 import com.code2hack.eyeprojector.protocol.PhoneHidPhase
 import com.code2hack.eyeprojector.protocol.PhoneHidAction
 import org.json.JSONArray
@@ -35,7 +36,7 @@ internal class PhoneHidPinRuntime(
     private val changed: () -> Unit,
     private val userControl: () -> Boolean = { true },
     private val recognizeInput: () -> Boolean = { true },
-    private val captureOriginal: () -> com.code2hack.eyeprojector.directhost.input.PhoneHidOriginal? = { null },
+    private val captureOrigin: () -> PhoneHidOrigin? = { null },
     private val selectProfile: (String?) -> Unit = controller::selectProfile,
 ) {
     private val main = Handler(Looper.getMainLooper())
@@ -78,7 +79,7 @@ internal class PhoneHidPinRuntime(
     private val deliveredAttachments = mutableSetOf<Int>()
     private data class RawOriginal(val epoch: Long, val command: Long, val key: String, val generation: Long,
         val source: Int, val collection: String, val code: Int, val down: Long, val press: Long)
-    private class Received(val original: com.code2hack.eyeprojector.directhost.input.PhoneHidOriginal?,
+    private class Received(val original: PhoneHidOrigin?,
         val discarded: Boolean, val command: Long, val key: RawOriginal)
     private val originals = java.util.concurrent.ConcurrentHashMap<RawOriginal, Received>()
 
@@ -91,15 +92,13 @@ internal class PhoneHidPinRuntime(
             json.getInt("sourceId"), json.getString("collectionKey"), json.getInt("code"), json.getLong("downTimeMs"), json.getLong("pressId"))
         val phase = PhoneHidPhase.valueOf(json.getString("phase"))
         val existing = originals[key]
-        // Retain the initial original route through its terminal; never substitute a new Session.
-        val captured = existing?.original ?: captureOriginal()
-        val discarded = captured?.discarded ?: !recognizeInput()
         val received = existing ?: if (phase == PhoneHidPhase.DOWN && json.getInt("repeatCount") == 0) {
-            val fresh = Received(captured, discarded, token, key)
+            val original = captureOrigin()
+            val fresh = Received(original, original?.current()?.not() ?: !recognizeInput(), token, key)
             originals.putIfAbsent(key, fresh) ?: fresh
         } else Received(null, true, token, key)
         if (phase != PhoneHidPhase.DOWN || token != command || epoch != bindingEpoch) originals.remove(key, received)
-        return if (discarded && !received.discarded) Received(received.original, true, received.command, key) else received
+        return received
     }
     private val args by lazy {
         val revision = app.packageManager.getPackageInfo(app.packageName, 0).lastUpdateTime.let {

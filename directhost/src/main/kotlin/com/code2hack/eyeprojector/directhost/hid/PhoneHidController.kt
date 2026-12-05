@@ -5,6 +5,7 @@ import com.code2hack.eyeprojector.directhost.activation.ActivationCause
 import com.code2hack.eyeprojector.directhost.activation.PhoneHidActivation
 import com.code2hack.eyeprojector.directhost.activation.PhoneHidCapture
 import com.code2hack.eyeprojector.directhost.activation.PhoneHidDisposition
+import com.code2hack.eyeprojector.directhost.activation.PhoneHidOrigin
 import com.code2hack.eyeprojector.protocol.PhoneHidAction
 import com.code2hack.eyeprojector.protocol.PhoneHidEdge
 import com.code2hack.eyeprojector.protocol.PhoneHidPhase
@@ -43,7 +44,7 @@ internal class PhoneHidController(
         val downTimeMs: Long, val eventTimeMs: Long, val repeatCount: Int = 0,
         val pressId: Long = downTimeMs,
         val discarded: Boolean = false,
-        val original: com.code2hack.eyeprojector.directhost.input.PhoneHidOriginal? = null,
+        val origin: PhoneHidOrigin? = null,
     )
     private data class Raw(val attachment: Int, val key: Int, val scan: Int, val down: Long, val pressId: Long = down)
     private data class RawKey(val attachment: Int, val key: Int, val scan: Int)
@@ -77,7 +78,7 @@ internal class PhoneHidController(
             learningPresses.clear()
             if (!original.action.learnsSingleOnly || gesture == PhoneHidGesture.SINGLE) {
                 selected = null
-                val control = original.event.original
+                val control = original.event.origin?.route
                 if (control == null || control.consumeUserControl()) save {
                     if (control == null || control.consumeUserControl())
                         original.bindings.assign(original.action, original.event.binding.copy(gesture = gesture))
@@ -190,8 +191,8 @@ internal class PhoneHidController(
         requestActivation(ActivationCause.HID_ATTACHMENT, source, source.capture())
     }
 
-    private fun requestActivation(cause: ActivationCause, source: PhoneHidActivation = activation, admission: PhoneHidCapture? = null) {
-        try { if (admission == null) source.request(cause) else source.request(cause, admission) } catch (_: Exception) { /* A handled press never falls back to target input. */ }
+    private fun requestActivation(cause: ActivationCause, source: PhoneHidActivation, admission: PhoneHidCapture) {
+        try { source.request(cause, admission) } catch (_: Exception) { /* A handled press never falls back to target input. */ }
     }
 
     /** A match means return false at ingress, before rebuilding possibly changed device facts. */
@@ -255,7 +256,7 @@ internal class PhoneHidController(
 
     fun accept(event: Event): Boolean {
         val raw = raw(event)
-        if (replacingProfile || event.discarded || !recognizeInput())
+        if (replacingProfile || event.discarded || event.origin?.current() == false || !recognizeInput())
             return discardRaw(raw.attachment, raw.key, raw.scan, raw.down, event.phase, raw.pressId)
         if (consumeRetired(raw.attachment, raw.key, raw.scan, raw.down, event.phase, raw.pressId)) return true
         if (consumePassed(raw.attachment, raw.key, raw.scan, raw.down, event.phase, raw.pressId)) return false
@@ -295,7 +296,7 @@ internal class PhoneHidController(
         if (superseded(raw)) return false
         val activation = this.activation // Capture the original local port before cancellation/feedback reentry.
         val target = selected.takeIf { pageVisible }
-        if (target != null && !(event.original?.consumeUserControl() ?: userControl()))
+        if (target != null && !(event.origin?.route?.consumeUserControl() ?: userControl()))
             return discardRaw(raw.attachment,raw.key,raw.scan,raw.down,event.phase,raw.pressId)
         if (target != null) {
             remember(raw, true)
@@ -315,7 +316,13 @@ internal class PhoneHidController(
             return true
         }
         val assignments = bindings.assignments(event.binding.button)
-        val qualification = activation.capture() // One original qualification, before feedback or route cancellation.
+        // Pinned input already owns its Binder-receipt authority. Android captures on this same lane.
+        val qualification = if (event.origin == null) {
+            activation.capture()
+        } else {
+            activation.capture(event.origin)
+                ?: return discardRaw(raw.attachment, raw.key, raw.scan, raw.down, event.phase, raw.pressId)
+        }
         if (qualification.disposition != PhoneHidDisposition.USABLE) {
             admitUnavailable(event, raw, key, assignments, activation, qualification)
             received(event); publish()
@@ -348,7 +355,7 @@ internal class PhoneHidController(
             retired.add(raw)
             return true
         }
-        val route = try { routes.capture(edge(press, event), qualification, event.original) } catch (_: Exception) { null }
+        val route = try { routes.capture(edge(press, event), qualification, event.origin?.route) } catch (_: Exception) { null }
         press.route = route
         constructing.remove(press)
         if (route != null) {
@@ -380,7 +387,8 @@ internal class PhoneHidController(
         val lock = assignments[PhoneHidAction.LOCK]?.gesture
         if (lock != null) {
             val recognizer = wakeGestures.getOrPut(key) {
-                PhoneHidGestureRecognizer<WakeGesture>(now, { recognizeInput() }, schedule, { gesture, original ->
+                PhoneHidGestureRecognizer<WakeGesture>(now,
+                    { recognizeInput() && it.qualification.origin?.current() != false }, schedule, { gesture, original ->
                     if (gesture == original.lock)
                         requestActivation(ActivationCause.HID_PRESS, original.activation, original.qualification)
                 }, matches = { it.candidates })

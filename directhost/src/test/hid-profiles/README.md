@@ -54,7 +54,10 @@ selection read/write failure, selected-profile reset, canceled learning callback
 original-profile queued writes. Lock/Wake checks cover the actual pinned and Android
 fallback callers, blocked keys and learning, published NONE and unestablished
 snapshots, original setup reconciliation, duplicate edges, and saved gesture and
-label compatibility. Executors are bounded and shut down after tests.
+label compatibility. Pinned regressions hold the delivery lane or main queue across
+session and activation replacement and exercise a delayed gesture, a fresh
+successor gesture and an originally idle source. Executors are bounded and shut
+down after tests.
 
 One Android fallback intent is restored from `phone_hid_bindings/android_profile`,
 or from the sole actual saved Android identity when no choice exists. Multiple
