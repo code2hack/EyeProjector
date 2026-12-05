@@ -12,26 +12,33 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /** Session transport, usability publication and Android launch are explicit host boundaries. */
-internal class PhoneNavigationBoundary : AutoCloseable, NavigationHidEntry {
+internal class PhoneNavigationBoundary(initialUsability: Boolean = true) : AutoCloseable, NavigationHidEntry {
     val size = Geometry(480, 640)
     val running = AtomicBoolean(true)
     val geometry = AtomicReference(size)
-    data class Usability(val fact: ReceiverUsability?, val retired: Boolean = false)
-    class UsabilityBoundary {
-        @Volatile var value = Usability(ReceiverUsability("owner", ReceiverIncarnation("receiver", 1), 1, 0, ReceiverUsabilityMode.PROJECTED))
-        fun snapshot() = value
-        fun acceptsPointer(original: ReceiverUsability?, point: HeadPointerState) = original?.inputRevision == point.revision
-        fun acceptsContext(regionId: String, word: Long, point: HeadPointerState, source: ReceiverUsability?) =
-            regionId == "fixture-region" && word == 1L && source == value.fact && acceptsPointer(source, point)
-        fun accepts(regionId: String, word: Long, point: HeadPointerState, source: ReceiverUsability?) =
-            point.available && acceptsContext(regionId, word, point, source)
+    private val videoPower = ProjectionVideoPower()
+    private val receiverUsability = SessionUsability(ProjectionContext("owner", "projection"))
+    private var powerRevision = 0L
+    private var usabilityRevision = 0L
+    private var streamWakeSupported = false
+    val powerEpoch get() = videoPower.epoch
+    val usability get() = receiverUsability.snapshot().fact
+    fun power(interactive: Boolean) {
+        receiveControl(Frame(Wire.RECEIVER_POWER, payload = ReceiverPower("original-stream", ++powerRevision, interactive).bytes()))
     }
-    val receiverUsability = UsabilityBoundary()
+    fun finishProducerPause() { check(videoPower.takePause()) }
+    fun publishUsability(revision: Long, projected: Boolean = true, incarnation: ReceiverIncarnation = usability!!.incarnation) {
+        val fact = ReceiverUsability("owner", incarnation, ++usabilityRevision, revision,
+            if (projected) ReceiverUsabilityMode.PROJECTED else ReceiverUsabilityMode.LOCAL_PANEL)
+        receiveControl(Frame(Wire.RECEIVER_USABILITY, payload = fact.bytes()))
+    }
+    private fun prepareHidRegionAsync() = Unit // Fixture installs an actual region before input starts.
     var component = ProjectionLaunchCommands.HOME_COMPONENT
     var launchesCount = 0
     var observations = 0
     @Volatile var beforeObservation: () -> Unit = {}
     var beforeBackMode: () -> Unit = {}
+    var beforeModeDecision: (CoordinateOperation) -> Unit = {}
     val controls = ConcurrentLinkedQueue<ByteArray>()
     val events = ConcurrentLinkedQueue<ReceiverInput>()
     val effects = ConcurrentLinkedQueue<String>()
@@ -47,8 +54,9 @@ internal class PhoneNavigationBoundary : AutoCloseable, NavigationHidEntry {
         override fun read(packageName: String) = saved[packageName].orEmpty()
         override fun write(packageName: String, positions: List<AnchorPosition>) { saved[packageName] = positions }
     })
-    private fun decision(operation: CoordinateOperation, point: Tap?): CoordinateModeResult {
+    private fun modeDecision(operation: CoordinateOperation, point: Tap?): CoordinateModeResult {
         check(!Thread.holdsLock(controlLock))
+        beforeModeDecision(operation)
         val result = when (operation) {
             CoordinateOperation.BACK -> { beforeBackMode(); anchors.dispatch(AnchorModeAction.Back) }
             CoordinateOperation.TAP -> anchors.dispatch(AnchorModeAction.Tap(AnchorPosition(point!!.x.toDouble(), point.y.toDouble())))
@@ -60,7 +68,7 @@ internal class PhoneNavigationBoundary : AutoCloseable, NavigationHidEntry {
         check(!Thread.holdsLock(controlLock))
         controls.add(it); effects.add("stock:${it[0]}")
     }.apply { geometry(size) }
-    val coordinateInput = CoordinateInputRouter(::decision, inputControls::touch, inputControls::tap, inputControls::scroll)
+    // ACTUAL_COORDINATE_ROUTER
     private fun cancelOrdinaryInput(): Boolean { coordinateInput.cancel(); return inputControls.cancel() }
     private val phoneInput = PhoneInputMerger(controlLock, SystemClock::uptimeMillis, ::scheduleInput, { size },
         coordinateInput::touch, { coordinateInput.scroll(it) }, ::phoneNavigation, { cancelOrdinaryInput() },
@@ -76,7 +84,13 @@ internal class PhoneNavigationBoundary : AutoCloseable, NavigationHidEntry {
         override fun foregroundComponent(displayId: Int): String { observations++; beforeObservation(); return component }
         override fun close() {}
     }, beforeLaunch = { cancelOrdinaryInput() })
-    init { launches.initialize(47); launches.snapshot(true) }
+    init {
+        power(true)
+        if (initialUsability) publishUsability(0, incarnation = ReceiverIncarnation("receiver", 1))
+        check(receiverUsability.prepareRegion())
+        launches.initialize(47)
+        launches.snapshot(true)
+    }
     private fun refreshModeApp() {
         modePackage = launches.currentModePackage()
         anchors.dispatch(AnchorModeAction.AppChanged(modePackage))
@@ -102,9 +116,8 @@ internal class PhoneNavigationBoundary : AutoCloseable, NavigationHidEntry {
     private var routeId = 0L
     fun hid(action: PhoneHidAction, projected: Boolean, revision: Long, stamped: Boolean = false,
         bindings: Map<PhoneHidAction, PhoneHidGesture> = emptyMap()) {
-        val fact = receiverUsability.value.fact!!.copy(inputRevision = revision,
-            mode = if (projected) ReceiverUsabilityMode.PROJECTED else ReceiverUsabilityMode.LOCAL_PANEL)
-        receiverUsability.value = Usability(fact)
+        publishUsability(revision, projected)
+        val source = receiverUsability.snapshot()
         val position = HeadPointerState(revision, ++pointerSequence, true, projected, 20f, 30f, Fit(0, 0, 480, 640), size)
         receiveControl(Frame(Wire.HEAD_POINTER, payload = position.bytes()))
         val now = SystemClock.uptimeMillis()
@@ -113,8 +126,8 @@ internal class PhoneNavigationBoundary : AutoCloseable, NavigationHidEntry {
         val route = ++routeId
         val up = edge.copy(phase = PhoneHidPhase.UP)
         if (stamped) {
-            phoneHidStampedEdge(route, edge, "fixture-region", 1)
-            phoneHidStampedEdge(route, up, "fixture-region", 1)
+            phoneHidStampedEdge(route, edge, source.regionId!!, source.word)
+            phoneHidStampedEdge(route, up, source.regionId!!, source.word)
         } else {
             phoneHidEdge(route, edge)
             phoneHidEdge(route, up)
@@ -156,7 +169,15 @@ internal class PhoneNavigationBoundary : AutoCloseable, NavigationHidEntry {
         ordinaryWork.whenTerminated { ended.countDown() }
         check(ended.await(2, TimeUnit.SECONDS)) { "Original input worker stayed active after Stop" }
     }
-    override fun close() { running.set(false); ordinaryWork.close(); timer.shutdownNow(); launches.close() }
+    override fun close() {
+        running.set(false)
+        receiverUsability.retire()
+        videoPower.retire()
+        ordinaryWork.close()
+        timer.shutdownNow()
+        launches.close()
+        receiverUsability.closeResources()
+    }
     // ACTUAL_PHONE_METHODS
 }
 internal class SessionInputReceipt(val current: () -> Boolean)

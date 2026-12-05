@@ -750,15 +750,25 @@ private class Session(
     // Back completes in this FIFO turn after PhoneInputMerger releases its emission ticket.
     // The launcher may need that ticket to finish an earlier app or Home launch.
     private var backAfterInput: (() -> Unit)? = null
-    private fun inputOperation(action: () -> Unit) = ordinaryWork.submit {
+    // Used only on ordinaryWork. Wake, telemetry and input retirement have no input epoch.
+    private var projectedInputEpoch: Long? = null
+    private fun currentProjectedInput(): Boolean {
+        return running.get() && projectedInputEpoch?.let(videoPower::permits) == true
+    }
+
+    private fun inputOperation(epoch: Long? = null, action: () -> Unit) = ordinaryWork.submit {
+        projectedInputEpoch = epoch
         try {
-            if (running.get()) {
+            if (running.get() && (epoch == null || currentProjectedInput())) {
                 action()
                 backAfterInput?.invoke()
             }
         }
         catch (error: Exception) { closeSafely(sessionFailureReason(error,control=true),error) }
-        finally { backAfterInput = null }
+        finally {
+            backAfterInput = null
+            projectedInputEpoch = null
+        }
     }
     /** Only this FIFO invokes app persistence/foreground queries, never while holding controlLock. */
     private fun modeDecision(operation: CoordinateOperation, point: Tap? = null): CoordinateModeResult {
@@ -774,7 +784,10 @@ private class Session(
         }
         return result
     }
-    private val coordinateInput=CoordinateInputRouter(::modeDecision,inputControls::touch,inputControls::tap,inputControls::scroll)
+    private val coordinateInput = CoordinateInputRouter(::modeDecision,
+        { currentProjectedInput() && inputControls.touch(it) },
+        { currentProjectedInput() && inputControls.tap(it) },
+        { currentProjectedInput() && inputControls.scroll(it) })
     private fun cancelOrdinaryInput(): Boolean { coordinateInput.cancel();return inputControls.cancel() }
     private val phoneInput = PhoneInputMerger(controlLock,SystemClock::uptimeMillis,
         ::scheduleInput,{ geometry.get() },
@@ -792,9 +805,9 @@ private class Session(
             point.projected && modeDecision(operation,point.target()).consumed && operation != CoordinateOperation.SNAPSHOT
         })
     private fun scheduleInput(deadline: Long, action: () -> Unit): () -> Unit {
-        val epoch = videoPower.epoch
+        val epoch = projectedInputEpoch ?: return {}
         val task = timer.schedule({
-            inputOperation { if (videoPower.permits(epoch)) action() }
+            projectedInputOperation(epoch, action)
         }, (deadline - SystemClock.uptimeMillis()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
         return { task.cancel(false); Unit }
     }
@@ -822,10 +835,12 @@ private class Session(
         phoneInput.invalidateForLaunch()
     }
     private fun phoneNavigation(action: Navigation, size: Geometry) {
-        if (!running.get()) return
-        if (action == Navigation.BACK && coordinateInput.back()) return
-        val originalControl = receiveUserControl()
+        val epoch = projectedInputEpoch ?: return
+        if (!currentProjectedInput()) return
+        val receipt = receiveUserControl()
+        val originalControl = SessionInputReceipt { videoPower.permits(epoch) && receipt.current() }
         val originalSource = receiverUsability.snapshot().fact
+        if (action == Navigation.BACK && coordinateInput.back()) return
         when (action) {
             Navigation.BACK -> backAfterInput = { finishBack(size, originalControl, originalSource) }
             Navigation.HOME, Navigation.CONTEXTUAL_HOME -> launches.contextualHome(
@@ -938,14 +953,13 @@ private class Session(
             currentOriginal={currentUserControl(original,source)})
     }
     override fun projectionDisplayState(): ProjectionDisplayState = launches.snapshot(observe = true)
-    private fun projectedInputOperation(action: () -> Unit) {
-        val epoch = videoPower.epoch
-        inputOperation { if (videoPower.permits(epoch)) action() }
+    private fun projectedInputOperation(epoch: Long = videoPower.epoch, action: () -> Unit) {
+        inputOperation(epoch, action)
     }
 
     override fun phoneHidEdge(routeId: Long,edge: PhoneHidEdge) = projectedInputOperation {
         if(edge.phase == PhoneHidPhase.DOWN && edge.repeatCount == 0) refreshModeApp()
-        phoneInput.edge(routeId,edge)
+        if (currentProjectedInput()) phoneInput.edge(routeId,edge)
     }
     override fun phoneHidSnapshot(): com.code2hack.eyeprojector.directhost.activation.snapshot.NativeSnapshotDescriptor? {
         if (running.get() && receiverUsability.needsRegion()) prepareHidRegionAsync()
@@ -953,6 +967,7 @@ private class Session(
     }
     override fun phoneHidStampedEdge(routeId: Long,edge: PhoneHidEdge,regionId: String,word: Long) = projectedInputOperation {
         if(edge.phase == PhoneHidPhase.DOWN && edge.repeatCount == 0) refreshModeApp()
+        if (!currentProjectedInput()) return@projectedInputOperation
         phoneInput.stampedEdge(routeId,edge,
             { point,source -> receiverUsability.acceptsContext(regionId,word,point,source) }) { point,source ->
             if (!edge.action.learnsSingleOnly) receiverUsability.acceptsContext(regionId,word,point,source)
@@ -1253,6 +1268,7 @@ private class Session(
                 val newControl=frame.channel != Wire.HEAD_POINTER && frame.channel != Wire.PASSIVE_SCROLL &&
                     (frame.channel != Wire.TOUCH || Touch.from(frame.payload).phase == Touch.Phase.DOWN)
                 if(newControl) refreshModeApp()
+                if (!currentProjectedInput()) return@projectedInputOperation
                 if (trace == null) receiveControlBody(frame) else trace.withFrame(frame) { receiveControlBody(frame) }
             }
             return true

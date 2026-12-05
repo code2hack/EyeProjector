@@ -15,6 +15,10 @@ Anchor Settings Back, two-Back exit, grid component variants and stale original 
 It queues Tap and Scroll while Back's foreground query is outstanding for native NAVIGATE,
 stamped Phone HID and a delayed HID gesture, and compares actual stock output order.
 It also checks an earlier Home commit contending for the merger and Stop during the query.
+On the assembled branch, the same runner uses the production power and usability state
+and sends encoded ON and OFF frames through the Session receive path. It holds foreground
+and mode decisions across a power transition to verify that old Back, Tap and Scroll
+retire in their original generation and fresh commands retain their order after wake.
 The ordinary launch unit tests also run against current production sources.
 
 Android widgets/registration delivery, retained session/owner APIs, cancellation, usability

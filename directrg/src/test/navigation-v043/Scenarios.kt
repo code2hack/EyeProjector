@@ -24,12 +24,19 @@ fun main() {
             while (true) a.completed.accept(p.events.poll() ?: break)
         }
     }
+    fun sleepAndWake(p: PhoneNavigationBoundary, nextRevision: Long) {
+        val before = p.powerEpoch
+        p.power(false)
+        check(p.powerEpoch == before + 1 && p.usability?.mode == ReceiverUsabilityMode.NONE)
+        p.power(true)
+        check(p.powerEpoch == before + 2 && p.usability?.mode == ReceiverUsabilityMode.NONE)
+        p.finishProducerPause()
+        p.publishUsability(nextRevision)
+    }
     for (hid in listOf(false, true)) {
         fun press(a: ActivityNavigationBoundary, p: PhoneNavigationBoundary, action: ContextualNavigationAction) {
             a.onPublication = {
-                p.receiverUsability.value = p.receiverUsability.value.copy(fact = p.receiverUsability.value.fact!!.copy(
-                    inputRevision = a.inputGeneration,
-                    mode = if (a.presentation.panelVisible) ReceiverUsabilityMode.LOCAL_PANEL else ReceiverUsabilityMode.PROJECTED))
+                p.publishUsability(a.inputGeneration, !a.presentation.panelVisible)
             }
             a.onPublication()
             if (hid) p.hid(if (action == ContextualNavigationAction.BACK) PhoneHidAction.BACK else PhoneHidAction.HOME,
@@ -131,8 +138,7 @@ fun main() {
             val (entered, release) = p.holdForeground()
             try {
                 p.wire(Navigation.BACK); check(entered.await(2, TimeUnit.SECONDS))
-                p.receiverUsability.value = p.receiverUsability.value.copy(fact = p.receiverUsability.value.fact!!.copy(
-                    incarnation = ReceiverIncarnation("replacement", 2), inputRevision = 700))
+                p.publishUsability(700, incarnation = ReceiverIncarnation("replacement", 2))
             } finally { release.countDown() }
             p.settle()
             check(p.events.isEmpty() && p.controls.isEmpty())
@@ -150,8 +156,7 @@ fun main() {
     scenario("Android Activity Back delegates through grid-panel-exit destinations") {
         PhoneNavigationBoundary().use { p ->
             val a = ActivityNavigationBoundary()
-            a.onPublication = { p.receiverUsability.value = p.receiverUsability.value.copy(
-                fact = p.receiverUsability.value.fact!!.copy(inputRevision = a.inputGeneration)) }
+            a.onPublication = { p.publishUsability(a.inputGeneration) }
             a.onBackPressed(); settle(a, p)
             check(a.presentation.panelVisible && !a.finished)
             a.onBackPressed(); check(a.finished && a.owner!!.cancellations.size == 1)
@@ -167,9 +172,8 @@ fun main() {
         check(!a.finished && nextOwner.cancellations.isEmpty())
     }
     scenario("ordinary app Back remains available on the legacy route without an explicit usability fact") {
-        PhoneNavigationBoundary().use { p ->
+        PhoneNavigationBoundary(initialUsability = false).use { p ->
             p.component = "ordinary.app/.NestedActivity"
-            p.receiverUsability.value = p.receiverUsability.value.copy(fact = null)
             p.wire(Navigation.BACK); p.settle()
             check(p.controls.size == 1 && p.events.isEmpty())
         }
@@ -193,6 +197,83 @@ fun main() {
                 } finally { release.countDown() }
                 p.settle()
                 check(p.effects.toList() == listOf("stock:0", "stock:2", "stock:3")) { "Effect order: ${p.effects}" }
+            }
+        }
+        scenario("$route discards Back and queued Tap/Scroll across an OFF/ON generation") {
+            PhoneNavigationBoundary().use { p ->
+                p.component = "ordinary.app/.NestedActivity"
+                val (entered, release) = p.holdForeground()
+                try {
+                    back(p); check(entered.await(2, TimeUnit.SECONDS))
+                    p.tap(); p.scroll()
+                    // Even a republished input tuple can only accept commands from the new power generation.
+                    sleepAndWake(p, nextRevision = 0)
+                } finally { release.countDown() }
+                p.settle()
+                check(p.effects.isEmpty()) { "Old effects after wake: ${p.effects}" }
+                val (freshEntered, freshRelease) = p.holdForeground()
+                try {
+                    back(p); check(freshEntered.await(2, TimeUnit.SECONDS))
+                    p.tap(); p.scroll()
+                } finally { freshRelease.countDown() }
+                p.settle()
+                check(p.effects.toList() == listOf("stock:0", "stock:2", "stock:3")) { "Fresh effect order: ${p.effects}" }
+            }
+        }
+    }
+    for (action in listOf("Back", "Tap", "Scroll")) {
+        scenario("old native $action cannot adopt a new input revision after its first foreground lookup") {
+            PhoneNavigationBoundary().use { p ->
+                p.component = "ordinary.app/.NestedActivity"
+                val (entered, release) = p.holdForeground(second = false)
+                try {
+                    when (action) {
+                        "Back" -> p.wire(Navigation.BACK)
+                        "Tap" -> p.tap()
+                        else -> p.scroll()
+                    }
+                    check(entered.await(2, TimeUnit.SECONDS))
+                    p.tap(); p.scroll()
+                    sleepAndWake(p, nextRevision = 2)
+                } finally { release.countDown() }
+                p.settle()
+                check(p.effects.isEmpty()) { "Old effects after wake: ${p.effects}" }
+                p.wire(Navigation.BACK); p.tap(); p.scroll(); p.settle()
+                check(p.effects.toList() == listOf("stock:0", "stock:2", "stock:3")) { "Fresh effect order: ${p.effects}" }
+            }
+        }
+    }
+    scenario("old grid Back cannot open the panel after the same usability tuple is republished on wake") {
+        PhoneNavigationBoundary().use { p ->
+            val (entered, release) = p.holdForeground()
+            try {
+                p.wire(Navigation.BACK); check(entered.await(2, TimeUnit.SECONDS))
+                sleepAndWake(p, nextRevision = 0)
+            } finally { release.countDown() }
+            p.settle()
+            check(p.effects.isEmpty()) { "Old effects after wake: ${p.effects}" }
+            p.wire(Navigation.BACK); p.settle()
+            check(p.effects.single() == "receiver:PANEL")
+        }
+    }
+    for (operation in listOf(CoordinateOperation.TAP, CoordinateOperation.SCROLL_DOWN)) {
+        scenario("old ${operation.name} cannot write to stock after its mode decision straddles OFF/ON") {
+            PhoneNavigationBoundary().use { p ->
+                p.component = "ordinary.app/.NestedActivity"
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                p.beforeModeDecision = {
+                    if (it == operation) { entered.countDown(); check(release.await(2, TimeUnit.SECONDS)) }
+                }
+                try {
+                    if (operation == CoordinateOperation.TAP) p.tap() else p.scroll()
+                    check(entered.await(2, TimeUnit.SECONDS))
+                    sleepAndWake(p, nextRevision = 2)
+                } finally { release.countDown() }
+                p.settle()
+                check(p.effects.isEmpty()) { "Old effects after wake: ${p.effects}" }
+                p.tap(); p.scroll(); p.settle()
+                check(p.effects.toList() == listOf("stock:2", "stock:3"))
             }
         }
     }

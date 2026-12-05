@@ -47,6 +47,7 @@ internal class ActivityNavigationBoundary : Context() {
     var owner: ReceiverSessionOwner? = ReceiverSessionOwner(session)
     val presentation = SessionPresentation().apply { streaming() }
     val root = Node(); val connectionView = Node().apply { visibility = View.GONE }; val mainControls = Node()
+    val connectionScroll = Node()
     val screen = Node()
     val filesDir = File(System.getProperty("java.io.tmpdir"), "navigation-fixture-${System.nanoTime()}").apply { mkdirs(); deleteOnExit() }
     class Display(val rotation: Int = 0)

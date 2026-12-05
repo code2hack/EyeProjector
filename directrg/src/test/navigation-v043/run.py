@@ -35,27 +35,35 @@ activity_blocks += [blocks.block(activity, r'^    private data class NavigationC
 activity_blocks += [re.search(r'^    private fun navigationContext\(\).*?root.width, root.height\)', activity, re.M | re.S).group()]
 context = re.search(r'^    internal val projectionContext:.*$', activity, re.M).group()
 phone_names = ['phoneNavigation', 'finishBack', 'receiveUserControl', 'commitUserControl', 'currentUserControl',
-               'inputOperation', 'receiveControl', 'phoneHidEdge', 'phoneHidStampedEdge', 'scheduleInput']
+               'inputOperation', 'projectedInputOperation', 'receiveControl', 'phoneHidEdge', 'phoneHidStampedEdge',
+               'scheduleInput', 'observeReceiverPower', 'currentProjectedInput']
 phone_blocks = [blocks.block(session, rf'^    (?:private |override )?fun {name}\(') for name in phone_names]
 phone_blocks += [re.search(r'^    private var backAfterInput:.*$', session, re.M).group()]
-wire = [blocks.block(session, rf'^            Wire.{channel} -> ') for channel in ['NAVIGATE', 'TAP', 'SCROLL', 'HEAD_POINTER']]
+phone_blocks += [re.search(r'^    private var projectedInputEpoch:.*$', session, re.M).group()]
+coordinate_router = re.search(r'^    private val coordinateInput\s*=.*?(?=^    private fun cancelOrdinaryInput)', session, re.M | re.S).group()
+wire = [blocks.block(session, rf'^            Wire.{channel} -> ') for channel in
+        ['NAVIGATE', 'TAP', 'SCROLL', 'HEAD_POINTER', 'RECEIVER_POWER', 'RECEIVER_USABILITY']]
 generated_activity = out / 'ActivityNavigationBoundary.kt'
 generated_activity.write_text((suite / 'ActivityBoundary.kt').read_text()
     .replace('// ACTUAL_CONTEXT', context).replace('// ACTUAL_ACTIVITY_METHODS', '\n'.join(activity_blocks)))
 generated_phone = out / 'PhoneNavigationBoundary.kt'
 generated_phone.write_text((suite / 'PhoneBoundary.kt').read_text()
+    .replace('// ACTUAL_COORDINATE_ROUTER', coordinate_router)
     .replace('// ACTUAL_WIRE_INPUT', '\n'.join(wire)).replace('// ACTUAL_PHONE_METHODS', '\n'.join(phone_blocks)))
 files = [generated_activity, generated_phone, suite / 'Framework.kt', suite / 'Scenarios.kt']
 files += [suite.parent / 'kotlin/org/json/JSONObject.kt']
 files += [suite.parent / 'native-swipe-navigation/doubles' / n for n in ['Annotation.kt', 'Build.kt']]
 # ProjectionContext is the same explicit Binder-value boundary used by the maintained HID suite.
 files += sorted((root / 'directhost/src/test/mode-routing/doubles').glob('*.kt'))
+files += sorted((root / 'directhost/src/test/snapshot/transport/doubles').glob('*.kt'))
 files += [glass / (n + '.kt') for n in ['ContextualNavigation', 'NativeSwipeNavigationInput', 'CompletedReceiverInput', 'InputRetirement', 'SessionPresentation']]
 files += [host / (n + '.kt') for n in ['ProjectedAppLaunch', 'ProjectionDisplayState', 'OwnedRelease', 'PhoneTouchDispatcher', 'PlatformProjectionLaunch',
+    'ProjectionVideoPower', 'SessionUsability', 'activation/snapshot/NativeSnapshotRegion', 'activation/snapshot/SnapshotWord',
     'input/PhoneInputMerger', 'input/CoordinateInputRouter', 'input/InputWork', 'anchor/position/CoordinateAnchorController', 'anchor/position/AnchorPositionStorage']]
 files += [protocol / (n + '.kt') for n in ['Wire', 'PhoneInput', 'Touch', 'ReceiverUsability', 'CameraFeed', 'ActivationControl',
     'CoordinateAnchors', 'CoordinateMode', 'PhoneHidGestureRecognizer', 'ReceiverControlSource']]
 files += [root / 'directhost/src/test/kotlin/com/code2hack/eyeprojector/directhost/ProjectedAppLaunchTest.kt']
+files += [root / 'directhost/src/test/kotlin/com/code2hack/eyeprojector/directhost/ProjectionVideoPowerTest.kt']
 cache = Path.home() / '.gradle/caches/modules-2/files-2.1'
 coordinates = ['org.jetbrains.kotlin/kotlin-compiler-embeddable/2.2.21', 'org.jetbrains.kotlin/kotlin-stdlib/2.2.21',
     'org.jetbrains.kotlin/kotlin-script-runtime/2.2.21', 'org.jetbrains.kotlin/kotlin-reflect/1.6.10',
@@ -80,12 +88,13 @@ commands = {
     'compile': [java, '-Xmx1g', '-cp', cp, 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler', '-no-stdlib', '-no-reflect',
         '-jvm-target', '17', '-classpath', cp, '-d', str(jar)] + [entry['snapshot'] for entry in inputs],
     'run': [java, '-Djava.io.tmpdir=' + str(out / 'temporary'), '-cp', str(jar) + os.pathsep + cp, 'com.code2hack.eyeprojector.directrg.ScenariosKt'],
-    'unit': [java, '-cp', str(jar) + os.pathsep + cp, 'org.junit.runner.JUnitCore', 'com.code2hack.eyeprojector.directhost.ProjectedAppLaunchTest'],
+    'unit': [java, '-cp', str(jar) + os.pathsep + cp, 'org.junit.runner.JUnitCore',
+        'com.code2hack.eyeprojector.directhost.ProjectedAppLaunchTest', 'com.code2hack.eyeprojector.directhost.ProjectionVideoPowerTest'],
 }
 (out / 'temporary').mkdir()
-record = {'scope': 'Exact current Activity navigation and Phone Session navigation/receipt/wire caller bodies, actual launch executor/foreground parser, HID merger/gesture, coordinate editing, touch dispatcher, native broadcast adapter and completed consumer. Android widgets/lifecycle, retained owner/session, input cancellation, usability publication and TLS are named host boundaries. No SDK, Binder, firmware, physical input or resource-release proof.',
+record = {'scope': 'Exact Activity and Phone Session input and power caller bodies on actual InputWork, launch executor, power and usability state, HID merger, coordinate editing and input adapters. Android widgets, retained Glasses session, JNI/SharedMemory, device power observation, video producer and TLS are explicit host boundaries.',
     'inputs': inputs, 'dependencies': [{'path': str(f), 'sha256': sha(f)} for f in jars], 'commands': commands,
-    'sourceBodies': {'activity': activity_blocks, 'phone': phone_blocks, 'wire': wire}, 'runnerSha256': sha(Path(__file__)),
+    'sourceBodies': {'activity': activity_blocks, 'phone': phone_blocks, 'wire': wire, 'coordinateRouter': coordinate_router}, 'runnerSha256': sha(Path(__file__)),
     'productionSources': [{'path': str(f), 'sha256': sha(f)} for f in [glass / 'ReceiverActivity.kt', host / 'ShellMain.kt']]}
 try:
     for phase, limit in [('compile', 60), ('run', 30), ('unit', 30)]:
