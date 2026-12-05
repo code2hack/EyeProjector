@@ -39,7 +39,12 @@ class ReceiverStartupTest {
             val limit=System.nanoTime()+TimeUnit.SECONDS.toNanos(2)
             var received:Frame?=null
             while(received==null && System.nanoTime()<limit){
-                received=runCatching{Wire.readFrame(DataInputStream(peer.bytes.toByteArray().drop(9).toByteArray().inputStream()))}.getOrNull()
+                received = runCatching {
+                    val frames = DataInputStream(peer.bytes.toByteArray().drop(9).toByteArray().inputStream())
+                    val power = Wire.readFrame(frames)
+                    check(power.channel == Wire.RECEIVER_POWER && ReceiverPower.from(power.payload).interactive)
+                    Wire.readFrame(frames)
+                }.getOrNull()
                 Thread.yield()
             }
             assertEquals(Wire.RECEIVER_USABILITY,received?.channel)

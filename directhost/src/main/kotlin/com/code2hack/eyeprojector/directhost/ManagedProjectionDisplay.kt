@@ -191,6 +191,35 @@ internal class ManagedProjectionDisplay private constructor(
     // Every epoch, including a partially configured or failed original, remains owned here.
     private val originalEncoders = ArrayList<ManagedProjectionEncoder>()
     private var activeEncoder: ManagedProjectionEncoder? = null
+    private var encoderGeometry: Geometry? = null
+    private var encoderAttached = false
+
+    /** Detach capture and retire the actual codec, retaining the original VDM/app display. */
+    fun videoActive(active: Boolean) = synchronized(displayOperations) {
+        if (closeRequested.get()) return@synchronized
+        val display = originalDisplay ?: throw Failure("DISPLAY_NOT_CREATED")
+        if (!active) {
+            if (encoderAttached) {
+                display.surface = null
+                encoderAttached = false
+            }
+            activeEncoder?.let { encoder ->
+                encoder.close()
+                originalEncoders.remove(encoder)
+                activeEncoder = null
+            }
+            report("VIDEO_PAUSED")
+        } else if (!encoderAttached) {
+            val encoder = activeEncoder ?: ManagedProjectionEncoder().also {
+                originalEncoders.add(it)
+                it.prepare(checkNotNull(encoderGeometry))
+                activeEncoder = it
+            }
+            encoderAttached = true // Retain a possibly attached producer if the call throws.
+            display.surface = encoder.inputSurface
+            report("VIDEO_ACTIVE")
+        }
+    }
     private var originalDisplayManager: DisplayManager? = null
     private var originalDisplayListener: DisplayManager.DisplayListener? = null
     private var originalEventThread: HandlerThread? = null
@@ -518,6 +547,7 @@ internal class ManagedProjectionDisplay private constructor(
             activeEncoder = encoder
             encoder.prepare(Geometry(physicalDimension(LayoutScale.BASELINE.width),
                 physicalDimension(LayoutScale.BASELINE.height)))
+            encoderGeometry = encoder.inputGeometry
 
             stage = "VIRTUAL_DISPLAY_CREATE_FAILED"
             val trusted = DisplayManager::class.java.getField("VIRTUAL_DISPLAY_FLAG_TRUSTED").getInt(null)
@@ -544,9 +574,6 @@ internal class ManagedProjectionDisplay private constructor(
             }
             originalDisplayListener = listener
             displayManager.registerDisplayListener(listener, handler)
-            stage = "DISPLAY_ENCODER_ATTACH_FAILED"
-            display.surface = encoder.inputSurface
-            report("DISPLAY_ENCODER_ATTACHED")
             stage = "DISPLAY_INFO_UNAVAILABLE"
             observeSource()
             report("VIRTUAL_DISPLAY_CREATED")

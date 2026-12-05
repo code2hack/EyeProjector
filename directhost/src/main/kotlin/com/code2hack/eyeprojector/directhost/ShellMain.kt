@@ -51,7 +51,7 @@ internal enum class SessionStopReason {
     VIDEO_END, VIDEO_EOF, VIDEO_TIMEOUT, VIDEO_IO, VIDEO_ERROR,
 }
 
-private enum class StartupStage { CREATED, CREATE_MANAGED_DISPLAY, COPY_JAR, START_SERVER, ACCEPT_VIDEO, ACCEPT_CONTROL, READ_CODEC, VIDEO_STREAM }
+private enum class StartupStage { CREATED, RECEIVER_POWER, CREATE_MANAGED_DISPLAY, CREATE_LEGACY_DISPLAY, COPY_JAR, START_SERVER, ACCEPT_CONTROL, VIDEO_STREAM }
 
 /** Fixed categories only; exception messages and private payloads never enter telemetry. */
 internal fun sessionFailureReason(error: Exception, control: Boolean): SessionStopReason = when (error) {
@@ -350,7 +350,7 @@ internal class Bridge(
             finally {
                 lastPanelState = owned?.panelState() ?: lastPanelState
                 lastManagedProjection = owned?.managedProjectionStatus() ?: lastManagedProjection
-                if (managedDisplayFactory != null && owned != null) lastManagedSession = owned
+                if (owned != null) lastManagedSession = owned
                 workers.shutdownNow(); timer.shutdownNow()
             }
             active.compareAndSet(owned, null)
@@ -519,7 +519,7 @@ private class Session(
     }
 
     private fun retireManagedDisplay() {
-        if (managedDisplayFactory != null) synchronized(managedDisplayGate) {
+        synchronized(managedDisplayGate) {
             managedDisplayCloseRequested = true
             if (managedDisplayState !in setOf("FAILED", "CLOSED", "CLOSED_AFTER_FAILURE", "CLOSED_NOT_CREATED", "RELEASING", "RELEASE_FAILED"))
                 managedDisplayState = "WAITING_CAMERA_RETIREMENT"
@@ -527,8 +527,6 @@ private class Session(
         if (managedMediaCloseStarted.compareAndSet(false, true)) {
             cameraMediaOwner.closeResourcesAsync(java.util.concurrent.Executor { it.run() }) { observation ->
                 if (observation.snapshot.originalSession !== this) return@closeResourcesAsync
-                // Legacy sessions also retire their media-owned status lane.
-                if (managedDisplayFactory == null) return@closeResourcesAsync
                 if (observation.failure != null) {
                     synchronized(managedDisplayGate) {
                         managedMediaCloseObserved = false
@@ -546,7 +544,7 @@ private class Session(
     }
 
     private fun tryReleaseManagedDisplay(value: PhoneCameraMediaSnapshot) {
-        if (managedDisplayFactory == null || value.originalSession !== this || !value.closeRequested) return
+        if (value.originalSession !== this || !value.closeRequested) return
         val eligible = synchronized(managedDisplayGate) {
             managedDisplayCloseRequested && managedMediaCloseObserved && managedTransportRetired && !managedDisplayCreating
         }
@@ -564,21 +562,22 @@ private class Session(
         } }
         val mediaClear = value.groups.all { it.retired && it.fanout.nativeResourcesClear && it.fanout.joined }
         if (!registrationClear || !inputsClear || !mediaClear) return // Remain owned/pending; no invented full-H or timer.
-        val original = synchronized(managedDisplayGate) {
-            managedDisplay.also { if (it == null) managedDisplayState = "CLOSED_NOT_CREATED" }
+        val original: Closeable = synchronized(managedDisplayGate) {
+            (managedDisplay ?: legacyDisplay).also { if (it == null) managedDisplayState = "CLOSED_NOT_CREATED" }
         } ?: return
         if (!managedDisplayReleaseStarted.compareAndSet(false, true)) return
         managedDisplayState = "RELEASING"
         val closer = Thread({
             try {
                 original.close()
+                videoProduction = "CLOSED"
                 synchronized(managedDisplayGate) {
                     managedDisplayState = if (managedDisplayFailure == null) "CLOSED" else "CLOSED_AFTER_FAILURE"
                 }
             } catch (error: Throwable) {
                 managedDisplayState = "RELEASE_FAILED"
                 managedDisplayFailure = (error as? ManagedProjectionDisplay.Failure)?.category ?: "VDM_RELEASE_FAILED"
-            } finally { runCatching { recordManagedProjection() } }
+            } finally { runCatching { recordManagedProjection() }; runCatching { recordVideoPower() } }
         }, "managed-projection-close")
         try { closer.start() } catch (_: Throwable) {
             managedDisplayState = "RELEASE_FAILED"; managedDisplayFailure = "VDM_RELEASE_WORKER_START_FAILED"
@@ -667,6 +666,27 @@ private class Session(
         catch (error: Exception) { file.failWrite(out); throw error }
     }
     private val receiverUsability = SessionUsability(context)
+    private val videoPower = ProjectionVideoPower()
+    @Volatile private var legacyDisplay: LegacyProjectionDisplay? = null
+    @Volatile private var videoProduction = "NOT_STARTED"
+    private val encoderEpochs = AtomicLong()
+    private val videoPackets = AtomicLong()
+    private val videoBytes = AtomicLong()
+    private val videoPowerStatusLock = Any()
+    @Volatile private var producingVideoEpoch = -1L
+    private fun recordVideoPower() = synchronized(videoPowerStatusLock) {
+        val data = JSONObject().put("ownerEpoch", ownerEpoch).put("projectionToken", projectionToken)
+            .put("interactive", videoPower.interactive).put("revision", videoPower.revision)
+            .put("production", videoProduction).put("encoderEpochs", encoderEpochs.get())
+            .put("videoPackets", videoPackets.get()).put("videoBytes", videoBytes.get()).put("frames", frames.get())
+            .put("sourceDisplayId", managedSourceDisplayId ?: scrcpyNewDisplayId ?: JSONObject.NULL)
+            .put("displayPath", if (managedDisplayFactory == null) "LEGACY" else "MANAGED")
+            .put("observedMonoNs", System.nanoTime())
+        val file = AtomicFile(File(directory, "video-power-$projectionToken.json"))
+        val out = file.startWrite()
+        try { out.write(data.toString().toByteArray()); file.finishWrite(out) }
+        catch (error: Exception) { file.failWrite(out); throw error }
+    }
     private val preparingHidRegion = AtomicBoolean()
     private val nativeResourcesClosing = AtomicBoolean()
     // Resource work only. JNI/map/FD cleanup never occupies Function/startup/write deadlines.
@@ -680,7 +700,7 @@ private class Session(
             send(Frame(Wire.SCALE_STATE, value.requestId, value.bytes()))
         },
         resizePrecise = { size, requestedScale ->
-            if (managedDisplayFactory == null) writeControl(Scrcpy.resize(size))
+            if (managedDisplayFactory == null) legacyDisplay?.resize(size) ?: writeControl(Scrcpy.resize(size))
             else {
                 val original = synchronized(managedDisplayGate) { managedDisplay }
                     ?: error("Managed projection display is unavailable")
@@ -690,7 +710,6 @@ private class Session(
         },
     )
     private var localListener: LocalServerSocket? = null
-    private var video: LocalSocket? = null
     private var control: LocalSocket? = null
     private val ordinaryWork = InputWork("eyeprojector-phone-mode-input")
     @Volatile private var inputTrace: PhoneInputTrace? = null
@@ -764,8 +783,9 @@ private class Session(
             point.projected && modeDecision(operation,point.target()).consumed && operation != CoordinateOperation.SNAPSHOT
         })
     private fun scheduleInput(deadline: Long, work: InputWork, action: () -> Unit): () -> Unit {
+        val epoch = videoPower.epoch
         val task = timer.schedule({ work.submit {
-            try { if (running.get()) action() }
+            try { if (running.get() && videoPower.permits(epoch)) action() }
             catch (error: Exception) { closeSafely(sessionFailureReason(error, control = true), error) }
         } }, (deadline - SystemClock.uptimeMillis()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
         return { task.cancel(false); Unit }
@@ -776,7 +796,8 @@ private class Session(
     private var watchdog: java.util.concurrent.ScheduledFuture<*>? = null
     private val frames = AtomicLong()
     private val panelPower = SessionPanelPower(controlOutputLock, { running.get() && frames.get() > 0 }, panelContext) {
-        control!!.outputStream.write(it)
+        val original = legacyDisplay
+        if (original == null) control!!.outputStream.write(it) else original.physicalPanelPower(it[1] != 0.toByte())
     }
     private val touches = AtomicLong()
     private val heldTouchFrames = AtomicLong()
@@ -792,7 +813,6 @@ private class Session(
     private val launches: ProjectedAppLaunch = ProjectedAppLaunch("$projectionToken:scrcpy-%08x".format(scid), PlatformProjectionLaunch(context = context), context) {
         phoneInput.invalidateForLaunch()
     }
-    private var identifiedDisplay = false
     private fun phoneNavigation(action: Navigation, size: Geometry) {
         if (!running.get()) return
         if (action == Navigation.BACK && coordinateInput.back()) return
@@ -882,7 +902,7 @@ private class Session(
         val display = if (managedDisplayFactory == null) null else synchronized(managedDisplayGate) { managedDisplay }
         synchronized(controlOutputLock) {
             if (!currentUserControl(original, source)) return
-            if (managedDisplayFactory == null) control!!.outputStream.write(Scrcpy.resize(size))
+            if (managedDisplayFactory == null) legacyDisplay?.resize(size) ?: control!!.outputStream.write(Scrcpy.resize(size))
             else checkNotNull(display) { "Managed projection display is unavailable" }.resize(requested)
         }
     }
@@ -910,7 +930,12 @@ private class Session(
             currentOriginal={currentUserControl(original,source)})
     }
     override fun projectionDisplayState(): ProjectionDisplayState = launches.snapshot(observe = true)
-    override fun phoneHidEdge(routeId: Long,edge: PhoneHidEdge) = inputOperation {
+    private fun projectedInputOperation(action: () -> Unit) {
+        val epoch = videoPower.epoch
+        inputOperation { if (videoPower.permits(epoch)) action() }
+    }
+
+    override fun phoneHidEdge(routeId: Long,edge: PhoneHidEdge) = projectedInputOperation {
         if(edge.phase == PhoneHidPhase.DOWN && edge.repeatCount == 0) refreshModeApp()
         phoneInput.edge(routeId,edge)
     }
@@ -918,7 +943,7 @@ private class Session(
         if (running.get() && receiverUsability.needsRegion()) prepareHidRegionAsync()
         return receiverUsability.descriptor()
     }
-    override fun phoneHidStampedEdge(routeId: Long,edge: PhoneHidEdge,regionId: String,word: Long) = inputOperation {
+    override fun phoneHidStampedEdge(routeId: Long,edge: PhoneHidEdge,regionId: String,word: Long) = projectedInputOperation {
         if(edge.phase == PhoneHidPhase.DOWN && edge.repeatCount == 0) refreshModeApp()
         phoneInput.stampedEdge(routeId,edge,
             { point,source -> receiverUsability.acceptsContext(regionId,word,point,source) }) { point,source ->
@@ -978,13 +1003,18 @@ private class Session(
         control!!.outputStream.write(payload)
     }
 
-    @Synchronized private fun send(frame: Frame) {
+    @Synchronized private fun send(frame: Frame): Boolean {
         check(running.get())
+        if (frame.channel == Wire.VIDEO && !videoPower.permits(producingVideoEpoch)) return false
         val attempt = writes.begin(frame.channel, frame.payload.size)
         lastWriteChannel.set(frame.channel.toLong())
         var failure: Throwable? = null
         try {
             Wire.writeFrame(output, frame)
+            if (frame.channel == Wire.VIDEO) {
+                videoPackets.incrementAndGet()
+                videoBytes.addAndGet(frame.payload.size.toLong())
+            }
             if (frame.channel == Wire.PONG) lastPongNs.set(System.nanoTime())
         } catch (error: Throwable) {
             failure = error
@@ -996,6 +1026,7 @@ private class Session(
                 Log.w("EyeProjectorTransport", "write_completion ${writeObservation(attempt)}")
             }
         }
+        return true
     }
 
     private fun failureCategory(error: Throwable?): String = when (error) {
@@ -1056,10 +1087,33 @@ private class Session(
             LocalServerSocket(socketName).also { localListener = it }
         }
         val startup = beginStartup() // Deadline is armed before asynchronous native work can block.
+        startupStage.set(StartupStage.RECEIVER_POWER)
+        writeStreamWelcome(peer, output)
+        val initialPower = Wire.readFrame(input)
+        require(initialPower.channel == Wire.RECEIVER_POWER && initialPower.stamp == 0L)
+        observeReceiverPower(ReceiverPower.from(initialPower.payload))
         if (managedDisplayFactory != null) startupStage.set(StartupStage.CREATE_MANAGED_DISPLAY)
         val source = createManagedDisplay()
         if (source != null) inputControls.bindMotionTarget(ManagedProjectionInput(source))
-        val command = ShellMain.videoControlCommand(scid, source?.sourceDisplayId)
+        val legacy = if (source == null) {
+            startupStage.set(StartupStage.CREATE_LEGACY_DISPLAY)
+            synchronized(managedDisplayGate) {
+                check(running.get() && !managedDisplayCloseRequested)
+                managedDisplayCreating = true
+            }
+            try {
+                LegacyProjectionDisplay.create(jar) { original ->
+                    synchronized(managedDisplayGate) { legacyDisplay = original }
+                }.also { scrcpyNewDisplayId = it.sourceDisplayId }
+            } finally {
+                synchronized(managedDisplayGate) { managedDisplayCreating = false }
+                tryReleaseManagedDisplay(cameraMediaOwner.snapshot())
+            }
+        } else null
+        check(running.get()) { "Session stopped during display creation" }
+        if (legacy != null) inputControls.bindMotionTarget(legacy.input { control!!.outputStream.write(it) })
+        val sourceId = source?.sourceDisplayId ?: checkNotNull(legacy).sourceDisplayId
+        val command = ShellMain.videoControlCommand(scid, sourceId)
         // Stock cleanup unlinks its own CLASSPATH JAR. Keep the pinned master for
         // reconnects and let each stock session consume its own verified copy.
         val sessionJar = File(directory, "scrcpy-%08x.jar".format(scid))
@@ -1075,15 +1129,7 @@ private class Session(
         }
         childStartedMs.set((System.nanoTime() - begin) / 1_000_000)
         if (!running.get()) { server!!.destroyForcibly(); error("Session stopped during startup") }
-        if (source == null) {
-            startupStage.set(StartupStage.ACCEPT_VIDEO)
-            local.accept().also { accepted -> synchronized(resources) {
-                if (!running.get()) { accepted.close(); error("Session stopped") }
-                video = accepted
-            } }
-        }
-        // Pinned scrcpy opens video, audio, control in that order, omitting disabled lanes.
-        // Managed mode has exactly one socket: video=false audio=false control=true.
+        // EyeProjector owns both capture paths. The pinned child opens only its local control lane.
         startupStage.set(StartupStage.ACCEPT_CONTROL)
         local.accept().also { accepted -> synchronized(resources) {
             if (!running.get()) { accepted.close(); error("Session stopped") }
@@ -1092,7 +1138,6 @@ private class Session(
         local.close()
         synchronized(resources) { localListener = null }
         watchdog = timer.scheduleWithFixedDelay(::checkWriteDeadline, 250, 250, TimeUnit.MILLISECONDS)
-        writeStreamWelcome(peer, output)
         if (glassesCamera) {
             if (source == null) cameraMediaOwner.startRegistration()
             else cameraMediaOwner.startRegistration(PhoneCameraProfile(cameraProfile.streams,
@@ -1102,21 +1147,37 @@ private class Session(
             // This display already exists. Give it real app content before waiting for
             // encoder metadata; an empty managed display may not produce the first frame.
             source.prepareInitialLayout()
-            launches.initialize(source.sourceDisplayId)
-            identifiedDisplay = true
         }
-        val videoInput = video?.let { DataInputStream(it.inputStream) }
-        startupStage.set(StartupStage.READ_CODEC)
-        if (videoInput != null) require(videoInput.readInt() == Wire.H264)
         inputThread = Thread(::readControls, "eyeprojector-control").apply { start() }
         startupStage.set(StartupStage.VIDEO_STREAM)
         var reason = SessionStopReason.VIDEO_END
         var failure: Exception? = null
+        var launched = false
         try {
             while (running.get()) {
+                if (videoPower.takePause() || !videoPower.interactive) {
+                    source?.videoActive(false); legacy?.videoActive(false)
+                    videoProduction = "PAUSED"
+                    // An asleep peer legitimately has no initial video frame.
+                    startup.cancel(false)
+                    runCatching { recordVideoPower() }
+                    if (!videoPower.awaitWake() || !running.get()) break
+                }
+                val powerEpoch = videoPower.epoch
+                producingVideoEpoch = powerEpoch
+                source?.videoActive(true); legacy?.videoActive(true)
+                if (!launched && running.get()) {
+                    launched = true
+                    launches.initialize(sourceId)
+                }
+                if (videoProduction != "ACTIVE") {
+                    encoderEpochs.incrementAndGet(); videoProduction = "ACTIVE"
+                    runCatching { recordVideoPower() }
+                }
+                val currentVideo: () -> Boolean = { running.get() && videoPower.permits(powerEpoch) }
                 val record = if (source != null) {
-                    when (val next = source.readRecord { running.get() }) {
-                        null -> break
+                    when (val next = source.readRecord(currentVideo)) {
+                        null -> continue
                         is ManagedProjectionDisplay.Read.Layout -> {
                             val videoGeometry = geometry.get()
                             if (videoGeometry != null) {
@@ -1129,7 +1190,8 @@ private class Session(
                         }
                         is ManagedProjectionDisplay.Read.Video -> next.record
                     }
-                } else Scrcpy.readRecord(videoInput!!) ?: break
+                } else legacy!!.readRecord(currentVideo) ?: continue
+                if (!currentVideo()) continue
                 when (record) {
                     is ScrcpyRecord.Session -> {
                         startup.cancel(false)
@@ -1142,18 +1204,10 @@ private class Session(
                             send(Frame(Wire.GEOMETRY, payload = record.geometry.bytes()))
                         }
                         if (source != null) runCatching { recordManagedProjection() }
-                        // Creation is logged before this metadata by the pinned capture. Do not
-                        // launch or query while LiveScale holds the output/publication locks.
-                        if (!identifiedDisplay) {
-                            identifiedDisplay = true
-                            val id = source?.sourceDisplayId ?: ProjectionLaunchCommands.displayId(
-                                File(directory, "scrcpy-%08x.log".format(scid)).readText()).also { scrcpyNewDisplayId = it }
-                            if (id != null) launches.initialize(id)
-                        }
                     }
                     is ScrcpyRecord.Packet -> {
-                        send(Frame(Wire.VIDEO, record.stamp, record.data))
-                        if (!record.config && frames.incrementAndGet() == 1L) {
+                        if (send(Frame(Wire.VIDEO, record.stamp, record.data)) &&
+                            !record.config && frames.incrementAndGet() == 1L) {
                             firstVideoFrameMs.set((System.nanoTime() - begin) / 1_000_000)
                             firstFrame()
                         }
@@ -1166,6 +1220,7 @@ private class Session(
             throw error
         } finally {
             if (failure == null) close(reason) else closeSafely(reason, failure)
+            runCatching { recordVideoPower() }
         }
     }
 
@@ -1186,7 +1241,7 @@ private class Session(
         val trace = inputTrace
         if (frame.channel in setOf(Wire.TAP,Wire.TOUCH,Wire.SCROLL,Wire.PASSIVE_SCROLL,Wire.NAVIGATE,
                 Wire.MODE_CYCLE,Wire.HEAD_POINTER)) {
-            inputOperation {
+            projectedInputOperation {
                 val newControl=frame.channel != Wire.HEAD_POINTER && frame.channel != Wire.PASSIVE_SCROLL &&
                     (frame.channel != Wire.TOUCH || Touch.from(frame.payload).phase == Touch.Phase.DOWN)
                 if(newControl) refreshModeApp()
@@ -1199,6 +1254,10 @@ private class Session(
 
     private fun receiveControlBody(frame: Frame): Boolean {
         when (frame.channel) {
+            Wire.RECEIVER_POWER -> {
+                require(frame.stamp == 0L)
+                observeReceiverPower(ReceiverPower.from(frame.payload))
+            }
             Wire.PING -> { lastPingNs.set(System.nanoTime()); pongLane.submit(frame.stamp); inputOperation { refreshModeApp();modeDecision(CoordinateOperation.SNAPSHOT) } }
             Wire.SCALE_REQUEST -> {
                 requestScale(frame.stamp, ScaleRequest.from(frame.payload).scale, streamRequest = true)
@@ -1268,6 +1327,15 @@ private class Session(
         return true
     }
 
+    private fun observeReceiverPower(fact: ReceiverPower) {
+        if (!videoPower.observe(fact)) return
+        receiverUsability.powerChanged(fact.interactive)
+        if (!fact.interactive) {
+            if (receiverUsability.needsRegion()) prepareHidRegionAsync()
+            inputOperation { phoneInput.invalidate(); phoneInput.sourceLost() }
+        }
+    }
+
     override fun close() = close(SessionStopReason.OWNER_CLOSE)
 
     fun close(reason: SessionStopReason) = closeObserved(reason, null, closeWrite(), System.nanoTime())
@@ -1291,6 +1359,7 @@ private class Session(
         retireNativeResources() // Terminal store precedes resource/deadline/stock cleanup; never joins setup.
         try { release.close {
         running.set(false)
+        videoPower.retire()
         ordinaryWork.close()
         val stopStartedMs = (System.nanoTime() - begin) / 1_000_000
         val lastStartupStage = startupStage.get()
@@ -1320,7 +1389,6 @@ private class Session(
                 }
             }
 
-            phase("videoCloseMs") { runCatching { video?.close() } }
             phase("controlCloseMs") { runCatching { control?.close() } }
             phase("childReleaseMs") { server?.let { process ->
                 childRelease = OwnedChildRelease.release(process)
@@ -1368,10 +1436,8 @@ private class Session(
         check(server?.isAlive != true) { "Owned stock child release incomplete" }
         launchRelease.getOrThrow()
         } } finally { inputTrace?.close() }
-        if (managedDisplayFactory != null) {
-            synchronized(managedDisplayGate) { managedTransportRetired = true }
-            tryReleaseManagedDisplay(cameraMediaOwner.snapshot())
-        }
+        synchronized(managedDisplayGate) { managedTransportRetired = true }
+        tryReleaseManagedDisplay(cameraMediaOwner.snapshot())
     }
 }
 

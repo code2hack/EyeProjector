@@ -47,4 +47,15 @@ fun main(){
     println("PASS manual pairing keeps Settings in front and the original pending projection resumes after pairing")
     feature.cancel(scope,"H2");wake.reconcile(feature.presentation,false);wake.retryPending();check(c.launches.size==9 && c.power.locks.none{it.isHeld})
     println("PASS actual Wake uses exact current directive/incarnation; stale or canceled H cannot restart another owner")
+    val unfulfilled = ActivationDirective("H3",true,1,"C")
+    feature.accept(ActivationReply(unfulfilled))
+    wake.request(unfulfilled)
+    check(c.launches.size==10)
+    wake.sleepObserved()
+    repeat(4) { wake.reconcile(feature.presentation,false); wake.retryPending(); wake.request(unfulfilled) }
+    check(c.launches.size==10 && c.power.locks.none{it.isHeld})
+    val afterSleep = unfulfilled.copy(wakeRevision=2)
+    feature.accept(ActivationReply(afterSleep)); wake.request(afterSleep)
+    check(c.launches.size==11 && ReceiverWake.readIntent(c.launches.last())==feature.demand())
+    println("PASS confirmed sleep suppresses old unfinished wake retries and the next distinct wake demand still runs")
 }

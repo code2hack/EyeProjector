@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VideoReadinessTest {
+    @Test fun actualSleepSuspendsInitialFrameDeadlineAndWakeStartsAFreshWait() {
+        val readiness = VideoReadiness()
+        val epoch = readiness.awaitInitialFrame(0)!!
+        val stale = readiness.expiry(6_000_000_000)!!
+        readiness.power(false, 6_000_000_000)
+        assertNull(readiness.expiry(600_000_000_000))
+        assertFalse(readiness.claim(stale))
+        readiness.power(true, 600_000_000_000)
+        assertNull(readiness.expiry(604_000_000_000))
+        assertFalse(readiness.claim(stale))
+        assertTrue(readiness.rendered(epoch))
+    }
     @Test fun existingFiveSecondFirstFrameBoundaryIsUnchanged() {
         val readiness = VideoReadiness()
         readiness.awaitInitialFrame(100)
