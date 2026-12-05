@@ -510,7 +510,7 @@ class HostBootstrap private constructor(private val context: Context) {
                     if (files == null) {
                         localDetail = "SESSION_SETUP_REQUIRED"; publish("STOPPED", localDetail, rejectedEpoch = pendingEpoch); return
                     }
-                    val endpoint = inputTraceEndpoint(CameraSourceSettings.endpointForStart(context, files.endpoint))
+                    val endpoint = inputTraceEndpoint(ProjectionSettings.endpointForStart(context, files.endpoint))
                     service.start(files.identity, files.password, files.legacyPeer, endpoint, files.pairedPeer, pendingEpoch)
                 }
                 Action.STOP -> service.stop()

@@ -35,8 +35,8 @@ class HostActivity : Activity() {
     private lateinit var phoneHid: PhoneHidPanel
     private lateinit var phoneControls: LinearLayout
     private lateinit var cameraSourceStatus: TextView
-    private var switchingCameraSource = false
-    private var cameraSwitchFromEpoch = ""
+    private var switchingProjectionSettings = false
+    private var settingsSwitchFromEpoch = ""
     private var launchFeedbackIntent = 0L
     private var launchEnabled = false
     private var launchContext = ProjectionContext()
@@ -83,13 +83,13 @@ class HostActivity : Activity() {
         }
         status.text = getString(R.string.host_status, setupText(state.setup), sessionText + "\n" + backendText(state))
         if (::cameraSourceStatus.isInitialized) {
-            if (switchingCameraSource && sessions.activationId() == null) switchingCameraSource = false
-            if (switchingCameraSource && state.sessionEpoch.isNotBlank() &&
-                state.sessionEpoch != cameraSwitchFromEpoch && session.phase == SessionPhase.STREAMING &&
-                state.backend == "STREAMING") switchingCameraSource = false
-            cameraSourceStatus.text = if (switchingCameraSource)
-                "Switching camera source: restarting projection. Reopen the camera app after restart."
-            else if (CameraSourceSettings.useGlasses(this))
+            if (switchingProjectionSettings && sessions.activationId() == null) switchingProjectionSettings = false
+            if (switchingProjectionSettings && state.sessionEpoch.isNotBlank() &&
+                state.sessionEpoch != settingsSwitchFromEpoch && session.phase == SessionPhase.STREAMING &&
+                state.backend == "STREAMING") switchingProjectionSettings = false
+            cameraSourceStatus.text = if (switchingProjectionSettings)
+                "Restarting projection to apply the new settings."
+            else if (ProjectionSettings.useGlasses(this))
                 "Glasses camera selected for projection start. Reopen camera apps after switching; routing is not yet confirmed."
             else "Phone camera selected for projection start. Reopen camera apps after switching."
         }
@@ -133,7 +133,7 @@ class HostActivity : Activity() {
             stop.visibility = if (paired) View.VISIBLE else View.GONE
             bootstrap.refresh()
         }, { complete ->
-            switchingCameraSource = false
+            switchingProjectionSettings = false
             start.isEnabled = false; stop.isEnabled = false
             sessions.stopBeforeForget { complete(); stop.isEnabled = true }
         }, sessions.pairing, { action -> if (sessions.userControl()) action() })
@@ -147,8 +147,18 @@ class HostActivity : Activity() {
                     addView(pairingPanel); addView(status)
                     cameraSourceStatus = TextView(this@HostActivity).apply { setTextColor(Color.WHITE) }
                     addView(Switch(this@HostActivity).apply {
+                        text = "Keep projecting when Phone locks"
+                        isChecked = ProjectionSettings.useManaged(this@HostActivity)
+                        setOnCheckedChangeListener { _, enabled ->
+                            if (sessions.userControl()) {
+                                ProjectionSettings.setUseManaged(this@HostActivity, enabled)
+                                applyProjectionSettings()
+                            }
+                        }
+                    })
+                    addView(Switch(this@HostActivity).apply {
                         text = "Use Glasses camera"
-                        isChecked = CameraSourceSettings.useGlasses(this@HostActivity)
+                        isChecked = ProjectionSettings.useGlasses(this@HostActivity)
                         setOnCheckedChangeListener { _, enabled -> selectCameraSource(enabled) }
                     })
                     addView(cameraSourceStatus)
@@ -184,13 +194,17 @@ class HostActivity : Activity() {
 
     private fun selectCameraSource(useGlasses: Boolean) {
         if (!sessions.userControl()) return
-        CameraSourceSettings.setUseGlasses(this, useGlasses)
+        ProjectionSettings.setUseGlasses(this, useGlasses)
+        applyProjectionSettings()
+    }
+
+    private fun applyProjectionSettings() {
         val backend = bootstrap.status()
         val active = sessions.activationId() != null || sessions.state().phase.active ||
             backend.backend in setOf("READY", "SESSION_STARTING", "STREAMING", "STARTING")
         if (active) {
-            cameraSwitchFromEpoch = backend.sessionEpoch
-            switchingCameraSource = true
+            settingsSwitchFromEpoch = backend.sessionEpoch
+            switchingProjectionSettings = true
             // Existing ordered ownership retires the old H before admitting this fresh H's backend.
             // It waits for actual original release; an ordinary later Stop cancels this queued H.
             sessions.stop()
