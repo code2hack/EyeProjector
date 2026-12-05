@@ -35,7 +35,10 @@ if a.callers:
     files.remove(root / 'directhost/src/test/hidnavigation/ActivationBoundary.kt')
     files += [host / 'hid' / (n + '.kt') for n in ['PhoneHidRuntime', 'PhoneHidKeyService']]
     files += [host / 'activation/HidWakeRequest.kt', suite / 'CallerTest.kt']
+    files += [host / 'activation/snapshot' / (n + '.kt') for n in [
+        'PhoneHidSnapshotLease', 'NativeSnapshotRegion', 'SnapshotWord']]
     files += sorted((suite / 'caller-doubles').glob('*.kt'))
+    files += sorted((suite.parent / 'snapshot/transport/doubles').glob('*.kt'))
 cache = Path(os.environ.get('GRADLE_USER_HOME', Path.home() / '.gradle')) / 'caches/modules-2/files-2.1'
 coordinates = [
     ('org.jetbrains.kotlin', 'kotlin-compiler-embeddable', '2.2.21'),
@@ -74,7 +77,7 @@ commands = {
             'com.code2hack.eyeprojector.directhost.hid.CallerTest' if a.callers else
             'com.code2hack.eyeprojector.directhost.hid.ProfilesTest'],
 }
-scope = ('Actual full PhoneHidRuntime and KeyService + profiles/bindings/controller/pin/notification/panel/learning callers. Session/snapshot availability and target routes are explicit doubles; no extraction of Runtime/KeyService source.' if a.callers else
+scope = ('Actual full PhoneHidRuntime, KeyService, profiles/bindings/controller/pin/panel and Kotlin native snapshot lease/region. Session facade, target routes and Android/JNI memory primitives are explicit doubles.' if a.callers else
          'Actual profiles/bindings/controller/pin/notification/panel/learning components. Panel Runtime composition is an explicit test boundary.')
 result = {'actualRuntimeKeyServiceCallers': a.callers, 'scope': scope + ' In-memory Android preferences, queued main Handler, Shizuku/Binder/service boundaries. No Android/OS/native-grab/physical HID acceptance.',
           'inputs': inputs, 'runnerSha256': sha(Path(__file__)),

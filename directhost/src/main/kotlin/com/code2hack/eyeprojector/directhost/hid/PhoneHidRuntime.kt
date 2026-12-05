@@ -32,7 +32,8 @@ internal class PhoneHidRuntime private constructor(context: Context) {
     private var settingUp = false
     private var reconcileQueued = false
     private var replaceSnapshot = false
-    // An admitted setup obligation survives the raw DOWN/UP frame. It grants no target action.
+    // An accepted attachment or completed Lock/Wake may await the native reader under its original H.
+    // Ordinary input feedback and snapshot observations cannot create this obligation.
     private var pendingSetup: HidInputAuthority? = null
     private val preferences = app.getSharedPreferences("phone_hid_bindings", Context.MODE_PRIVATE)
     private val profiles = PhoneHidProfiles(
@@ -76,17 +77,10 @@ internal class PhoneHidRuntime private constructor(context: Context) {
         },
         { operation, complete -> writer.execute { try { operation() } finally { main.post { complete() } } } },
         SystemClock::uptimeMillis,
-        ::publish,
+        ::publishInput,
         object : PhoneHidActivation {
             override fun needsWake() = true // Production uses the typed capture below, never this compatibility port.
-            override fun capture(): PhoneHidCapture {
-                val captured = snapshot.capture(sessions.captureHidAuthority())
-                if (captured.disposition == PhoneHidDisposition.UNKNOWN) {
-                    if (captured.wake?.setupReason == HidSetupReason.RETIRED) replaceSnapshot = true
-                    scheduleSnapshot()
-                }
-                return captured
-            }
+            override fun capture() = snapshot.capture(sessions.captureHidAuthority())
             override fun request(cause: ActivationCause) { request(cause, capture()) }
             override fun request(cause: ActivationCause, capture: PhoneHidCapture) {
                 // An attachment already qualified as usable joins that captured owner without latest-H effects.
@@ -94,6 +88,7 @@ internal class PhoneHidRuntime private constructor(context: Context) {
                 val wake = capture.wake ?: return
                 val h = sessions.requestHidActivation(wake) ?: return
                 if (capture.disposition == PhoneHidDisposition.UNKNOWN) {
+                    if (wake.setupReason == HidSetupReason.RETIRED) replaceSnapshot = true
                     pendingSetup = wake.authority.copy(handle = h)
                     scheduleSnapshot()
                 }
@@ -161,6 +156,7 @@ internal class PhoneHidRuntime private constructor(context: Context) {
         reconcileSelectedProfile()
         val available = nativeConnected || (accessibilityConnected && !pin.ownsRoute)
         if (controller.connected != available) controller.connection(available)
+        scheduleSnapshot()
     }
 
     init {
@@ -258,6 +254,10 @@ internal class PhoneHidRuntime private constructor(context: Context) {
     fun refresh() { serviceEnabled = readEnabled(); pin.refresh(); publish() }
     private fun publish() {
         scheduleSnapshot()
+        publishInput()
+    }
+
+    private fun publishInput() {
         observers.toList().forEach { try { it() } catch (_: Exception) { /* UI observers do not own input. */ } }
     }
 

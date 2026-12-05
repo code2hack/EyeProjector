@@ -331,9 +331,9 @@ class ProfilesTest {
             assertEquals("Mode: Remote A: Key 30 · 2 clicks", row("Mode"))
             a.assign(PhoneHidAction.LOCK, binding("A", gesture = PhoneHidGesture.LONG)); panel.refresh()
             assertEquals("Home: Unassigned", row("Home")); assertTrue(row("Back").endsWith("Short press"))
-            assertTrue(row("Mode").endsWith("2 clicks")); assertTrue(row("Lock").endsWith("Long press"))
+            assertTrue(row("Mode").endsWith("2 clicks")); assertTrue(row("Lock/Wake").endsWith("Long press"))
             a.assign(PhoneHidAction.TAP, binding("A")); panel.refresh()
-            for (label in listOf("Back", "Home", "Mode", "Lock")) assertEquals("$label: Unassigned", row(label))
+            for (label in listOf("Back", "Home", "Mode", "Lock/Wake")) assertEquals("$label: Unassigned", row(label))
             assertEquals("Tap: Remote A: Key 30 · Short press", row("Tap"))
         } finally { executor(pin).shutdownNow() }
     }

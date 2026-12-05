@@ -45,14 +45,16 @@ and retains the source bytes.
 For the real Android fallback caller composition, add `--callers` with another new
 evidence directory. This compiles the complete production `PhoneHidRuntime` and
 `PhoneHidKeyService` with the actual profile/controller/pin/panel/notification
-sources. It runs seven caller regressions plus the same 14 bindings checks. The
-session facade, snapshot availability/target routes and Android framework remain
-explicit doubles; Runtime and KeyService are neither extracted nor substituted.
+sources, the native snapshot lease and its Kotlin reader and writer. The session
+facade, target routes, Android framework and native memory primitives use host doubles.
 It verifies actual migrated-key dispatch, mixed-profile explicit UI selection,
 persisted selection/restart, transient attachment IDs, disconnect/identity loss,
 native pin/release preemption and original fallback restoration, stale terminals,
 selection read/write failure, selected-profile reset, canceled learning callbacks and
-original-profile queued writes. Executors are bounded and shut down after tests.
+original-profile queued writes. Lock/Wake checks cover the actual pinned and Android
+fallback callers, blocked keys and learning, published NONE and unestablished
+snapshots, original setup reconciliation, duplicate edges, and saved gesture and
+label compatibility. Executors are bounded and shut down after tests.
 
 One Android fallback intent is restored from `phone_hid_bindings/android_profile`,
 or from the sole actual saved Android identity when no choice exists. Multiple
