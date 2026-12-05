@@ -15,6 +15,12 @@ For current v0.3 development, Bluetooth input controllers connect **only to the 
 - [RUNBOOK.md](RUNBOOK.md): engineering toolchain and baseline build/debug procedures.
 - [AGENTS.md](AGENTS.md): agent roles, coordination and publication.
 
-The build contains `directhost` (Phone), `directrg` (Glasses), `protocol` and `hostprobe` (controlled fixtures). The advanced managed/virtual-camera path requires supported Android framework APIs and an authorized backend; minimum SDK alone is not a compatibility guarantee. The native pad/power helper is manually bootstrapped, and the approximately three-second stock native hold limit remains accepted; Phone HID supports longer holds.
+The build contains `directhost` (Phone), `directrg` (Glasses), `protocol` and `hostprobe` (controlled fixtures). The advanced managed/virtual-camera path requires supported Android framework APIs and an authorized backend. The stock native hold limit is approximately three seconds. Phone HID supports longer holds.
+
+## Start the Rokid helper from the Phone
+
+Open EyeProjector on both devices, then tap **ADB** on the paired Phone. For first-time setup, enable **Wireless debugging** in the Rokid’s Developer options, select **Pair device with pairing code**, and enter the six digits on the Phone. EyeProjector obtains the ports from the paired glasses and remembers its Android debugging key across app restarts.
+
+After the Phone shows **ADB connected**, tap **Check/Start helper** to check the native pad and power helper and start it after a glasses reboot. **Open and connect 5555** optionally switches to Android’s legacy unencrypted TCP transport on the same glasses. The helper also works over the encrypted wireless connection.
 
 Private identities, device addresses, credentials and development runtime records stay outside public source. Historical v0.1 behavior remains in [its run record](docs/runs/v0.1.md).

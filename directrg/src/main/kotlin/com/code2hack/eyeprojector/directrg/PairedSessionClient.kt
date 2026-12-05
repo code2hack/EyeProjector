@@ -303,7 +303,8 @@ private class ControlOpen(val observation: ControlObservation, val opened: (Sock
     override fun invoke(socket: Socket) = opened(socket)
 }
 
-private fun pairedControl(directory: File, request: SessionControl.Request, opened: (Socket) -> Unit): SessionState? {
+internal fun pairedControl(directory: File, request: SessionControl.Request, opened: (Socket) -> Unit,
+                           adb: AdbSetup.Receiver? = null): SessionState? {
     val observation = (opened as? ControlOpen)?.observation
     controlTelemetry { observation?.source = "PEER_LOOKUP" }
     val peer = PeerStore(directory).pairedPeer()
@@ -316,7 +317,7 @@ private fun pairedControl(directory: File, request: SessionControl.Request, open
         observation?.pairingPort = peer.endpoint.pairingPort
         observation?.source = "PAIRED_CONTROL"
     }
-    return SessionControl.exchange(directory, peer, request, opened).also {
+    return SessionControl.exchange(directory, peer, request, adb, opened).also {
         controlTelemetry { observation?.authenticated = true }
     }
 }

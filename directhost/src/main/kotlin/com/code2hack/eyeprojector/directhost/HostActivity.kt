@@ -145,6 +145,12 @@ class HostActivity : Activity() {
                 phoneControls = LinearLayout(this@HostActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     addView(pairingPanel); addView(status)
+                    addView(Button(this@HostActivity).apply {
+                        text = "ADB"; isAllCaps = false
+                        setOnClickListener {
+                            startActivity(Intent(this@HostActivity, com.code2hack.eyeprojector.directhost.adb.RokidAdbActivity::class.java))
+                        }
+                    })
                     cameraSourceStatus = TextView(this@HostActivity).apply { setTextColor(Color.WHITE) }
                     addView(Switch(this@HostActivity).apply {
                         text = "Keep projecting when Phone locks"

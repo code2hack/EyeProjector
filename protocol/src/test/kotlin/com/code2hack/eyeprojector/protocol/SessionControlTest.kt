@@ -112,6 +112,50 @@ class SessionControlTest {
         }
     }
 
+    @Test fun adbSetupIsBidirectionalBeforeProjectionAndOptionalForOlderPeers() {
+        val phone = PeerStore(temporary.newFolder("phone-adb"))
+        val glasses = PeerStore(temporary.newFolder("rokid-adb"))
+        val p = phone.ensureIdentity()
+        val g = glasses.ensureIdentity()
+        val request = AdbSetup.Request(java.util.UUID.randomUUID(), true)
+        val report = AdbSetup.Report(request.id, 39951, 38745, AdbSetup.SettingsState.SETTINGS_OPEN)
+        val peerRequests = mutableListOf<AdbSetup.Request?>()
+        val phoneReports = mutableListOf<AdbSetup.Report?>()
+        val receiver = object : AdbSetup.Receiver {
+            override fun report(peer: String, localAddress: java.net.InetAddress): AdbSetup.Report {
+                assertEquals(phone.identityId(), peer)
+                assertTrue(localAddress.isLoopbackAddress)
+                return report
+            }
+            override fun requested(peer: String, request: AdbSetup.Request?) { peerRequests.add(request) }
+        }
+        val host = AdbSetup.Phone { peer, address, value ->
+            assertEquals(glasses.identityId(), peer)
+            assertTrue(address.isLoopbackAddress)
+            phoneReports.add(value)
+            request
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            ServerSocket(0).use { server ->
+                val endpoint = PeerEndpoint("127.0.0.1", server.localPort)
+                phone.remember(RememberedPeer(g, endpoint))
+                glasses.remember(RememberedPeer(p, endpoint))
+                val state = SessionState("", SessionPhase.INACTIVE)
+                for ((serverExtension, clientExtension) in listOf(host to receiver, null to receiver, host to null)) {
+                    val result = executor.submit(Callable { server.accept().use { socket ->
+                        SessionControl.serve(phone.directory, socket, serverExtension) { state }
+                    } })
+                    assertEquals(state, SessionControl.exchange(glasses.directory, glasses.pairedPeer()!!,
+                        SessionControl.Request(SessionControl.Operation.STATUS), clientExtension) {})
+                    result.get(8, TimeUnit.SECONDS)
+                }
+                assertEquals(listOf(report), phoneReports)
+                assertEquals(listOf(request), peerRequests)
+            }
+        } finally { executor.shutdownNow() }
+    }
+
     @Test fun unpairedIdentityNeverReachesSessionCommandHandler() {
         val phone = PeerStore(temporary.newFolder("phone"))
         val glasses = PeerStore(temporary.newFolder("glasses"))

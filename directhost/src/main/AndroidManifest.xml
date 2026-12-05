@@ -31,6 +31,8 @@
         <activity android:name=".InputFixtureActivity" android:exported="true" />
         <activity android:name=".AvFixtureActivity" android:exported="true" />
         <activity android:name=".FixtureActivity" android:exported="true" />
+        <activity android:name=".adb.RokidAdbActivity" android:exported="false" />
+        <service android:name=".adb.RokidAdbService" android:process=":rokid_adb" android:exported="false" />
         <activity android:name=".HostActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

@@ -72,8 +72,9 @@ class PhoneSessionController private constructor(context: Context) {
     private lateinit var controller: SessionController
     @Volatile private lateinit var activation: PhoneActivationEngine
     private val remoteControls = java.util.concurrent.ConcurrentHashMap<RemoteControlKey, RemoteControlReceipt>()
+    internal val adbRequests = com.code2hack.eyeprojector.directhost.adb.PhoneAdbRequests()
     val pairing = LanPairing(store, PeerRole.PHONE, ::invalidateState, { socket ->
-        SessionControl.serve(store.directory, socket, ::command)
+        SessionControl.serve(store.directory, socket, adbRequests, ::command)
     })
 
     val appScales = AppScaleCoordinator(AppScalePreferences.open(context), object : AppScaleBackend {
@@ -596,6 +597,7 @@ class PhoneSessionController private constructor(context: Context) {
     }
 
     fun stopBeforeForget(complete: () -> Unit) {
+        adbRequests.clear()
         if (!userControl()) return
         stop()
         pendingForget.set(complete)
