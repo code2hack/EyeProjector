@@ -728,9 +728,18 @@ private class Session(
             }
         })
     }
+    // Back completes in this FIFO turn after PhoneInputMerger releases its emission ticket.
+    // The launcher may need that ticket to finish an earlier app or Home launch.
+    private var backAfterInput: (() -> Unit)? = null
     private fun inputOperation(action: () -> Unit) = ordinaryWork.submit {
-        try { if (running.get()) action() }
+        try {
+            if (running.get()) {
+                action()
+                backAfterInput?.invoke()
+            }
+        }
         catch (error: Exception) { closeSafely(sessionFailureReason(error,control=true),error) }
+        finally { backAfterInput = null }
     }
     /** Only this FIFO invokes app persistence/foreground queries, never while holding controlLock. */
     private fun modeDecision(operation: CoordinateOperation, point: Tap? = null): CoordinateModeResult {
@@ -749,7 +758,7 @@ private class Session(
     private val coordinateInput=CoordinateInputRouter(::modeDecision,inputControls::touch,inputControls::tap,inputControls::scroll)
     private fun cancelOrdinaryInput(): Boolean { coordinateInput.cancel();return inputControls.cancel() }
     private val phoneInput = PhoneInputMerger(controlLock,SystemClock::uptimeMillis,
-        { deadline,action -> scheduleInput(deadline,ordinaryWork,action) },{ geometry.get() },
+        ::scheduleInput,{ geometry.get() },
         coordinateInput::touch,{ coordinateInput.scroll(it) },::phoneNavigation,{ cancelOrdinaryInput() },
         { event -> if (running.get()) send(Frame(Wire.RECEIVER_INPUT,payload=event.bytes())) },{ running.get() },
         hidMode = { modeDecision(CoordinateOperation.CYCLE) },
@@ -763,11 +772,8 @@ private class Session(
             }
             point.projected && modeDecision(operation,point.target()).consumed && operation != CoordinateOperation.SNAPSHOT
         })
-    private fun scheduleInput(deadline: Long, work: InputWork, action: () -> Unit): () -> Unit {
-        val task = timer.schedule({ work.submit {
-            try { if (running.get()) action() }
-            catch (error: Exception) { closeSafely(sessionFailureReason(error, control = true), error) }
-        } }, (deadline - SystemClock.uptimeMillis()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
+    private fun scheduleInput(deadline: Long, action: () -> Unit): () -> Unit {
+        val task = timer.schedule({ inputOperation(action) }, (deadline - SystemClock.uptimeMillis()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
         return { task.cancel(false); Unit }
     }
     private var server: java.lang.Process? = null
@@ -798,25 +804,24 @@ private class Session(
         if (action == Navigation.BACK && coordinateInput.back()) return
         val originalControl = receiveUserControl()
         val originalSource = receiverUsability.snapshot().fact
-        val commit: () -> Boolean = { commitUserControl(originalControl, originalSource) }
-        val current: () -> Boolean = { currentUserControl(originalControl,originalSource) }
         when (action) {
-            Navigation.BACK -> {
-                val original = receiverUsability.snapshot().fact
-                launches.contextualBack(commit,current, onGrid = {
-                    val latest = receiverUsability.snapshot()
-                    val fact = latest.fact
-                    if (running.get() && !latest.retired && original != null && fact != null &&
-                        fact.ownerEpoch == original.ownerEpoch && fact.incarnation == original.incarnation &&
-                        fact.inputRevision == original.inputRevision && fact.mode == original.mode) {
-                        send(Frame(Wire.RECEIVER_INPUT, payload = ReceiverInput(ReceiverInputKind.PANEL, original.inputRevision).bytes()))
-                    }
-                }, onApp = {
-                    inputOperation { if (current()) inputControls.navigate(Navigate(action, size)) }
-                })
-            }
-            Navigation.HOME, Navigation.CONTEXTUAL_HOME -> launches.contextualHome(commit,current)
+            Navigation.BACK -> backAfterInput = { finishBack(size, originalControl, originalSource) }
+            Navigation.HOME, Navigation.CONTEXTUAL_HOME -> launches.contextualHome(
+                { commitUserControl(originalControl, originalSource) },
+                { currentUserControl(originalControl, originalSource) })
         }
+    }
+
+    private fun finishBack(size: Geometry, original: SessionInputReceipt, source: ReceiverUsability?) {
+        if (!currentUserControl(original, source)) return
+        val onGrid = launches.observeGrid() ?: return
+        if (!currentUserControl(original, source) || !commitUserControl(original, source) ||
+            !currentUserControl(original, source)) return
+        if (onGrid) {
+            if (source != null) {
+                send(Frame(Wire.RECEIVER_INPUT, payload = ReceiverInput(ReceiverInputKind.PANEL, source.inputRevision).bytes()))
+            }
+        } else inputControls.navigate(Navigate(Navigation.BACK, size))
     }
 
     private fun commitUserControl(original: SessionInputReceipt,

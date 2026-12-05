@@ -149,36 +149,29 @@ class ProjectedAppLaunchTest {
         val adapter = object : Adapter() {
             override fun foregroundComponent(displayId: Int): String { assertEquals(47, displayId); return component }
         }
-        var panels = 0
-        var backs = 0
         ProjectedAppLaunch("context:source", adapter, beforeLaunch = { touch.cancel() }).use { launcher ->
             launcher.initialize(47); launcher.snapshot(true)
-            fun back() {
-                touch.touch(Touch(Touch.Phase.DOWN, 71, Tap(40, 50, size)))
-                launcher.contextualBack(null, null, { assertFalse(touch.holding); panels++ }, { assertFalse(touch.holding); backs++ })
-                launcher.snapshot(true)
-                assertFalse(touch.holding)
-            }
-            back()
-            assertEquals(1, backs); assertEquals(0, panels); assertEquals(1, adapter.calls.size)
+            assertEquals(false, launcher.observeGrid())
+            assertEquals(1, adapter.calls.size)
             for (grid in listOf(ProjectionLaunchCommands.HOME_COMPONENT,
                 "${ProjectionLaunchCommands.HOME_PACKAGE}/${ProjectionLaunchCommands.HOME_PACKAGE}.ProjectedHomeActivity")) {
                 component = grid
-                back()
+                touch.touch(Touch(Touch.Phase.DOWN, 71, Tap(40, 50, size)))
+                assertEquals(true, launcher.observeGrid())
+                assertTrue(touch.holding) // Query itself must not call back into input.
                 launcher.contextualHome(); assertNull(launcher.currentModePackage())
+                assertFalse(touch.holding)
                 assertEquals(1, adapter.calls.size) // Home retains the current grid Activity.
             }
-            assertEquals(2, panels); assertEquals(1, backs)
             component = "${ProjectionLaunchCommands.HOME_PACKAGE}/.HostActivity"
-            back()
-            assertEquals(2, backs); assertEquals(2, panels)
+            assertEquals(false, launcher.observeGrid())
             launcher.contextualHome(); launcher.snapshot(true)
             assertEquals(2, adapter.calls.size)
             assertTrue(adapter.calls.all { it.first == 47 && it.third })
         }
     }
 
-    @Test fun contextualBackObservationReturningAfterCloseCannotOpenAnotherPanel() {
+    @Test fun gridObservationReturningAfterCloseIsUnavailable() {
         val entered = CountDownLatch(1); val finish = CountDownLatch(1)
         var block = false
         val adapter = object : Adapter() {
@@ -191,16 +184,16 @@ class ProjectedAppLaunchTest {
             }
             override fun close() { super.close(); finish.countDown() }
         }
-        val panels = java.util.concurrent.atomic.AtomicInteger()
+        val caller = Executors.newSingleThreadExecutor()
         val launcher = ProjectedAppLaunch("retiring:source", adapter) {}
         try {
             launcher.initialize(47); launcher.snapshot(true); block = true
-            launcher.contextualBack(null, null, { panels.incrementAndGet() }, { error("app callback") })
+            val observation = caller.submit<Boolean?> { launcher.observeGrid() }
             assertTrue(entered.await(2, TimeUnit.SECONDS))
             launcher.close()
-            assertEquals(0, panels.get())
+            assertNull(observation.get(2, TimeUnit.SECONDS))
             assertEquals(ProjectionLaunchStatus.CLOSED, launcher.snapshot().status)
-        } finally { finish.countDown(); launcher.close() }
+        } finally { finish.countDown(); launcher.close(); caller.shutdownNow() }
     }
 
     @Test fun failedHelperReleaseIsRetriedAndConcurrentCloseWaitsForCompletion() {

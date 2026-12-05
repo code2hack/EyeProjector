@@ -34,15 +34,17 @@ activity_blocks += [blocks.block(activity, r'^    override fun onBackPressed\(')
 activity_blocks += [blocks.block(activity, r'^    private data class NavigationContext\(')]
 activity_blocks += [re.search(r'^    private fun navigationContext\(\).*?root.width, root.height\)', activity, re.M | re.S).group()]
 context = re.search(r'^    internal val projectionContext:.*$', activity, re.M).group()
-phone_names = ['phoneNavigation', 'receiveUserControl', 'commitUserControl', 'currentUserControl']
-phone_blocks = [blocks.block(session, rf'^    (?:private )?fun {name}\(') for name in phone_names]
-wire = blocks.block(session, r'^            Wire.NAVIGATE -> ')
+phone_names = ['phoneNavigation', 'finishBack', 'receiveUserControl', 'commitUserControl', 'currentUserControl',
+               'inputOperation', 'receiveControl', 'phoneHidEdge', 'phoneHidStampedEdge', 'scheduleInput']
+phone_blocks = [blocks.block(session, rf'^    (?:private |override )?fun {name}\(') for name in phone_names]
+phone_blocks += [re.search(r'^    private var backAfterInput:.*$', session, re.M).group()]
+wire = [blocks.block(session, rf'^            Wire.{channel} -> ') for channel in ['NAVIGATE', 'TAP', 'SCROLL', 'HEAD_POINTER']]
 generated_activity = out / 'ActivityNavigationBoundary.kt'
 generated_activity.write_text((suite / 'ActivityBoundary.kt').read_text()
     .replace('// ACTUAL_CONTEXT', context).replace('// ACTUAL_ACTIVITY_METHODS', '\n'.join(activity_blocks)))
 generated_phone = out / 'PhoneNavigationBoundary.kt'
 generated_phone.write_text((suite / 'PhoneBoundary.kt').read_text()
-    .replace('// ACTUAL_WIRE_NAVIGATE', wire).replace('// ACTUAL_PHONE_METHODS', '\n'.join(phone_blocks)))
+    .replace('// ACTUAL_WIRE_INPUT', '\n'.join(wire)).replace('// ACTUAL_PHONE_METHODS', '\n'.join(phone_blocks)))
 files = [generated_activity, generated_phone, suite / 'Framework.kt', suite / 'Scenarios.kt']
 files += [suite.parent / 'kotlin/org/json/JSONObject.kt']
 files += [suite.parent / 'native-swipe-navigation/doubles' / n for n in ['Annotation.kt', 'Build.kt']]
@@ -50,7 +52,7 @@ files += [suite.parent / 'native-swipe-navigation/doubles' / n for n in ['Annota
 files += sorted((root / 'directhost/src/test/mode-routing/doubles').glob('*.kt'))
 files += [glass / (n + '.kt') for n in ['ContextualNavigation', 'NativeSwipeNavigationInput', 'CompletedReceiverInput', 'InputRetirement', 'SessionPresentation']]
 files += [host / (n + '.kt') for n in ['ProjectedAppLaunch', 'ProjectionDisplayState', 'OwnedRelease', 'PhoneTouchDispatcher', 'PlatformProjectionLaunch',
-    'input/PhoneInputMerger', 'input/CoordinateInputRouter', 'anchor/position/CoordinateAnchorController', 'anchor/position/AnchorPositionStorage']]
+    'input/PhoneInputMerger', 'input/CoordinateInputRouter', 'input/InputWork', 'anchor/position/CoordinateAnchorController', 'anchor/position/AnchorPositionStorage']]
 files += [protocol / (n + '.kt') for n in ['Wire', 'PhoneInput', 'Touch', 'ReceiverUsability', 'CameraFeed', 'ActivationControl',
     'CoordinateAnchors', 'CoordinateMode', 'PhoneHidGestureRecognizer', 'ReceiverControlSource']]
 files += [root / 'directhost/src/test/kotlin/com/code2hack/eyeprojector/directhost/ProjectedAppLaunchTest.kt']

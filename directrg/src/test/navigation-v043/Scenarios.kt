@@ -10,7 +10,11 @@ import java.util.concurrent.TimeUnit
 /** Real semantic entry points on host API boundaries; no firmware or physical release claims. */
 fun main() {
     var passed = 0
-    fun scenario(name: String, run: () -> Unit) { run(); println("PASS $name"); passed++ }
+    val failures = mutableListOf<String>()
+    fun scenario(name: String, run: () -> Unit) {
+        try { run(); println("PASS $name"); passed++ }
+        catch (error: Throwable) { failures.add(name); println("FAIL $name"); error.printStackTrace(System.out) }
+    }
     fun settle(a: ActivityNavigationBoundary, p: PhoneNavigationBoundary) {
         repeat(2) {
             val source = a.session!!
@@ -82,7 +86,7 @@ fun main() {
                 press(a, p, ContextualNavigationAction.BACK)
                 check(p.anchors.snapshot().positions == listOf(AnchorPosition(10.0, 20.0)))
                 check(p.controls.isEmpty() && p.events.isEmpty() && !a.presentation.panelVisible)
-                check(p.observations == observations + 2) // Only settle barriers, no navigation foreground decision.
+                check(p.observations == observations + 3) // Mode refresh plus two settle barriers.
             }
         }
     }
@@ -124,12 +128,16 @@ fun main() {
     }
     scenario("late foreground Back result cannot emit panel after original usability changes") {
         PhoneNavigationBoundary().use { p ->
-            val entered = CountDownLatch(1); val release = CountDownLatch(1)
-            p.beforeObservation = { entered.countDown(); check(release.await(2, TimeUnit.SECONDS)) }
-            p.wire(Navigation.BACK); check(entered.await(2, TimeUnit.SECONDS))
-            p.receiverUsability.value = p.receiverUsability.value.copy(fact = p.receiverUsability.value.fact!!.copy(inputRevision = 700))
-            release.countDown(); p.beforeObservation = {}; p.settle()
+            val (entered, release) = p.holdForeground()
+            try {
+                p.wire(Navigation.BACK); check(entered.await(2, TimeUnit.SECONDS))
+                p.receiverUsability.value = p.receiverUsability.value.copy(fact = p.receiverUsability.value.fact!!.copy(
+                    incarnation = ReceiverIncarnation("replacement", 2), inputRevision = 700))
+            } finally { release.countDown() }
+            p.settle()
             check(p.events.isEmpty() && p.controls.isEmpty())
+            p.wire(Navigation.BACK); p.settle()
+            check(p.events.single().revision == 700L)
         }
     }
     scenario("stale completed Back and Home leave replacement revision alone") {
@@ -166,5 +174,60 @@ fun main() {
             check(p.controls.size == 1 && p.events.isEmpty())
         }
     }
+    for (route in listOf("native NAVIGATE", "stamped Phone HID", "Phone HID gesture deadline")) {
+        fun back(p: PhoneNavigationBoundary) {
+            when (route) {
+                "native NAVIGATE" -> p.wire(Navigation.BACK)
+                "stamped Phone HID" -> p.hid(PhoneHidAction.BACK, true, 0, stamped = true)
+                else -> p.hid(PhoneHidAction.BACK, true, 0, stamped = true, bindings = mapOf(
+                    PhoneHidAction.BACK to PhoneHidGesture.SINGLE, PhoneHidAction.HOME to PhoneHidGesture.clicks(2)))
+            }
+        }
+        scenario("$route injects ordinary Back before already queued Tap and Scroll") {
+            PhoneNavigationBoundary().use { p ->
+                p.component = "ordinary.app/.NestedActivity"
+                val (entered, release) = p.holdForeground()
+                try {
+                    back(p); check(entered.await(2, TimeUnit.SECONDS))
+                    p.tap(); p.scroll()
+                } finally { release.countDown() }
+                p.settle()
+                check(p.effects.toList() == listOf("stock:0", "stock:2", "stock:3")) { "Effect order: ${p.effects}" }
+            }
+        }
+    }
+    for (component in listOf(ProjectionLaunchCommands.HOME_COMPONENT, "ordinary.app/.NestedActivity")) {
+        scenario("Stop during foreground Back discards original pending work from $component") {
+            PhoneNavigationBoundary().use { original ->
+                original.component = component
+                val (entered, release) = original.holdForeground()
+                try {
+                    original.wire(Navigation.BACK); check(entered.await(2, TimeUnit.SECONDS))
+                    original.tap()
+                    original.close(); original.awaitInputStopped()
+                } finally { release.countDown() }
+                PhoneNavigationBoundary().use { next ->
+                    next.component = "replacement.app/.Main"
+                    next.tap(); next.settle()
+                    check(original.effects.isEmpty())
+                    check(next.effects.single() == "stock:2")
+                }
+            }
+        }
+    }
+    scenario("grid Back stays ahead of Tap while an earlier Home query needs the merger") {
+        PhoneNavigationBoundary().use { p ->
+            val committing = CountDownLatch(1)
+            p.beforeBackMode = {
+                p.queueHomeDuringBack(committing)
+                check(committing.await(2, TimeUnit.SECONDS))
+            }
+            p.wire(Navigation.BACK); p.tap()
+            p.settle()
+            check(p.effects.toList() == listOf("receiver:PANEL", "stock:2")) { "Effect order: ${p.effects}" }
+            check(p.launchesCount == 1)
+        }
+    }
     println("PASS $passed navigation scenarios; explicit Android/session/transport/cancellation boundaries, no physical proof")
+    check(failures.isEmpty()) { failures.joinToString() }
 }

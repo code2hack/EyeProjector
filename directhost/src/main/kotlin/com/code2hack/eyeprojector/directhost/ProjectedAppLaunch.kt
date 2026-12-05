@@ -122,17 +122,26 @@ internal class ProjectedAppLaunch(
         }
     }
 
-    fun contextualBack(commitOriginal: (() -> Boolean)?, currentOriginal: (() -> Boolean)?,
-        onGrid: () -> Unit, onApp: () -> Unit) = synchronized(admission) {
-        if (closed.get()) return@synchronized
-        executor.execute {
-            val display = state.get().displayId ?: return@execute
-            if (closed.get()) return@execute
-            val component = runCatching { adapter.foregroundComponent(display) }.getOrNull()
-            if (closed.get()) return@execute
-            if (commitOriginal != null) { if (!commitOriginal()) return@execute } else beforeLaunch()
-            if (closed.get() || Thread.currentThread().isInterrupted || currentOriginal?.invoke() == false) return@execute
-            if (ProjectionLaunchCommands.isHome(component)) onGrid() else onApp()
+    /** Passive query on the launch lane. The caller retains its input turn and applies the result. */
+    fun observeGrid(): Boolean? {
+        val future = synchronized(admission) {
+            val display = state.get().displayId ?: return null
+            if (closed.get()) return null
+            executor.submit<Boolean> {
+                ProjectionLaunchCommands.isHome(runCatching { adapter.foregroundComponent(display) }.getOrNull())
+            }
+        }
+        return try {
+            future.get(12, TimeUnit.SECONDS).takeUnless { closed.get() }
+        } catch (_: TimeoutException) {
+            future.cancel(true)
+            null
+        } catch (_: InterruptedException) {
+            future.cancel(true)
+            Thread.currentThread().interrupt()
+            null
+        } catch (_: Exception) {
+            null
         }
     }
 
