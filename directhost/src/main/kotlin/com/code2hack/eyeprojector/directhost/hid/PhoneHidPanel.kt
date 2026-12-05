@@ -188,7 +188,7 @@ internal class PhoneHidPanel(context: Context, private val runtime: PhoneHidRunt
         PhoneHidAction.SCROLL_UP -> "Scroll up"
         PhoneHidAction.BACK -> "Back"
         PhoneHidAction.HOME -> "Home"
-        PhoneHidAction.LOCK -> "Lock"
+        PhoneHidAction.LOCK -> "Lock/Wake"
         PhoneHidAction.MODE -> "Mode"
     }
 }

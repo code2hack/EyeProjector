@@ -45,10 +45,9 @@ class PhoneHidKeyService : AccessibilityService(), InputManager.InputDeviceListe
         }
         if (source.pin.ownsRoute)
             return input.consumeRetired(event.deviceId, event.keyCode, event.scanCode, event.downTime, phase) ||
-                input.consumeWake(event.deviceId, event.keyCode, event.scanCode, event.downTime, phase)
+                input.consumeUnavailablePress(event.deviceId, event.keyCode, event.scanCode, event.downTime, phase)
         if (!source.recognizeInput()) return input.discardRaw(event.deviceId,event.keyCode,event.scanCode,event.downTime,phase)
         if (input.consumeRetired(event.deviceId, event.keyCode, event.scanCode, event.downTime, phase)) return true
-        if (input.consumeWake(event.deviceId, event.keyCode, event.scanCode, event.downTime, phase)) return true
         if (input.consumePassed(event.deviceId, event.keyCode, event.scanCode, event.downTime, phase)) return false
         val device = event.device ?: return input.consumeUnavailable(event.deviceId, event.keyCode,
             event.scanCode, event.downTime, phase, event.repeatCount)

@@ -11,6 +11,8 @@ import android.widget.Button
 import android.widget.Spinner
 import android.widget.TextView
 import com.code2hack.eyeprojector.directhost.PhoneSessionController
+import com.code2hack.eyeprojector.directhost.activation.PhoneHidDisposition
+import com.code2hack.eyeprojector.directhost.activation.snapshot.SnapshotWord
 import com.code2hack.eyeprojector.protocol.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -48,24 +50,170 @@ class CallerTest {
     }
     private fun close(runtime: PhoneHidRuntime, service: PhoneHidKeyService?) {
         service?.onDestroy()
+        runtime.controller.connection(false)
+        sessions.stateChanged()
         pump(runtime)
         executor(runtime.pin, "lane").shutdownNow(); executor(runtime, "writer").shutdownNow()
+        sessions.snapshot.close()
         MainQueue.drain(); resetSingleton()
     }
-    private fun context(entries: Map<PhoneHidAction, PhoneHidBinding>): Context {
+    private fun context(entries: Map<PhoneHidAction, PhoneHidBinding>, snapshotMode: Int? = SnapshotWord.PROJECTED): Context {
         resetSingleton(); MainQueue.drain()
         ContextServices.inputManager.devices.clear(); Shizuku.connections.clear()
-        PhoneSessionController.fixture.calls.clear()
+        sessions.calls.clear(); sessions.wakeRequests.clear()
+        sessions.openSnapshot(snapshotMode)
+        SystemClock.now = 0L
         val context = Context()
         context.getSharedPreferences("phone_hid_bindings", 0).values["bindings"] = PhoneHidBindings.encode(entries)
         context.getSharedPreferences("pairing", 0).values["identity"] = "preserved pairing"
         return context
     }
     private fun press(service: PhoneHidKeyService, device: InputDevice?, at: Long,
-                      down: Long = at, up: Boolean = false, id: Int = device?.id ?: -1): Boolean =
+                      down: Long = at, up: Boolean = false, id: Int = device?.id ?: -1, key: Int = 30): Boolean =
         service.onKeyEvent(KeyEvent(device, if (up) KeyEvent.ACTION_UP else KeyEvent.ACTION_DOWN,
-            30, 90, down, at, deviceId = id))
-    private val calls get() = PhoneSessionController.fixture.calls
+            key, 90, down, at, deviceId = id))
+    private val sessions get() = PhoneSessionController.fixture
+    private val calls get() = sessions.calls
+    private val wakes get() = sessions.wakeRequests.map { it.first.disposition }
+
+    @Test fun androidFallbackBlocksAllOtherKeysAndLearningAcrossUnknownAndAsleep() {
+        Shizuku.binder = Backend()
+        val roles = PhoneHidAction.entries.filter { it != PhoneHidAction.LOCK }
+        val entries = roles.mapIndexed { index, role ->
+            role to binding(a).let { it.copy(button = it.button.copy(keyCode = 40 + index)) }
+        }.toMap()
+        val context = context(entries, snapshotMode = null)
+        val runtime = PhoneHidRuntime.get(context); val service = PhoneHidKeyService()
+        val main = field(runtime, "main") as Handler
+        try {
+            service.onServiceConnected(); pump(runtime)
+            repeat(2) { turn ->
+                val start = 1000L + turn * 10000
+                for (key in 40..(40 + roles.size)) { // Includes one unassigned button and no LOCK in the profile.
+                    val at = start + key * 30
+                    assertTrue(press(service, a, at, key = key))
+                    assertTrue(press(service, a, at + 20, at, true, key = key))
+                }
+                assertTrue(wakes.isEmpty()); assertTrue(calls.isEmpty())
+                // Learning on a key that already has LOCK still owns both edges as configuration.
+                runtime.controller.bindings.assign(PhoneHidAction.LOCK, binding(a, PhoneHidGesture.LONG))
+                runtime.controller.openPage(); runtime.controller.select(PhoneHidAction.MODE)
+                assertTrue(press(service, a, start + 3000))
+                assertTrue(press(service, a, start + 3800, start + 3000, true))
+                main.advance(start + 4500); pump(runtime)
+                runtime.controller.closePage()
+                assertTrue(wakes.isEmpty()); assertTrue(calls.isEmpty())
+                sessions.snapshot.publish(SnapshotWord.NONE)
+                sessions.stateChanged(); pump(runtime) // A subsequent snapshot cannot revive blocked inputs.
+                assertTrue(wakes.isEmpty())
+                assertEquals(PhoneHidGesture.LONG, runtime.controller.bindings.binding(PhoneHidAction.MODE)?.gesture)
+                assertNull(runtime.controller.bindings.binding(PhoneHidAction.LOCK))
+                runtime.controller.bindings.assign(PhoneHidAction.MODE, entries.getValue(PhoneHidAction.MODE))
+            }
+        } finally { close(runtime, service) }
+    }
+
+    @Test fun androidLockWakeUsesSavedLongGestureAndKeepsSetupAndProfileBoundaries() {
+        Shizuku.binder = Backend()
+        val savedLock = binding(a, PhoneHidGesture.LONG)
+        val context = context(mapOf(PhoneHidAction.LOCK to savedLock, PhoneHidAction.BACK to binding(a),
+            PhoneHidAction.HOME to binding(b)), snapshotMode = null)
+        val preferences = context.getSharedPreferences("phone_hid_bindings", 0)
+        val legacy = preferences.getString("bindings", null)
+        val runtime = PhoneHidRuntime.get(context); val service = PhoneHidKeyService()
+        try {
+            service.onServiceConnected(); pump(runtime); runtime.selectAndroidProfile(profile(a)); pump(runtime)
+            val storedProfiles = preferences.getString("profiles", null)
+            val panel = PhoneHidPanel(context, runtime) {}
+            assertTrue(panel.children.filterIsInstance<Button>().any { it.text.toString().startsWith("Lock/Wake:") &&
+                it.text.toString().endsWith("Long press") })
+            assertEquals(savedLock, runtime.controller.bindings.binding(PhoneHidAction.LOCK))
+            assertFalse(press(service, b, 1000)); assertFalse(press(service, b, 1900, 1000, true))
+            assertTrue(press(service, a, 2000)); assertTrue(press(service, a, 2020, 2000, true))
+            assertTrue(press(service, a, 2100)); assertTrue(wakes.isEmpty())
+            runtime.selectAndroidProfile(profile(b)); pump(runtime)
+            assertTrue(press(service, a, 2900, 2100, true)); assertTrue(wakes.isEmpty())
+            runtime.selectAndroidProfile(profile(a)); pump(runtime)
+            assertTrue(press(service, a, 3000)); sessions.invalidateInput(false)
+            assertTrue(press(service, a, 3900, 3000, true)); assertTrue(wakes.isEmpty())
+            assertTrue(press(service, a, 3910))
+            assertTrue(press(service, null, 4720, 3910, true, id = a.id)); assertTrue(wakes.isEmpty())
+            assertTrue(press(service, a, 4800)); assertTrue(wakes.isEmpty())
+            sessions.snapshot.publish(SnapshotWord.NONE) // The original DOWN already owns its UNKNOWN observation.
+            assertTrue(press(service, a, 5600, 4800, true))
+            assertEquals(listOf(PhoneHidDisposition.UNKNOWN), wakes)
+            assertTrue(press(service, a, 5610, 4800, true)); assertEquals(1, wakes.size)
+            sessions.stateChanged(); pump(runtime)
+            assertEquals(listOf(PhoneHidDisposition.UNKNOWN, PhoneHidDisposition.NONE), wakes)
+            assertEquals(sessions.wakeRequests.first().first.authority.copy(handle = sessions.handle),
+                sessions.wakeRequests.last().second)
+            assertTrue(calls.isEmpty())
+            sessions.snapshot.publish(SnapshotWord.PROJECTED)
+            assertTrue(press(service, a, 6000)); assertTrue(press(service, a, 6800, 6000, true))
+            press(service, a, 4800); press(service, a, 6900, 4800, true) // Old receipt after the next fresh press.
+            assertEquals(listOf("capture", "submit"), calls.map { it.first })
+            val wire = PhoneHidEdge.from(calls.last().third!!.bytes())
+            assertEquals(PhoneHidGesture.LONG, wire.candidates().getValue(PhoneHidAction.LOCK))
+            assertEquals(legacy, preferences.getString("bindings", null))
+            assertEquals(storedProfiles, preferences.getString("profiles", null))
+        } finally { close(runtime, service) }
+    }
+
+    @Test fun attachmentCanReconcileItsOwnUnknownSetupWithoutAKeyWake() {
+        Shizuku.binder = Backend()
+        val runtime = PhoneHidRuntime.get(context(mapOf(PhoneHidAction.TAP to binding(a)), snapshotMode = null))
+        val service = PhoneHidKeyService()
+        try {
+            service.onServiceConnected(); pump(runtime)
+            ContextServices.inputManager.install(a)
+            service.onInputDeviceAdded(a.id)
+            assertEquals(listOf(PhoneHidDisposition.UNKNOWN), wakes)
+            assertTrue(press(service, a, 1000)); assertTrue(press(service, a, 1020, 1000, true))
+            assertEquals(listOf(PhoneHidDisposition.UNKNOWN), wakes)
+            sessions.snapshot.publish(SnapshotWord.NONE)
+            sessions.stateChanged(); pump(runtime)
+            assertEquals(listOf(PhoneHidDisposition.UNKNOWN, PhoneHidDisposition.NONE), wakes)
+            assertTrue(calls.isEmpty())
+        } finally { close(runtime, service) }
+    }
+
+    @Test fun pinnedBinderInputsRequireCompletedSavedDoubleAndRejectOtherGenerations() {
+        val backend = Backend(); Shizuku.binder = backend
+        val button = nativeBinding()
+        val context = context(mapOf(PhoneHidAction.LOCK to button.copy(gesture = PhoneHidGesture.clicks(2)),
+            PhoneHidAction.BACK to button, PhoneHidAction.MODE to button.copy(gesture = PhoneHidGesture.LONG)))
+        val runtime = PhoneHidRuntime.get(context); val service = PhoneHidKeyService()
+        try {
+            service.onServiceConnected(); pump(runtime)
+            runtime.pin.refresh(); pump(runtime); runtime.pin.select("N"); runtime.pin.pinSelected()
+            PhoneHidPinService().onCreate(); pump(runtime)
+            assertTrue(runtime.pin.state.intercepted)
+            assertEquals(PhoneHidDisposition.USABLE, runtime.controller.activation.capture().disposition)
+            assertNull(field(runtime, "pendingSetup"))
+            sessions.wakeRequests.clear() // Initial attachment owns its own activation, before the key cases.
+            val main = field(runtime, "main") as Handler
+            sessions.snapshot.publish(SnapshotWord.NONE)
+            fun send(at: Long, down: Long = at, up: Boolean = false, epoch: Long = backend.generation, key: Int = 31) {
+                backend.listener.onInput(backend.input(at, down, up, epoch, key)); pump(runtime)
+            }
+            send(1000, key = 32); send(1020, 1000, true, key = 32)
+            send(1100); send(1900, 1100, true)
+            send(2000); send(2020, 2000, true)
+            main.advance(2520)
+            assertTrue(wakes.isEmpty())
+            send(2600, epoch = backend.generation - 1); send(2620, 2600, true, backend.generation - 1)
+            assertFalse(press(service, a, 2650))
+            send(2700); send(2720, 2700, true)
+            send(2800); assertTrue(wakes.isEmpty())
+            send(2820, 2800, true); assertEquals(listOf(PhoneHidDisposition.NONE), wakes)
+            send(2821, 2800, true); send(2822, 2800, true)
+            assertEquals(1, wakes.size); assertTrue(calls.isEmpty())
+            sessions.snapshot.publish(SnapshotWord.PROJECTED)
+            send(2900); send(2920, 2900, true)
+            assertEquals(listOf("capture", "submit"), calls.map { it.first })
+            assertEquals(PhoneHidGesture.clicks(2), calls.last().third!!.candidates().getValue(PhoneHidAction.LOCK))
+        } finally { close(runtime, service) }
+    }
 
     @Test fun sharedSavedAndroidCandidatesSurviveRealRuntimeKeyServiceAndTypedCodec() {
         Shizuku.binder = Backend()
@@ -139,6 +287,7 @@ class CallerTest {
             assertTrue(press(service, b, 2020, 2000, true))
             assertEquals(profile(b), context.getSharedPreferences("phone_hid_bindings", 0).getString("android_profile", null))
         } finally { close(runtime, service) }
+        sessions.openSnapshot(SnapshotWord.PROJECTED)
         runtime = PhoneHidRuntime.get(context); service = PhoneHidKeyService(); calls.clear()
         try {
             service.onServiceConnected(); pump(runtime)
@@ -296,9 +445,9 @@ class CallerTest {
             .put("name", "Native N").put("vendorId", 90).put("productId", 91).put("collections", 1).put("hasKeys", true))).toString()
         override fun pin(key: String): String { assertEquals("N", key); generation++; active = true; return state() }
         override fun unpin(): String { generation++; active = false; return state() }
-        fun input(at: Long, down: Long = at, up: Boolean = false, epoch: Long = generation) = JSONObject()
+        fun input(at: Long, down: Long = at, up: Boolean = false, epoch: Long = generation, key: Int = 31) = JSONObject()
             .put("deviceKey", "N").put("generation", epoch).put("sourceId", 22).put("collectionKey", "keys")
-            .put("vendorId", 90).put("productId", 91).put("code", 31).put("label", "Key 31").put("deviceName", "Native N")
+            .put("vendorId", 90).put("productId", 91).put("code", key).put("label", "Key $key").put("deviceName", "Native N")
             .put("phase", if (up) "UP" else "DOWN").put("downTimeMs", down).put("eventTimeMs", at)
             .put("repeatCount", 0).put("pressId", down).toString()
     }
