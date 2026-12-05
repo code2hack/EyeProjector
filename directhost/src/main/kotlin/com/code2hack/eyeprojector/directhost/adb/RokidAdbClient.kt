@@ -13,6 +13,8 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.UUID
 
+internal const val ADB_PAIRING_REQUIRED = "PAIRING_REQUIRED"
+
 /** The visible setup panel owns the binding to the Phone's private ADB client service. */
 internal class RokidAdbClient(context: Context) : Closeable {
     private val app = context.applicationContext
@@ -58,7 +60,15 @@ internal class RokidAdbClient(context: Context) : Closeable {
 
     fun connected(target: Target): Boolean = remote().connected(target.host, target.port)
     fun verify(target: Target, request: UUID) { action("verify", target, request) }
-    fun connect(target: Target, request: UUID) { action("connect", target, request) }
+    /** False means Android requires authorization of this key. Other connection failures throw. */
+    fun connect(target: Target, request: UUID): Boolean = action("connect", target, request) != ADB_PAIRING_REQUIRED
+    fun pair(target: Target, code: String) {
+        try {
+            remote().pair(target.host, target.port, code)
+        } catch (_: DeadObjectException) {
+            throw IOException("Pairing timed out. Use a fresh code from the Rokid.")
+        }
+    }
     fun checkHelper(target: Target, request: UUID): String = action("helper", target, request)
     fun openTcp(target: Target, request: UUID): Target {
         action("tcp", target, request)

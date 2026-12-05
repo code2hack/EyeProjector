@@ -11,6 +11,8 @@ import java.nio.file.Files
 import java.security.KeyStore
 import java.security.cert.X509Certificate
 import java.util.UUID
+import java.security.SecureRandom
+import java.security.interfaces.RSAPublicKey
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.KeyManagerFactory
@@ -60,12 +62,25 @@ internal object RokidAdbClientChecks {
                 override fun checkClientTrusted(chain: Array<X509Certificate>, auth: String) { check(chain.first() == clientCert) }
                 override fun checkServerTrusted(chain: Array<X509Certificate>, auth: String) = error("Server role")
             }
-            val tls = SSLContext.getInstance("TLSv1.3").apply {
+            val tls = SSLContext.getInstance("TLSv1.3", org.conscrypt.Conscrypt.newProvider()).apply {
                 init(keys.keyManagers, arrayOf(trust), null)
             }
-            ServerSocket(0, 1, loopback).use { server ->
+            ServerSocket(0, 1, loopback).use { pairingServer -> ServerSocket(0, 1, loopback).use { server ->
+                pairingServer.soTimeout = 12_000
                 server.soTimeout = 12_000
+                val code = SecureRandom().nextInt(1_000_000).toString().padStart(6, '0')
                 val exchange = FutureTask {
+                    fun pair() = pairingServer.accept().use { raw ->
+                        raw.soTimeout = 12_000
+                        (tls.socketFactory.createSocket(raw, "localhost", pairingServer.localPort, true) as SSLSocket).use {
+                            it.useClientMode = false
+                            it.needClientAuth = true
+                            it.startHandshake()
+                            io.github.muntashirakon.adb.checkPairingExchange(it, code, clientCert.publicKey as RSAPublicKey)
+                        }
+                    }
+                    check(runCatching { pair() }.isFailure) // The first code is incorrect.
+                    pair()
                     server.accept().use { raw ->
                         raw.soTimeout = 12_000
                         check(read(DataInputStream(raw.getInputStream())).command == "CNXN")
@@ -98,13 +113,19 @@ internal object RokidAdbClientChecks {
                 Thread(exchange, "adb-tls-fixture").apply { isDaemon = true; start() }
                 RokidAdbClient(base).use { client ->
                     val target = RokidAdbClient.Target(loopback, server.localPort)
+                    val pairing = RokidAdbClient.Target(loopback, pairingServer.localPort)
                     check(!client.connected(target))
-                    client.connect(target, request)
+                    val wrong = ((code.toInt() + 1) % 1_000_000).toString().padStart(6, '0')
+                    check(runCatching { client.pair(pairing, wrong) }.isFailure)
+                    check(!client.connected(target))
+                    client.pair(pairing, code)
+                    check(!client.connected(target))
+                    check(client.connect(target, request))
                     check(client.connected(target))
                     check(client.checkHelper(target, request) == "Fixture helper checked.")
                 }
                 exchange.get(15, TimeUnit.SECONDS)
-            }
+            } }
         } finally {
             directory.deleteRecursively()
         }

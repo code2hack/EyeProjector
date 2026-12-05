@@ -6,6 +6,7 @@ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--output-dir',typ
 out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=False)
 root=Path(__file__).resolve().parents[4];suite=Path(__file__).resolve().parent
 files=sorted((suite/'doubles').glob('*.kt'))+[suite/'Scenarios.kt',root/'directrg/src/main/kotlin/com/code2hack/eyeprojector/directrg/ReceiverWake.kt',root/'directrg/src/main/kotlin/com/code2hack/eyeprojector/directrg/ReceiverActivationStore.kt',root/'protocol/src/main/kotlin/com/code2hack/eyeprojector/protocol/ActivationControl.kt',root/'protocol/src/main/kotlin/com/code2hack/eyeprojector/protocol/ReceiverUsability.kt',root/'protocol/src/main/kotlin/com/code2hack/eyeprojector/protocol/Wire.kt',root/'protocol/src/main/kotlin/com/code2hack/eyeprojector/protocol/Touch.kt',root/'protocol/src/main/kotlin/com/code2hack/eyeprojector/protocol/PhoneInput.kt']
+files.append(root / 'protocol/src/main/kotlin/com/code2hack/eyeprojector/protocol/CameraFeed.kt')
 cache=Path.home()/'.gradle/caches/modules-2/files-2.1'
 coords=[('org.jetbrains.kotlin','kotlin-compiler-embeddable','2.2.21'),('org.jetbrains.kotlin','kotlin-stdlib','2.2.21'),('org.jetbrains.kotlin','kotlin-script-runtime','2.2.21'),('org.jetbrains.kotlin','kotlin-reflect','1.6.10'),('org.jetbrains.intellij.deps','trove4j','1.0.20200330'),('org.jetbrains.kotlinx','kotlinx-coroutines-core-jvm','1.8.0'),('org.jetbrains','annotations','13.0')]
 jars=[]

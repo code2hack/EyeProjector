@@ -117,9 +117,9 @@ class SessionControlTest {
         val glasses = PeerStore(temporary.newFolder("rokid-adb"))
         val p = phone.ensureIdentity()
         val g = glasses.ensureIdentity()
-        val request = AdbSetup.Request(java.util.UUID.randomUUID())
+        val request = AdbSetup.Request(java.util.UUID.randomUUID(), true)
         val report = AdbSetup.Report(request.id, java.net.InetAddress.getLoopbackAddress(), 38745,
-            AdbSetup.WirelessState.ENABLED)
+            AdbSetup.WirelessState.ENABLED, 39297, AdbSetup.PairingPage.REQUESTED)
         val peerRequests = mutableListOf<AdbSetup.Request?>()
         val phoneReports = mutableListOf<AdbSetup.Report?>()
         val receiver = object : AdbSetup.Receiver {
@@ -155,6 +155,31 @@ class SessionControlTest {
                 assertEquals(listOf(request), peerRequests)
             }
         } finally { executor.shutdownNow() }
+    }
+
+    @Test fun switchOnlyPeerGetsItsOriginalWireFormatWithoutPairingFields() {
+        val id = java.util.UUID.randomUUID()
+        val addr = java.net.InetAddress.getByName("127.0.0.1")
+        val report = AdbSetup.Report(id, addr, 43210, AdbSetup.WirelessState.ENABLED,
+            39876, AdbSetup.PairingPage.REQUESTED)
+        val stream = java.io.ByteArrayOutputStream()
+        DataOutputStream(stream).use {
+            AdbSetup.writeReport(it, report, pairing = false)
+            AdbSetup.writeRequest(it, AdbSetup.Request(id, true), pairing = false)
+        }
+        val original = java.io.ByteArrayOutputStream()
+        DataOutputStream(original).use {
+            it.writeBoolean(true); it.writeLong(id.mostSignificantBits); it.writeLong(id.leastSignificantBits)
+            it.writeByte(4); it.write(addr.address); it.writeShort(43210); it.writeByte(0)
+            it.writeBoolean(true); it.writeLong(id.mostSignificantBits); it.writeLong(id.leastSignificantBits)
+        }
+        assertArrayEquals(original.toByteArray(), stream.toByteArray())
+        DataInputStream(original.toByteArray().inputStream()).use {
+            assertEquals(report.copy(pairingPort = 0, pairingPage = AdbSetup.PairingPage.UNSUPPORTED),
+                AdbSetup.readReport(it, pairing = false))
+            assertEquals(AdbSetup.Request(id, false), AdbSetup.readRequest(it, pairing = false))
+            assertEquals(-1, it.read())
+        }
     }
 
     @Test fun oldSettingsPeersCompleteProjectionWithoutStartingAdbSetup() {

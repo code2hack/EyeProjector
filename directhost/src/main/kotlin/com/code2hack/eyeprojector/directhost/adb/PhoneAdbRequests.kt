@@ -25,6 +25,10 @@ internal class PhoneAdbRequests : AdbSetup.Phone {
     }
 
     @Synchronized fun latest(id: UUID): Endpoint? = endpoint?.takeIf { it.report.id == id }
+    @Synchronized fun pairing(id: UUID, open: Boolean) {
+        val original = panel?.takeIf { it.request.id == id } ?: return
+        panel = original.copy(request = original.request.copy(openPairingPage = open))
+    }
     @Synchronized fun active(id: UUID): Boolean = panel?.request?.id == id
     @Synchronized fun end(id: UUID) { if (panel?.request?.id == id) clear() }
     @Synchronized fun clear() { panel = null; endpoint = null }

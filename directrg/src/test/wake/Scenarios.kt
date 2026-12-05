@@ -8,7 +8,8 @@ fun main(){
     val scope=ReceiverLaunchScope("scope","T",7);feature.launch(scope,"admission")
     val d=ActivationDirective("H",true,1,"A")
     feature.accept(ActivationReply(d,TriggerReceipt("T","H",TriggerDisposition.MAPPED)))
-    val c=Context();val wake=ReceiverWake(c,feature)
+    var pairingPage = false
+    val c=Context();val wake=ReceiverWake(c,feature) { pairingPage }
     wake.request(d);check(c.launches.size==1 && c.power.locks.none{it.isHeld})
     check(wake.outcome=="ACTIVITY_LAUNCH_SUBMITTED")
     // Explicit fixture ticks: a successful return still has no observed presentation.
@@ -37,7 +38,13 @@ fun main(){
     println("PASS actual PROJECTED wake requires matching projected mode; Intent binds H/A/revision/incarnation/goal and a changed attempt is new demand")
     val d3=ActivationDirective("H2",true,1,"B");feature.accept(ActivationReply(d3))
     wake.request(d);check(c.launches.size==8)
-    wake.request(d3);check(c.launches.size==9)
+    pairingPage = true
+    wake.request(d3)
+    repeat(4) { wake.reconcile(feature.presentation,false); wake.retryPending() }
+    check(c.launches.size==8 && wake.outcome=="PAIRING_SETTINGS_ACTIVE" && c.power.locks.none{it.isHeld})
+    pairingPage = false
+    wake.retryPending();check(c.launches.size==9 && ReceiverWake.readIntent(c.launches.last())==feature.demand())
+    println("PASS manual pairing keeps Settings in front and the original pending projection resumes after pairing")
     feature.cancel(scope,"H2");wake.reconcile(feature.presentation,false);wake.retryPending();check(c.launches.size==9 && c.power.locks.none{it.isHeld})
     println("PASS actual Wake uses exact current directive/incarnation; stale or canceled H cannot restart another owner")
 }

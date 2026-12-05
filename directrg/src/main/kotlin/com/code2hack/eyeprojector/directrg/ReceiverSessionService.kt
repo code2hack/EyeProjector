@@ -77,7 +77,8 @@ class ReceiverSessionService : Service() {
         wifiLock = lock
         feature = ReceiverActivationStore(File(filesDir, "receiver-activation.properties"))
         tasks = ReceiverTaskRegistry(feature.state.tasks.values)
-        wake = ReceiverWake(this, feature)
+        adbSetup = RokidAdbSetup(applicationContext) { owner.openWirelessDebugging() }
+        wake = ReceiverWake(this, feature) { adbSetup.pairingPageRequested }
         pairingOwner = ReceiverPairingOwner.get(this)
         pairingOwner.observe(pairingChanged); pairingOwner.start()
         val originalService = WeakReference(this)
@@ -86,7 +87,6 @@ class ReceiverSessionService : Service() {
             val source = originalService.get() ?: error("Original foreground service unavailable")
             source.promoteCameraForeground()
         }, { originalMain.post { originalService.get()?.cameraResourcesChanged() } })
-        adbSetup = RokidAdbSetup(applicationContext)
         val directory = File(filesDir, "session")
         owner = ReceiverSessionOwner(directory, applicationContext,
             { action -> originalMain.post { action() } }, { originalService.get()?.updateNotification() },

@@ -37,6 +37,18 @@ class RokidAdbService : Service() {
         @Synchronized override fun connected(address: String, port: Int): Boolean =
             currentAddress == address && currentPort == port && manager.isConnected
 
+        @Synchronized override fun pair(address: String, pairingPort: Int, code: String) {
+            require(pairingPort in 1..65535 && code.matches(Regex("[0-9]{6}")))
+            val deadline = timer.schedule({ Process.killProcess(Process.myPid()) }, 30, TimeUnit.SECONDS)
+            try {
+                check(manager.pair(address, pairingPort, code))
+            } catch (_: Exception) {
+                throw IllegalStateException("Pairing failed. Open a fresh code on the Rokid and try again.")
+            } finally {
+                deadline.cancel(false)
+            }
+        }
+
         @Synchronized override fun command(action: String, address: String, port: Int, requestId: String): String {
             val deadline = timer.schedule({ Process.killProcess(Process.myPid()) }, 30, TimeUnit.SECONDS)
             try {
@@ -75,6 +87,8 @@ class RokidAdbService : Service() {
                     else -> throw IllegalArgumentException("Unknown ADB action.")
                 }
             } catch (error: Exception) {
+                if (action == "connect" && (error is AdbPairingRequiredException || error is AdbAuthenticationFailedException))
+                    return ADB_PAIRING_REQUIRED
                 val detail = when (error) {
                     is AdbPairingRequiredException, is AdbAuthenticationFailedException ->
                         "Android on the Rokid has not authorized this Phone’s ADB key."

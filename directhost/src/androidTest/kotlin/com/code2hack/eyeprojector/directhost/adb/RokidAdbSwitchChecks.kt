@@ -33,29 +33,46 @@ internal object RokidAdbSwitchChecks {
             val activity = driver.waitForMonitorWithTimeout(monitor, 8000) as? RokidAdbActivity
                 ?: error("ADB panel did not open")
             panel = activity
-            val deadline = SystemClock.elapsedRealtime() + 55_000
+            val setupDeadline = SystemClock.elapsedRealtime() + 55_000
+            val holdMs = 7_000L
+            var readySince = 0L
             do {
                 var finished = false
                 driver.runOnMainSync {
                     val views = activity.window.decorView.descendants().toList()
-                    check(views.none { it is EditText })
+                    val code = views.filterIsInstance<EditText>().single { it.hint == "6-digit pairing code" }
                     val buttons = views.filterIsInstance<Button>()
                     val tcp = buttons.single { it.text == "Open and connect 5555" }.isEnabled
                     val helper = buttons.single { it.text == "Check/Start helper" }.isEnabled
                     check(tcp == helper)
+                    val showCode = code.isShown
+                    check(!tcp || !showCode)
+                    check(buttons.single { it.text == "Pair and connect" }.isShown == showCode)
                     val text = views.filterIsInstance<TextView>().first { it.javaClass == TextView::class.java &&
                         it.text.isNotBlank() && it !is Button && (it.text.contains("Rokid") ||
                         it.text.contains("ADB") || it.text.contains("Rokid IP")) }.text.toString()
                     result.putString("panelStatus", text)
                     result.putBoolean("adbAuthenticated", tcp)
+                    result.putBoolean("manualCodeEntryVisible", showCode)
                     val port = Regex("Connection port (\\d+)").find(text)?.groupValues?.get(1)?.toInt()
                     if (port != null) result.putInt("wirelessPort", port)
-                    if (tcp || (port != null && !text.startsWith("Connecting to") &&
-                            buttons.single { it.text == "Retry connection" }.visibility == View.VISIBLE)) finished = true
+                    val settled = port != null && !text.startsWith("Connecting to") &&
+                        !text.contains("Opening Wireless debugging") &&
+                        buttons.single { it.text == "Retry connection" }.visibility == View.VISIBLE
+                    if (showCode && settled) {
+                        val now = SystemClock.elapsedRealtime()
+                        if (readySince == 0L) readySince = now
+                        // Keep the real panel open across repeated Receiver wake-reconciliation ticks.
+                        result.putLong("manualEntryObservedMs", now - readySince)
+                        finished = now - readySince >= holdMs
+                    } else {
+                        readySince = 0L
+                        finished = tcp || settled
+                    }
                 }
                 if (finished) return
                 SystemClock.sleep(250)
-            } while (SystemClock.elapsedRealtime() < deadline)
+            } while (SystemClock.elapsedRealtime() < (if (readySince == 0L) setupDeadline else setupDeadline + holdMs + 1000))
             error("Timed out waiting for wireless ADB: " + result.getString("panelStatus"))
         } finally {
             driver.removeMonitor(monitor)

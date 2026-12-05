@@ -43,6 +43,7 @@ internal class ReceiverSessionOwner(
         val receivedMonoNs: Long, val readEndMonoNs: Long)
 
     interface View {
+        fun openWirelessDebugging(): Boolean = false
         fun state(snapshot: Snapshot)
         fun input(source: ProjectionSession, event: ReceiverInput)
         fun mode(source: ProjectionSession,result: CoordinateModeResult) {}
@@ -141,6 +142,7 @@ internal class ReceiverSessionOwner(
     }
 
 
+    fun openWirelessDebugging(): Boolean = listener?.openWirelessDebugging() == true
     fun start() = client.start()
     fun snapshot() = Snapshot(session, attachment.epoch, peer, requested,
         if (session != null && mediaState == "STREAMING" && !currentDisplayed) "DISPLAY_DETACHED" else mediaState, session?.geometry, feature?.directive?.activationId)
