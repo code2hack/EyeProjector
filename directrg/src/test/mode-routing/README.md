@@ -22,22 +22,37 @@ measurement. Main compilation, installed artifacts and both-device E2E belong to
 
 After matching Android builds, the receiver instrumentation operation `panel-appearance` uses
 `UiAutomation.takeScreenshot()` to include the composed video surface and Activity window.
-First show a continuously bright moving image on the actual Phone projection display. Keep the
-Glasses stationary for the pixel checks. The usual mostly black tap fixture or a static bright
-image alone is insufficient: this check requires both bright pixels and changing pixels with
-the panel closed, and checks them again after leaving the panel.
+Run the normal reserved-device fixture workflow in RUNBOOK with `waitForGo=true`, a fresh
+`runId`, and stationary Glasses. On the Phone, launch the matching build's `.FixtureActivity`
+on the original session display with `--es panelAppearancePhase baseline`. Confirm the
+foreground activity and display, and check `fixture-status.json` for the baseline phase and
+advancing `drawnFrames`. This mode fills the projected image with a light background and a
+moving magenta bar. Use the same source display throughout the trial.
 
-Run the operation through the normal reserved-device fixture workflow in RUNBOOK. With
-`waitForGo=true`, launch that content on the actual session display and release the fixture
-Go file before the check. Set `panelReturn=back` for this issue's original navigation base;
-set `panelReturn=home` for the assembled v0.4.3 navigation from #173.
+- **Issue branch** — use `panelReturn=back` (default). Release `probe-<runId>.go` on the
+  Rokid in the normal way. Back closes the panel and reveals the original magenta fixture.
+- **Assembled version** — use `panelReturn=home`. The three Go files in Rokid app-private
+  `files/` contain JSON and should be published atomically after each Phone observation.
+  `displayId` is the actual Phone source display ID in every file. For `foreground`, use the
+  fully qualified activity class from the Phone's foreground record, expanding shorthand.
 
-The report's `panelAppearance` object records bright/changing pixel counts before and after,
-black background counts with the panel at the top and scrolled, and retained session, decoder
-and Surface identities. The six `probe-<runId>-panel-*.png` files are compositor screenshots;
-retain and inspect them for readable controls/text/pointer and full viewport coverage.
-The background count excludes visible leaf controls and the pointer. A compositor capture
-establishes Android display composition; physical projected visibility still needs observation.
+| Go file | Before publishing | Required JSON fields in addition to numeric `displayId` |
+| --- | --- | --- |
+| `probe-<runId>.go` | Confirm the baseline fixture is foreground and drawing on the session display. | `"foreground":"com.code2hack.eyeprojector.directhost.FixtureActivity"`, `"panelAppearancePhase":"baseline"` |
+| `probe-<runId>-panel-grid.go` | Wait for `probe-<runId>-panel-grid.wait.json` after Home. Confirm `ProjectedHomeActivity` is foreground on the original display. Preserve the Phone evidence. | `"foreground":"com.code2hack.eyeprojector.directhost.ProjectedHomeActivity"` |
+| `probe-<runId>-panel-restore.go` | Wait for `probe-<runId>-panel-restore.wait.json`. Retrieve `probe-<runId>-panel-grid.png` and confirm the visible EyeProjector grid before changing the Phone. Start a fresh `.FixtureActivity` on the same display with `--es panelAppearancePhase restored` and confirm it is foreground and drawing. | `"foreground":"com.code2hack.eyeprojector.directhost.FixtureActivity"`, `"panelAppearancePhase":"restored"` |
+
+The wait files share the original fixture setup deadline. The grid can be stationary. Its
+identity comes from the Phone's foreground record and inspection of the composed grid PNG.
+The restored fixture uses a cyan bar so old magenta footage cannot pass. Both fixture legs
+require a bright band, displacement of the expected colored bar, and advancing Receiver
+render counts. The standalone Back case requires fresh movement of the original bar.
+
+The report's `panelAppearance` object records color and position counts, the Home observations
+when applicable, black background counts with the panel at the top and scrolled, and retained
+session, decoder and Surface identities. Retain the `probe-<runId>-panel-*.png` compositor
+screenshots and inspect them for legible controls, text and pointer. The background count excludes
+visible leaf controls and the pointer. Physical projected visibility still needs observation.
 
 On the real pair, separately verify the labeled **Reverse head motion** control defaults Off,
 both yaw and pitch deltas reverse from the same starting point, toggling alone keeps position,

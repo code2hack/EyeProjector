@@ -479,6 +479,11 @@ class ProjectionInstrumentation : Instrumentation() {
                 val seconds = args.getString("seconds")?.toInt() ?: 10
                 require(seconds in 1..660)
                 val waitForFixture = args.getString("waitForGo") == "true"
+                val panelReturn = args.getString("panelReturn", "back")
+                if (operation == "panel-appearance") {
+                    require(panelReturn in listOf("back", "home"))
+                    require(panelReturn == "back" || waitForFixture) { "Home requires the synchronized Phone fixture setup" }
+                }
                 val fixtureSetup = if (waitForFixture) startFixtureSetup(id) else null
                 if (waitForFixture && operation in listOf("input-observation", "static-content")) {
                     try {
@@ -534,12 +539,8 @@ class ProjectionInstrumentation : Instrumentation() {
                 }
                 if (operation == "panel-appearance") {
                     val detail = JSONObject().also { report.put("panelAppearance", it) }
-                    val receiver = activity as ReceiverActivity
-                    ControlPanelAppearanceChecks.run(this, receiver, id, detail) {
-                        // #173 changes the panel return action to Home; allow each exact candidate's mapping.
-                        if (args.getString("panelReturn", "back") == "home") receiver.contextualHome()
-                        else receiver.contextualBack()
-                    }
+                    ControlPanelAppearanceChecks.run(this, activity as ReceiverActivity, id, detail,
+                        if (panelReturn == "home") checkNotNull(fixtureSetup).setupDeadlineElapsedMs else null, ::status)
                 } else if (operation == "coordinate-mode") {
                     report.put("first", status())
                     captureFixtureTeardown(activity, report.getJSONObject("first"), fixtureSetup, operation)

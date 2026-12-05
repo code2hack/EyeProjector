@@ -25,6 +25,8 @@ files += [gl / (n + '.kt') for n in [
     'LocalInputSettings','EdgeScrollMotion']]
 files += sorted((root / 'directrg/src/test/mode-routing/doubles').glob('*.kt'))
 files += [root / 'directrg/src/test/mode-routing/CoordinateModeRenderingTest.kt']
+files += [root / 'directrg/src/test/mode-routing/PanelFixturePixelsTest.kt',
+          root / 'directrg/src/androidTest/kotlin/com/code2hack/eyeprojector/directrg/PanelFixturePixels.kt']
 pointer_tests = ['LocalInputSettingsTest', 'PointerAxesTest', 'StartupPoseTest']
 files += [root / 'directrg/src/test/kotlin/com/code2hack/eyeprojector/directrg' / (n + '.kt') for n in pointer_tests]
 # Preserve the existing extraction workflow: compile exact caller bodies, not copied startup logic.
@@ -94,6 +96,7 @@ commands = {
                [str(out / f['snapshot']) for f in inputs],
     'run': [java, '-Xmx256m', '-cp', str(jar) + os.pathsep + cp, 'org.junit.runner.JUnitCore',
             'com.code2hack.eyeprojector.directrg.CoordinateModeRenderingTest',
+            'com.code2hack.eyeprojector.directrg.PanelFixturePixelsTest',
             'com.code2hack.eyeprojector.directrg.NativeStartupTest'] +
            ['com.code2hack.eyeprojector.directrg.' + n for n in pointer_tests],
 }
