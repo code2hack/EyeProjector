@@ -6,7 +6,8 @@ import android.os.PowerManager
 import com.code2hack.eyeprojector.protocol.*
 
 /** Candidate public stock adapter. Submission/power acquisition is never a presentation acknowledgment. */
-internal class ReceiverWake(private val context: Context, private val feature: ReceiverActivationStore) {
+internal class ReceiverWake(private val context: Context, private val feature: ReceiverActivationStore,
+                            private val pairingPageRequested: () -> Boolean) {
     private var held: PowerManager.WakeLock? = null
     private var current: ReceiverDemand? = null
     private var retryable = false
@@ -34,6 +35,12 @@ internal class ReceiverWake(private val context: Context, private val feature: R
             if (!context.getSystemService(PowerManager::class.java).isInteractive) lock.acquire()
             outcome = "SCREEN_WAKE_SUBMITTED"
             if (feature.demand() != demand || !feature.permits(directive)) return
+            // Keep the system pairing page in front while the Phone is accepting the code.
+            if (pairingPageRequested()) {
+                outcome = "PAIRING_SETTINGS_ACTIVE"
+                retryable = true
+                return
+            }
             context.startActivity(intent(context, demand))
             outcome = "ACTIVITY_LAUNCH_SUBMITTED"; retryable = false
         } catch (_: Exception) { outcome = "WAKE_OR_ACTIVITY_UNAVAILABLE_RETRYING"; retryable = true }

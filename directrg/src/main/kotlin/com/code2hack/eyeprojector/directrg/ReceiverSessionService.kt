@@ -43,6 +43,7 @@ class ReceiverSessionService : Service() {
         }
     }
     private val binder = LocalBinder()
+    private lateinit var adbSetup: RokidAdbSetup
     private lateinit var owner: ReceiverSessionOwner
     private lateinit var cameras: ReceiverCameraOwner
     private lateinit var wakeLock: PowerManager.WakeLock
@@ -76,7 +77,8 @@ class ReceiverSessionService : Service() {
         wifiLock = lock
         feature = ReceiverActivationStore(File(filesDir, "receiver-activation.properties"))
         tasks = ReceiverTaskRegistry(feature.state.tasks.values)
-        wake = ReceiverWake(this, feature)
+        adbSetup = RokidAdbSetup(applicationContext) { owner.openWirelessDebugging() }
+        wake = ReceiverWake(this, feature) { adbSetup.pairingPageRequested }
         pairingOwner = ReceiverPairingOwner.get(this)
         pairingOwner.observe(pairingChanged); pairingOwner.start()
         val originalService = WeakReference(this)
@@ -85,11 +87,17 @@ class ReceiverSessionService : Service() {
             val source = originalService.get() ?: error("Original foreground service unavailable")
             source.promoteCameraForeground()
         }, { originalMain.post { originalService.get()?.cameraResourcesChanged() } })
-        owner = ReceiverSessionOwner(File(filesDir, "session"), applicationContext,
+        val directory = File(filesDir, "session")
+        owner = ReceiverSessionOwner(directory, applicationContext,
             { action -> originalMain.post { action() } }, { originalService.get()?.updateNotification() },
             { active -> originalService.get()?.resources(active) },
             { source, input -> originalService.get()?.authenticatedControl(source, input) },
-            feature = feature, wake = wake::request, cameraOwner = cameras)
+            feature = feature, wake = wake::request, cameraOwner = cameras,
+            clientFactory = { state, unavailable ->
+                PairedSessionClient(directory, state, unavailable, { request, opened ->
+                    pairedControl(directory, request, opened, adbSetup)
+                }, { action -> originalMain.post { action() } }, feature)
+            })
         startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         updateResources(); owner.start(); main.post(reconcile)
     }
@@ -213,6 +221,7 @@ class ReceiverSessionService : Service() {
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
     }
     override fun onDestroy() {
+        adbSetup.close()
         destroying = true
         main.removeCallbacks(reconcile)
         val physical = ::cameras.isInitialized && (cameras.hasResources() ||

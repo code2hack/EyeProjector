@@ -123,6 +123,7 @@ internal class Bridge(
     private val reportStatus: ((String) -> Unit)? = null,
     private val ownerEpoch: String = UUID.randomUUID().toString(),
     private val managedDisplayFactory: (((String, Int?, Int?) -> Unit) -> ManagedProjectionDisplay)? = null,
+    private val glassesCamera: Boolean = true,
 ) : Closeable {
     @Volatile private var modeOwner: IPhoneModeOwner? = null
     fun installModeOwner(client: IPhoneModeOwner?) {
@@ -145,7 +146,7 @@ internal class Bridge(
     fun installInputTraceConfiguration(config: PhoneInputTraceConfig?) { inputTraceConfiguration = config }
     private fun createSession(socket: SSLSocket, input: DataInputStream): Session =
         Session(socket, input, directory, jar, timer, ownerEpoch) { if (running.get()) status("STREAMING") }.also {
-            it.installManagedDisplayFactory(managedDisplayFactory)
+            it.installProjectionOptions(managedDisplayFactory, glassesCamera)
             it.installInputTraceConfiguration(inputTraceConfiguration)
         }
     private val refused = AtomicLong()
@@ -392,6 +393,7 @@ private class Session(
     val cameraStatusFileName = "camera-media-$projectionToken.json"
     private val context = ProjectionContext(ownerEpoch, projectionToken)
     @Volatile private var managedDisplayFactory: (((String, Int?, Int?) -> Unit) -> ManagedProjectionDisplay)? = null
+    private var glassesCamera = true
     private val managedDisplayGate = Any()
     @Volatile private var managedDisplay: ManagedProjectionDisplay? = null
     private var managedDisplayCreating = false
@@ -424,7 +426,9 @@ private class Session(
 
     // Installed on the newly captured Session before Bridge publishes it. The original seven-arg
     // constructor and no-VDM construction path remain available to existing callers/fixtures.
-    fun installManagedDisplayFactory(factory: (((String, Int?, Int?) -> Unit) -> ManagedProjectionDisplay)?) {
+    fun installProjectionOptions(factory: (((String, Int?, Int?) -> Unit) -> ManagedProjectionDisplay)?,
+        glassesCamera: Boolean) {
+        this.glassesCamera = glassesCamera
         managedDisplayFactory = factory
         managedDisplayState = if (factory == null) "OFF" else "NOT_STARTED"
     }
@@ -434,6 +438,7 @@ private class Session(
     fun managedProjectionStatus(): JSONObject = JSONObject()
         .put("ownerEpoch", ownerEpoch).put("projectionToken", projectionToken)
         .put("enabled", managedDisplayFactory != null).put("state", managedDisplayState)
+        .put("cameraSource", if (glassesCamera) "glasses" else "phone")
         .put("inputTrace", inputTrace?.status() ?: lastInputTraceStatus)
         .put("failure", managedDisplayFailure ?: JSONObject.NULL)
         .put("platformStage", managedPlatformStage)
@@ -1088,11 +1093,11 @@ private class Session(
         synchronized(resources) { localListener = null }
         watchdog = timer.scheduleWithFixedDelay(::checkWriteDeadline, 250, 250, TimeUnit.MILLISECONDS)
         writeStreamWelcome(peer, output)
-        // The override copies this Session's existing stream/orientation configuration. The device
-        // belongs to the real VDM source display; frames still arrive from the captured Glasses feed.
-        if (source == null) cameraMediaOwner.startRegistration()
-        else cameraMediaOwner.startRegistration(PhoneCameraProfile(cameraProfile.streams,
-            android.companion.virtualcamera.LensFacing.BACK, cameraProfile.sensorOrientation, source.deviceId))
+        if (glassesCamera) {
+            if (source == null) cameraMediaOwner.startRegistration()
+            else cameraMediaOwner.startRegistration(PhoneCameraProfile(cameraProfile.streams,
+                android.companion.virtualcamera.LensFacing.BACK, cameraProfile.sensorOrientation, source.deviceId))
+        }
         if (source != null) {
             // This display already exists. Give it real app content before waiting for
             // encoder metadata; an empty managed display may not produce the first frame.

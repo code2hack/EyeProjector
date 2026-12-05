@@ -131,6 +131,16 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         }
     }
     private val sessionView = object : ReceiverSessionOwner.View {
+        override fun openWirelessDebugging(): Boolean {
+            if (!usable() || isFinishing) return false
+            // Android Settings opens the Wireless debugging subpage for this tile's preferences.
+            val settings = "com.android.settings"
+            val tile = ComponentName(settings, "$settings.development.qstile.DevelopmentTiles\$WirelessDebugging")
+            startActivity(Intent(android.service.quicksettings.TileService.ACTION_QS_TILE_PREFERENCES)
+                .setPackage(settings).putExtra(Intent.EXTRA_COMPONENT_NAME, tile)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return true
+        }
         override fun state(snapshot: ReceiverSessionOwner.Snapshot) { if (resumed) showSnapshot(snapshot) }
         override fun input(source: ProjectionSession, event: com.code2hack.eyeprojector.protocol.ReceiverInput) {
             if (session === source && usable()) completedInput.accept(event)
