@@ -75,7 +75,8 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var root: FrameLayout
     private lateinit var screen: ProjectorSurface
     private lateinit var pointer: PointerOverlay
-    private lateinit var connectionView: ScrollView
+    private lateinit var connectionView: FrameLayout
+    private lateinit var connectionScroll: ScrollView
     private lateinit var pairingPanel: PairingPanel
     private lateinit var connectButton: Button
     private val presentation = SessionPresentation()
@@ -288,6 +289,9 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
             { x, y -> remoteTap(x + screen.left, y + screen.top) },
             { x, y, pixels -> remoteScroll(x + screen.left, y + screen.top, pixels) },
         ).apply {
+            // Video stays below the Activity window so the local panel and cursor cover it.
+            setZOrderOnTop(false)
+            setZOrderMediaOverlay(false)
             contentDescription = "Projected Phone application and Phone keyboard"
             holder.addCallback(this@ReceiverActivity)
         }
@@ -311,13 +315,14 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         localButtons.add(pairingPanel.forgetButton)
         val settingsPanel = LocalInputSettingsPanel(this, settings, changed = {
             pointer.sensitivity(settings.pointerXGain, settings.pointerYGain)
+            pointer.reverseHeadMotion(settings.reverseHeadMotion)
             edgeMotion.enabled = settings.headScrollEnabled
             updateEdgeScroll()
             showStatus(connectionStatus)
         }, userAction = { action -> localControl(ReceiverControlSource.LOCAL_UI, action) })
         localButtons.addAll(settingsPanel.buttons)
         edgeMotion.enabled = settings.headScrollEnabled
-        connectionView = ScrollView(this).apply {
+        connectionScroll = ScrollView(this).apply {
             isFillViewport = true; setBackgroundColor(Color.BLACK)
             addView(LinearLayout(this@ReceiverActivity).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setBackgroundColor(Color.BLACK)
@@ -328,9 +333,16 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
                 addView(mainControls)
             })
         }
+        // A fixed opaque layer covers the entire viewport, independently of content scrolling/fading.
+        // Keep the live SurfaceView and decoder intact beneath it for return to projection.
+        connectionView = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(connectionScroll, FrameLayout.LayoutParams(-1, -1))
+        }
         root.addView(connectionView, FrameLayout.LayoutParams(-1, -1))
         pointer = PointerOverlay(this).apply {
             sensitivity(settings.pointerXGain, settings.pointerYGain)
+            reverseHeadMotion(settings.reverseHeadMotion)
             onPositionChanged = {
                 if (!position.available) cancelPointerWork()
                 else if (::heldInput.isInitialized) heldInput.move(SystemClock.uptimeMillis())
@@ -548,7 +560,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         if (retirement.superseded()) return
         connectionView.visibility = View.VISIBLE
         if (retirement.superseded()) return
-        connectionView.scrollTo(0, 0)
+        connectionScroll.scrollTo(0, 0)
         if (!retirement.superseded()) resize()
     }
     private data class NavigationContext(

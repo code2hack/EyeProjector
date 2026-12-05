@@ -22,6 +22,69 @@ class PointerAxesTest {
         return model.advance(ms * 1_000_000)
     }
 
+    @Test fun reversalMirrorsBothHeadAxesWithIndependentGainsAndEveryDisplayRotation() {
+        for (rotation in 0..3) for ((xGain, yGain) in listOf(.1 to 6.0, 3.7 to 1.3, 2.0 to 2.0)) {
+            for ((yaw, pitch) in listOf(-3.0 to -2.0, 3.0 to 2.0, -3.0 to 2.0)) {
+                val normal = pointer(xGain, yGain, rotation)
+                val reversed = pointer(xGain, yGain, rotation).apply { reverseHeadMotion(true, 1_000_000) }
+                for (ms in 21L..401L step 20) {
+                    val n = move(normal, ms, yaw, pitch)
+                    val r = move(reversed, ms, yaw, pitch)
+                    assertEquals("X rotation=$rotation", 480f - n.x, r.x, .001f)
+                    assertEquals("Y rotation=$rotation", 640f - n.y, r.y, .001f)
+                    assertEquals(n.available, r.available)
+                }
+            }
+        }
+    }
+
+    @Test fun changingDirectionFreezesCurrentPointAndSubsequentDeltasReverseWithoutRecentering() {
+        val model = pointer(2.0, 1.3)
+        val before = move(model, 21, -6.0, -4.0)
+        assertTrue(model.settling)
+        model.reverseHeadMotion(true, 31_000_000)
+        assertEquals(before, model.position)
+        assertFalse(model.settling)
+        for (ms in 41L..201L step 20) assertEquals(before, move(model, ms, -6.0, -4.0))
+        val reverseStep = move(model, 221, -9.0, -6.0)
+        assertTrue(reverseStep.x < before.x); assertTrue(reverseStep.y < before.y)
+        model.reverseHeadMotion(false, 231_000_000)
+        assertEquals(reverseStep, model.position)
+        for (ms in 241L..401L step 20) assertEquals(reverseStep, move(model, ms, -9.0, -6.0))
+        val normalStep = move(model, 421, -12.0, -8.0)
+        assertTrue(normalStep.x > reverseStep.x); assertTrue(normalStep.y > reverseStep.y)
+    }
+
+    @Test fun repeatedDirectionValuePreservesPendingMotionAndSensorRestartPreservesDirection() {
+        val model = pointer(2.0, 2.0)
+        val baseline = pointer(2.0, 2.0)
+        for (m in listOf(model, baseline)) m.reverseHeadMotion(true, 1_000_000)
+        for (ms in 21L..201L step 20) {
+            model.reverseHeadMotion(true, (ms - 10) * 1_000_000)
+            assertEquals(move(baseline, ms, -6.0, -4.0), move(model, ms, -6.0, -4.0))
+        }
+        model.stop(); model.start()
+        move(model, 221, -6.0, -4.0)
+        val afterRestart = move(model, 241, -9.0, -6.0)
+        assertTrue(afterRestart.x < 240f); assertTrue(afterRestart.y < 320f)
+    }
+
+    @Test fun reversedHeadScrollingUsesResultingEdgeAndKeepsIndependentEnableAndSpeed() {
+        for (reversed in listOf(false, true)) for (pitch in listOf(-45.0, 45.0)) {
+            val model = pointer(2.0, 2.0).apply { reverseHeadMotion(reversed, 1_000_000) }
+            for (ms in 21L..1001L step 20) move(model, ms, 0.0, pitch)
+            val point = model.position
+            val bounds = PointerBounds(0f, 0f, 480f, 640f)
+            val edge = EdgeScrollMotion()
+            val expected = (if (pitch < 0) 1 else -1) * (if (reversed) -1 else 1)
+            assertEquals(expected, edge.direction(point, bounds, model.expiresAtNs, 1_001_000_000))
+            assertEquals(0, edge.step(point, bounds, model.expiresAtNs, 1_001_000_000, 530))
+            assertEquals(expected * 26, edge.step(point, bounds, model.expiresAtNs, 1_051_000_000, 530))
+            edge.enabled = false
+            assertEquals(0, edge.direction(point, bounds, model.expiresAtNs, 1_051_000_000))
+        }
+    }
+
     @Test fun independentGainsScaleDisplayedAxesInEveryRotation() {
         for (rotation in 0..3) {
             val base = pointer(1.0, 1.0, rotation)

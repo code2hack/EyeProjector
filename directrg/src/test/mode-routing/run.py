@@ -21,9 +21,12 @@ files = [protocol / (n + '.kt') for n in [
     'Wire','PhoneInput','Touch','ReceiverUsability','CameraFeed','ActivationControl',
     'CoordinateAnchors','CoordinateMode']]
 files += [gl / (n + '.kt') for n in [
-    'NativeFunctionInput','FunctionGestureRecognizer','InputRetirement','PointerOverlay','HeadPointerModel','HeadOrientation']]
+    'NativeFunctionInput','FunctionGestureRecognizer','InputRetirement','PointerOverlay','HeadPointerModel','HeadOrientation',
+    'LocalInputSettings','EdgeScrollMotion']]
 files += sorted((root / 'directrg/src/test/mode-routing/doubles').glob('*.kt'))
 files += [root / 'directrg/src/test/mode-routing/CoordinateModeRenderingTest.kt']
+pointer_tests = ['LocalInputSettingsTest', 'PointerAxesTest', 'StartupPoseTest']
+files += [root / 'directrg/src/test/kotlin/com/code2hack/eyeprojector/directrg' / (n + '.kt') for n in pointer_tests]
 # Preserve the existing extraction workflow: compile exact caller bodies, not copied startup logic.
 parser = root / 'directhost/src/test/hid/run.py'
 spec = importlib.util.spec_from_file_location('source_blocks',parser)
@@ -91,9 +94,10 @@ commands = {
                [str(out / f['snapshot']) for f in inputs],
     'run': [java, '-Xmx256m', '-cp', str(jar) + os.pathsep + cp, 'org.junit.runner.JUnitCore',
             'com.code2hack.eyeprojector.directrg.CoordinateModeRenderingTest',
-            'com.code2hack.eyeprojector.directrg.NativeStartupTest'],
+            'com.code2hack.eyeprojector.directrg.NativeStartupTest'] +
+           ['com.code2hack.eyeprojector.directrg.' + n for n in pointer_tests],
 }
-result = {'scope': 'Actual native Function, raw adapter, held input and overlay/model plus verbatim Owner/Activity startup/lifecycle methods. OS socket/acquisition, presentation and Canvas are host boundaries; no whole Activity/Session or Android/device/optical claim.',
+result = {'scope': 'Actual native Function, raw adapter, held input, settings and overlay/model (direction, axes, startup posture, edge scrolling, Anchor) plus verbatim Owner/Activity startup/lifecycle methods. OS socket/acquisition, presentation and Canvas are host boundaries; no whole Activity/Session or Android/device/optical claim.',
           'inputs': inputs, 'callerProvenance': provenance, 'cuts': cuts, 'runnerSha256': sha(Path(__file__)),
           'dependencies': [{'path': str(f), 'sha256': sha(f)} for f in jars],
           'commands': commands, 'compileExit': None, 'runExit': None}

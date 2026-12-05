@@ -17,6 +17,8 @@ internal class LocalInputSettings(
         private set
     var headScrollEnabled = true
         private set
+    var reverseHeadMotion = false
+        private set
     var error: String? = null
         private set
     init {
@@ -25,16 +27,19 @@ internal class LocalInputSettings(
         val pointerY=read("pointer.y.tenths")
         val scroll=read("edge.pixels-per-second")
         val headScroll=read("edge.enabled")
+        val reverse=read("pointer.reverse-head-motion")
         pointerXTenths=pointerX?.toIntOrNull()?.takeIf { it in 1..60 } ?: legacy
         pointerYTenths=pointerY?.toIntOrNull()?.takeIf { it in 1..60 } ?: legacy
         scrollSpeed=scroll?.toIntOrNull()?.takeIf { it in 10..1200 && it%10==0 } ?: 240
         headScrollEnabled=headScroll?.toBooleanStrictOrNull() ?: true
+        reverseHeadMotion=reverse?.toBooleanStrictOrNull() ?: false
         // Persist each migrated axis independently; a retry never replaces an already saved axis.
         val pointerXSaved=pointerX==pointerXTenths.toString() || write("pointer.x.tenths",pointerXTenths.toString())
         val pointerYSaved=pointerY==pointerYTenths.toString() || write("pointer.y.tenths",pointerYTenths.toString())
         val scrollSaved=scroll==scrollSpeed.toString() || write("edge.pixels-per-second",scrollSpeed.toString())
         val headScrollSaved=headScroll==headScrollEnabled.toString() || write("edge.enabled",headScrollEnabled.toString())
-        if(!pointerXSaved || !pointerYSaved || !scrollSaved || !headScrollSaved) error="Settings could not be saved. Try again."
+        val reverseSaved=reverse==reverseHeadMotion.toString() || write("pointer.reverse-head-motion",reverseHeadMotion.toString())
+        if(!pointerXSaved || !pointerYSaved || !scrollSaved || !headScrollSaved || !reverseSaved) error="Settings could not be saved. Try again."
     }
     fun stepPointerX(direction: Int): Boolean {
         require(direction == -1 || direction == 1)
@@ -53,6 +58,8 @@ internal class LocalInputSettings(
     }
     fun setHeadScroll(enabled: Boolean): Boolean =
         saved("edge.enabled",enabled.toString()) { headScrollEnabled=enabled }
+    fun setReverseHeadMotion(enabled: Boolean): Boolean =
+        saved("pointer.reverse-head-motion",enabled.toString()) { reverseHeadMotion=enabled }
     private fun saved(key: String, value: String, apply: () -> Unit): Boolean {
         if (!write(key,value)) { error="Settings could not be saved. Try again."; return false }
         apply();error=null;return true

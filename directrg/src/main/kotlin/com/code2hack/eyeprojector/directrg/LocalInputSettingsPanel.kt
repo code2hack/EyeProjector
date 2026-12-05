@@ -28,6 +28,18 @@ internal class LocalInputSettingsPanel(
             { if (it < 0) settings.pointerXTenths > 1 else settings.pointerXTenths < 60 }, settings::stepPointerX))
         addView(row("Pointer Y", { String.format(Locale.getDefault(), "%.1f×", settings.pointerYGain) },
             { if (it < 0) settings.pointerYTenths > 1 else settings.pointerYTenths < 60 }, settings::stepPointerY))
+        addView(button().apply {
+            fun refresh() {
+                text = "Reverse head motion: ${if (settings.reverseHeadMotion) "On" else "Off"}"
+                stateDescription = if (settings.reverseHeadMotion) "On" else "Off"
+            }
+            refresh()
+            setOnClickListener { userAction {
+                settings.setReverseHeadMotion(!settings.reverseHeadMotion)
+                refresh()
+                changed()
+            } }
+        })
         addView(row("Scroll", { "${settings.scrollSpeed} nominal px/s" },
             { if (it < 0) settings.scrollSpeed > 10 else settings.scrollSpeed < 1200 }, settings::stepScroll))
         addView(button().apply {
