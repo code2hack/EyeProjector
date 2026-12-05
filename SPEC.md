@@ -1,14 +1,16 @@
-# EyeProjector product specification
+# EyeProjector product specification (v0.4.3)
 
 EyeProjector runs supported Android apps on a Phone-owned workspace and projects them directly to smart glasses. The Glasses provide the display, head pointer, native controls, camera and Bluetooth audio endpoint. A development computer may install or provision the system; it is not a media or input relay.
+
+In v0.4.3 the Phone saves the projection display mode and camera source independently. Its **ADB** panel can connect to the paired Rokid over wireless debugging and restart the native pad and power helper after a Glasses reboot.
 
 **v0.2 is Owner-accepted.** On 2026-10-28 the Owner accepted the managed-display experiment and v0.2 and authorized publication, merge and cleanup. The [v0.2 record](docs/runs/v0.2.md) distinguishes accepted device observations, implementation checks and remaining limits. [v0.1](https://github.com/code2hack/EyeProjector/releases/tag/v0.1) remains historical; its earlier limitations are not descriptions of the current managed path.
 
 **v0.3 is an archival development checkpoint.** The Owner authorized its consolidation into main and the v0.4 redesign on 2026-11-03 (Asia/Singapore). The [v0.3 checkpoint](docs/versions/v0.3/CHECKPOINT.md) records its source, actual observations and remaining limits; it is not a claim that every old acceptance case passed.
 
-**v0.4 implementation is Owner-authorized.** Its current requirements replace control-identity/Click/Hold Anchors with per-app lists of absolute screen positions and Normal, Anchor and Anchor Settings modes. The [v0.4 plan](docs/versions/v0.4/README.md) defines the issue boundaries and verification. This is the required behavior, not a statement of completed implementation or device acceptance.
+The Owner authorized the v0.4 redesign around per-app lists of absolute screen positions and Normal, Anchor and Anchor Settings modes. v0.4.1 added per-device HID profiles and gesture-dependent timing. v0.4.2 lets Back, Home, Lock and Mode share a key through distinct gestures. [v0.4 plan](docs/versions/v0.4/README.md) · [v0.4.1 record](docs/runs/v0.4.1.md) · [v0.4.2 record](docs/runs/v0.4.2.md)
 
-This document defines the current product contract. The [v0.2 plan](docs/versions/v0.2/README.md) records scope, [managed-display setup](docs/versions/v0.2/managed-display.md) describes the current bootstrap, [RUNBOOK.md](RUNBOOK.md) covers engineering procedures, and [AGENTS.md](AGENTS.md) governs agent coordination.
+This document defines the current product contract. Platform provisioning and the manual Glasses shell bootstrap are documented in the [managed-display setup guide](docs/versions/v0.2/managed-display.md). Engineering procedures and agent coordination are documented in [RUNBOOK.md](RUNBOOK.md) and [AGENTS.md](AGENTS.md).
 
 ## Terms
 
@@ -29,15 +31,15 @@ This document defines the current product contract. The [v0.2 plan](docs/version
 
 ### Managed virtual-device execution
 
-Running ordinary apps on a **managed source display** is the central v0.2 architectural discovery. With **Use Glasses camera** enabled, the authorized shell backend creates a legitimate VirtualDeviceManager workspace. Apps, virtual-camera selection, layout configuration and positional input belong to that source display.
+The Phone’s **Keep projecting when Phone locks** switch selects the display path. With the switch on, the authorized shell backend creates a managed source display through Android’s VirtualDeviceManager. Target apps, layout and positional input use that display. With the switch off, projection uses the legacy scrcpy display path. Either display mode accepts either camera choice.
 
-The source renders directly into a MediaCodec AVC encoder. scrcpy runs with video and audio disabled and supplies the control connection targeting the managed source. The current managed path does not encode a separate scrcpy mirror. This removes the earlier dependency on a capture mirror that could turn off with the physical Phone and leave the Glasses displaying an old image.
+The managed source renders directly into a MediaCodec AVC encoder. scrcpy supplies the control connection to that source with its video and audio lanes disabled. The legacy path captures a mirror, which can stop updating when the physical Phone screen turns off.
 
-The source uses Android's independent unlocked-display policy. The accepted Fold6 configuration continues projection and source-directed interaction while the physical Phone screens are off and its keyguard is locked. It also works with the Phone unlocked. This does not remove the Phone's PIN, unlock its physical displays or bypass the physical keyguard.
+The managed source uses Android’s independent unlocked-display policy. On the accepted Fold6 configuration, projection and source-directed interaction continue while the physical Phone screens are off and the physical keyguard stays locked. Projection also works with the Phone unlocked.
 
 Physical panel power, keyguard, aggregate device wakefulness and the managed display's own power group are separate facts. An awake app workspace still requires processor and network work. Working projection with locked, blank physical panels does not establish full-device suspend, DeviceIdle deep Doze or universal OEM compatibility.
 
-The current implementation selects this managed route when **Use Glasses camera** is On. Off retains the earlier Phone-camera/display path. Managed-path power and camera observations must not be attributed to that legacy path without evidence; making managed execution common to both camera choices is not part of the accepted implementation.
+With no saved display preference, managed projection defaults on at Android API 35 and later and off on earlier versions. An upgrade preserves the user’s existing camera choice. A new installation defaults to the Phone camera. The backend reads both settings at projection start. Changing either during an active projection retires the old session and starts a new one with the saved choices.
 
 ### Setup and privilege
 
@@ -45,7 +47,7 @@ The Phone uses Shizuku to run its projection backend with explicitly authorized 
 
 Managed execution requires the actual platform APIs and a legitimate companion-device association owned by the authorized backend. Missing association, permission or platform capability must produce actionable setup status. The workspace's unlocked-display policy uses the required platform privilege; peer requests do not become arbitrary shell commands.
 
-The accepted managed/virtual-camera configuration uses the exercised stock Android 16/QPR2 Phone. APK minimum/target SDK values alone do not establish that these advanced APIs work on another OS or vendor implementation. Reboot can require Shizuku recovery and native-helper bootstrap; automatic restoration of every privileged component is not claimed.
+The shell backend obtains the system window manager directly through Binder during managed-display startup. This path was exercised on the Fold6 running Android 17 (API 37). The earlier ordinary-app virtual-camera preview results apply to the stock Android 16/QPR2 configuration. After reboot, Shizuku on the Phone and the shell helper on the Glasses may each need restarting.
 
 ### Direct transport
 
@@ -61,13 +63,13 @@ The main connection retains normal OS TCP buffering. Each complete wire header a
 
 Unpaired Glasses show a four-digit code and a five-minute countdown. Expiry rotates the code and restarts the countdown. The Phone's **Pair with display device** action accepts that code over the LAN. Each displayed code permits at most five pairing attempts; rotation resets the limit without interrupting an existing projection.
 
-Pairing remembers an EyeProjector peer for video, control and camera forwarding. Stop and Disconnect preserve it; Forget removes it. System Bluetooth pairing remains independent.
+The four-digit EyeProjector pairing remembers a peer for video, control and camera forwarding. Stop and Disconnect preserve it. Forget removes it. Android wireless ADB authorizes the Phone app’s own key separately. System Bluetooth pairing is also independent.
 
 | Device | Controls |
 | --- | --- |
 | Phone, unpaired | Pair with display device. |
-| Phone, paired | Start, Stop, Forget and actual setup/connection status. |
-| Phone camera choice | Persisted Use Glasses camera switch. |
+| Phone, paired | Start, Stop, Forget, ADB and actual setup/connection status. |
+| Phone projection settings | Independent, persisted **Keep projecting when Phone locks** and **Use Glasses camera** switches. |
 | Phone app selection | Chosen-app icons, with + first; tap to open, hold for the app menu. |
 | Phone HID setup | Select device/profile, Pin, assign Tap / Scroll down / Scroll up / Back / Home / Lock / Mode, Unpin, Reset selected profile. |
 | Glasses, paired | Connect or Disconnect, Forget and actual connection status. |
@@ -75,9 +77,28 @@ Pairing remembers an EyeProjector peer for video, control and camera forwarding.
 
 Host availability, remembered pairing, authenticated connection and usable projection are distinct states. The UI must not present a queued request as a completed connection or native operation.
 
+### Rokid wireless ADB and helper recovery
+
+Tapping **ADB** on the paired Phone asks the Rokid receiver to enable Android’s **Wireless debugging** and report its IP address and current TLS connection port. This optional request uses the authenticated EyeProjector control channel and can run before video starts. Enabling the switch requires a one-time `android.permission.WRITE_SECURE_SETTINGS` grant to the Rokid app. Android may also ask the user to approve the Wi-Fi network. The Phone reports a missing grant or a failed switch. When the endpoint becomes available, the Phone displays it and tries its app-private ADB key, creating one on first use.
+
+If Android requires authorization for that key, the Phone shows a code field and the foreground Rokid receiver opens the **Wireless debugging** subpage. If the receiver is in the background, the Phone prompts the user to bring it forward. Projection wake retries leave Settings in front while the pairing request is active.
+
+1. On the Rokid, the user taps **Pair device with pairing code** to display Android’s six-digit code.
+2. On the Phone, the user types those digits. The Phone discovers the Rokid’s pairing port when available. Otherwise the user enters the port shown beside the code.
+3. **Pair and connect** submits the code to the pairing port and clears the entry. After successful pairing, the Phone reconnects on the wireless **connection port**. Later connections reuse the saved key while Android trusts it.
+
+The Phone enables the two maintenance controls after Android authenticates the ADB connection and the Rokid receiver confirms that it holds the current EyeProjector setup request.
+
+| Phone control | Behavior |
+| --- | --- |
+| **Check/Start helper** | Checks the Rokid power listener and reports the native pad connection separately. If the power helper is missing, it starts `NativePadReader` from the installed Rokid EyeProjector APK under the authorized Android shell. It works over the verified wireless TLS connection or the verified connection on port 5555. |
+| **Open and connect 5555** | Optionally switches Android’s ADB service to legacy, unencrypted TCP on port 5555. The Phone reconnects and verifies the same Rokid before reporting success. |
+
+Leaving the Phone’s ADB panel closes its setup request and ADB connection. The Rokid helper runs in a separate shell process until reboot or process exit. [Phone helper instructions](README.md#start-the-rokid-helper-from-the-phone)
+
 ### Launch, wake and recovery
 
-Opening EyeProjector on paired Glasses requests automatic connection. Phone-connected HID reconnection or an input while projection is unavailable requests wake/reconnection. An enabled chosen-app notification can request wake/reconnection and open its app. Overlapping requests share the existing ownership path rather than creating duplicate sessions.
+Opening EyeProjector on paired Glasses requests automatic connection. When projected controls are unavailable, reconnecting a Phone HID device or pressing any assigned key can request wake or reconnection. If the authenticated stream is still connected and the receiver advertises support, the Phone sends the wake request on that stream. The paired status exchange also reconciles pending requests. An enabled chosen-app notification can request wake and open its app. Overlapping requests share the existing session.
 
 A HID press consumed for wake/reconnection is not replayed as an app action after readiness. Later presses operate the saved controls. Explicit Stop, Disconnect and app exit cancel the current activation and pending input; a subsequent allowed trigger can request a new activation.
 
@@ -97,11 +118,11 @@ The Phone widget retains the shared Start/Stop path and actionable setup recover
 
 ### Glasses camera in ordinary apps
 
-**Use Glasses camera** is a persisted Phone control. On gives supported ordinary apps in the managed workspace a Glasses-fed virtual camera. Off selects the Phone-camera route. Applying a changed choice restarts projection through ordered retirement of the old camera/session owner; it does not mutate a registration already in use.
+**Use Glasses camera** selects the camera source. With the switch on, the backend registers a Glasses-fed virtual camera. In managed mode it requests the virtual device’s custom camera policy and registers the camera for that device. With the switch off, EyeProjector skips the Glasses camera registration and leaves camera access to Android and the target app. The Phone UI reports the selected source. Actual routing depends on which camera the app opens.
 
 Opening the virtual camera starts the required Glasses capture. It must not silently start the physical Phone camera as the producer for the Glasses-camera choice. Other apps independently using the physical Phone are outside that camera ownership.
 
-The live viewfinder follows the complete path:
+With the managed display and Glasses camera selected, the live viewfinder follows this path.
 
 **Glasses camera → Phone virtual camera → ordinary Phone app → managed-display video → Glasses.**
 
@@ -191,7 +212,7 @@ Repeats, pending gestures and release tails belong to the original device, bindi
 
 Existing compatible Tap/Scroll bindings and pin intent are retained. Where a legacy single-button Anchor assignment is migrated, its short gesture becomes Mode. A legacy combined navigation assignment can preserve its single-click Back as Back; Home/Lock need explicit assignments and must not silently inherit multiple actions from one binding. The persistence migration must be explicit and tested, without resetting unrelated settings. Migration from the v0.4 global map retains each recorded device's bindings in its own profile, including mixed-device records, and keeps legacy data recoverable. Unpinning must not erase those records.
 
-The native shell reader remains a Glasses-local product component where needed for actual raw input and fixed sleep; no Glasses HID learning/storage/dispatch is reintroduced. ADB automation is a development test route and is not a production media/input relay.
+The Phone interprets HID Lock and sends the completed command to the Glasses over the projection session. On the Rokid, the receiver asks its local shell helper to put the display to sleep. That helper also reads native pad and Function input. The separate ADB connection is for helper maintenance. [Rokid wireless ADB and helper recovery](#rokid-wireless-adb-and-helper-recovery)
 
 ### Per-app native layout scale
 
@@ -233,4 +254,10 @@ The Owner accepted v0.2 and the experiment and authorized publication/merge/clea
 
 Secure surfaces/DRM, app capture or multi-display policies, task reuse, camera-context caching, vendor IMEs, audio routing and OEM power behavior can limit compatibility. The current app workspace is not a cloned Android user or independent Application instance. Report specific unsupported combinations rather than claiming universal app/device support.
 
-Native-helper recovery after reboot/process loss, broader app/photo/video-call coverage, full DeviceIdle/deep-suspend behavior and precise optical/audio/camera latency remain distinct work. The accepted manual-bootstrap and native-hold limitations remain visible in release documentation.
+After a Rokid reboot or helper process loss, the user can start the helper again from the paired Phone or an authorized Glasses shell. Broader app, photo and video-call coverage, full DeviceIdle/deep-suspend behavior and precise optical, audio and camera latency remain open verification work.
+
+### v0.4.3 device observations
+
+On the Android 17 Fold6, the physical panel stayed off with keyguard showing while the same managed projection streamed moving content to the Rokid. The Rokid’s changing-frame count advanced from 93 to 213. Ordinary-app Glasses camera preview on Android 17 remains a separate device check.
+
+On the physical pair, the Rokid enabled wireless debugging and reported its endpoint. When Android rejected the Phone key, the Fold6 showed the manual code field and the Rokid displayed the Wireless debugging subpage. The cold-start test reached its deadline after observing the prompt for 3.5 of the planned 7 seconds. A loopback ADB peer on the Fold6 verified wrong-code rejection, successful pairing and an authenticated connection with the saved key. First-time enrollment between the physical Fold6 and Rokid remains an open device check.
