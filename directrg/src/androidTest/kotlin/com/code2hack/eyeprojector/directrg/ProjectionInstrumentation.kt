@@ -511,8 +511,10 @@ class ProjectionInstrumentation : Instrumentation() {
                     report.put("initiator", "Phone Start; no Glasses Connect invocation")
                     setupStage("WAIT_PHONE_START", activity)
                 } else clickConnect(activity)
-                if (waitForFixture) waitFixtureGeometry(fixtureSetup!!) else waitStreaming()
-                if (operation == "connected-panel") report.put("connectedPanel", ConnectedPanelChecks.run(this, activity as ReceiverActivity))
+                if (fixtureSetup != null) waitFixtureGeometry(fixtureSetup) else waitStreaming()
+                if (operation == "connected-panel" && !waitForFixture) {
+                    report.put("connectedPanel", ConnectedPanelChecks.run(this, activity as ReceiverActivity))
+                }
                 report.put("connected", status())
                 if (operation == "reconnect") {
                     setupStage("RECONNECT_FINISH_OWNED_ACTIVITY", activity)
@@ -598,11 +600,19 @@ class ProjectionInstrumentation : Instrumentation() {
                     if (operation == "static-content") {
                         require(last.getString("state") == "STREAMING")
                         report.put("staticScope", "Session survives after initial render; packet silence does not establish producer health. Verify the separate source fixture record.")
+                    } else if (operation == "connected-panel" && !waitForFixture) {
+                        require(last.getString("state") == "STREAMING")
+                        require(last.getLong("startedMonoNs") == first.getLong("startedMonoNs"))
+                        report.put("connectedPanelVideoScope", "Same session remains streaming after panel Home. A static grid can retain the same frame.")
                     } else {
                         require(last.getLong("rendered") > first.getLong("rendered")) { "No actual video progress" }
                         require(last.getLong("changingPackets") > first.getLong("changingPackets")) { "No changing encoded video" }
                     }
                     report.put("observedStreamingMs", SystemClock.elapsedRealtime() - start).put("last", last).put("samples", samples)
+                    if (operation == "connected-panel" && waitForFixture) {
+                        // Measure moving fixture frames before panel Home brings the icon grid forward.
+                        report.put("connectedPanel", ConnectedPanelChecks.run(this, activity as ReceiverActivity))
+                    }
                     if (operation == "audio-volume") {
                         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
                         Thread.sleep(1000)

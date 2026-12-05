@@ -32,13 +32,13 @@ internal object ConnectedPanelChecks {
             report.put("panelPreservedSession", true).put("panelPreservedDecoder", true).put("panelPreservedSurface", true)
                 .put("projectedTapRejectedInPanel", true).put("projectedScrollRejectedInPanel", true)
         }
-        instrumentation.runOnMainSync { activity.contextualBack() }
+        instrumentation.runOnMainSync { activity.contextualHome() }
         Thread.sleep(650)
         instrumentation.runOnMainSync {
             check(activity.projectionContext)
             check(field(activity, "session") === session && field(session!!, "decoder") === decoder)
             check((field(activity, "screen") as SurfaceView).holder.surface === surface)
-            report.put("localBackPreservedSessionDecoderSurface", true)
+            report.put("panelHomePreservedSessionDecoderSurface", true)
         }
         report.put("physicalFunctionOrderingPass", false).put("physicalSystemSuppressionPass", false)
         return report
