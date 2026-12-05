@@ -4,15 +4,15 @@ import com.code2hack.eyeprojector.protocol.AdbSetup
 import java.net.InetAddress
 import java.util.UUID
 
-/** Only a visible Phone setup panel can ask its already-paired receiver to open Settings. */
+/** Only the active Phone panel can ask its already-paired receiver to start wireless debugging. */
 internal class PhoneAdbRequests : AdbSetup.Phone {
     data class Endpoint(val address: InetAddress, val report: AdbSetup.Report)
     private data class Panel(val peer: String, val request: AdbSetup.Request)
     private var panel: Panel? = null
     private var endpoint: Endpoint? = null
 
-    @Synchronized fun begin(peer: String, settings: Boolean): UUID {
-        val request = AdbSetup.Request(UUID.randomUUID(), settings)
+    @Synchronized fun begin(peer: String): UUID {
+        val request = AdbSetup.Request(UUID.randomUUID())
         panel = Panel(peer, request)
         endpoint = null
         return request.id

@@ -19,7 +19,7 @@ The build contains `directhost` (Phone), `directrg` (Glasses), `protocol` and `h
 
 ## Start the Rokid helper from the Phone
 
-Open EyeProjector on both devices, then tap **ADB** on the paired Phone. For first-time setup, enable **Wireless debugging** in the Rokid’s Developer options, select **Pair device with pairing code**, and enter the six digits on the Phone. EyeProjector obtains the ports from the paired glasses and remembers its Android debugging key across app restarts.
+Open EyeProjector on both devices and tap **ADB** on the paired Phone. The Rokid receiver requests wireless debugging directly and sends its IP and active ADB connection port to the Phone. Enabling the switch requires the one-time Android `WRITE_SECURE_SETTINGS` grant for the Rokid receiver. Android may also ask to trust the current Wi-Fi network. The Phone connects with its app-private ADB key. Android on the Rokid must authorize that key for the connection to succeed.
 
 After the Phone shows **ADB connected**, tap **Check/Start helper** to check the native pad and power helper and start it after a glasses reboot. **Open and connect 5555** optionally switches to Android’s legacy unencrypted TCP transport on the same glasses. The helper also works over the encrypted wireless connection.
 

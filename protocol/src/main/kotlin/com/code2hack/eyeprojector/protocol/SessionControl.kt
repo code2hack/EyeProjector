@@ -37,13 +37,19 @@ object SessionControl {
                 it.sslParameters = it.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
                 it.startHandshake()
                 Tls.requireTrustedPeer(it, directory)
-                val extension = adb?.takeIf { socket.applicationProtocol == AdbSetup.ALPN }
+                val protocol = if (adb != null) socket.applicationProtocol else null
                 val input = DataInputStream(it.inputStream)
                 val output = DataOutputStream(it.outputStream)
                 writeRequest(output, request)
-                if (extension != null) AdbSetup.writeReport(output, extension.report(peer.identityId, socket.localAddress))
+                when (protocol) {
+                    AdbSetup.ALPN -> AdbSetup.writeReport(output, adb!!.report(peer.identityId, socket.localAddress))
+                    AdbSetup.SETTINGS_ALPN -> AdbSetup.writeReport(output, null)
+                }
                 val state = readState(input)
-                if (extension != null) extension.requested(peer.identityId, AdbSetup.readRequest(input))
+                when (protocol) {
+                    AdbSetup.ALPN -> adb!!.requested(peer.identityId, AdbSetup.readRequest(input))
+                    AdbSetup.SETTINGS_ALPN -> AdbSetup.discardSettingsRequest(input)
+                }
                 return state
             }
         }
@@ -60,16 +66,19 @@ object SessionControl {
             configure(it, adb != null)
             it.startHandshake()
             Tls.requireTrustedPeer(it, directory)
-            val extended = adb != null && socket.applicationProtocol == AdbSetup.ALPN
+            val protocol = if (adb != null) socket.applicationProtocol else null
             val input = DataInputStream(it.inputStream)
             val output = DataOutputStream(it.outputStream)
             val request = readRequest(input)
-            val report = if (extended) AdbSetup.readReport(input) else null
+            if (protocol == AdbSetup.SETTINGS_ALPN) AdbSetup.discardSettingsReport(input)
+            val report = if (protocol == AdbSetup.ALPN) AdbSetup.readReport(input) else null
             val state = handle(request)
             writeState(output, state)
-            if (extended) {
+            if (protocol == AdbSetup.ALPN) {
                 val certificate = socket.session.peerCertificates.first() as java.security.cert.X509Certificate
                 AdbSetup.writeRequest(output, adb!!.exchange(PeerStore.fingerprint(certificate), raw.inetAddress, report))
+            } else if (protocol == AdbSetup.SETTINGS_ALPN) {
+                AdbSetup.writeRequest(output, null)
             }
         }
     }
@@ -77,7 +86,9 @@ object SessionControl {
     private fun configure(socket: SSLSocket, adb: Boolean) {
         socket.soTimeout = 4000; socket.tcpNoDelay = true
         socket.enabledProtocols = socket.supportedProtocols.filter { it in listOf("TLSv1.3", "TLSv1.2") }.toTypedArray()
-        if (adb) socket.sslParameters = socket.sslParameters.apply { applicationProtocols = arrayOf(AdbSetup.ALPN) }
+        if (adb) socket.sslParameters = socket.sslParameters.apply {
+            applicationProtocols = arrayOf(AdbSetup.ALPN, AdbSetup.SETTINGS_ALPN)
+        }
     }
 
     internal fun writeRequest(output: DataOutputStream, request: Request) {

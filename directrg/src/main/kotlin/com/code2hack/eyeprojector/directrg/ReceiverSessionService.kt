@@ -86,7 +86,7 @@ class ReceiverSessionService : Service() {
             val source = originalService.get() ?: error("Original foreground service unavailable")
             source.promoteCameraForeground()
         }, { originalMain.post { originalService.get()?.cameraResourcesChanged() } })
-        adbSetup = RokidAdbSetup(applicationContext) { owner.openDeveloperOptions() }
+        adbSetup = RokidAdbSetup(applicationContext)
         val directory = File(filesDir, "session")
         owner = ReceiverSessionOwner(directory, applicationContext,
             { action -> originalMain.post { action() } }, { originalService.get()?.updateNotification() },

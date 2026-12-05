@@ -14,6 +14,8 @@ import java.io.Closeable
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /** An authorized ADB shell can identify the receiver from its current paired setup request. */
 class AdbSetupIdentityReceiver : BroadcastReceiver() {
@@ -26,30 +28,49 @@ class AdbSetupIdentityReceiver : BroadcastReceiver() {
     }
 }
 
-/** Discovery and the settings host belong to the Receiver service; Settings can cover the Activity. */
-internal class RokidAdbSetup(private val context: Context, private val openDeveloperOptions: () -> Boolean) : AdbSetup.Receiver, Closeable {
+internal fun requestWirelessDebugging(enabled: Boolean?, enable: () -> Boolean): AdbSetup.WirelessState {
+    if (enabled == true) return AdbSetup.WirelessState.ENABLED
+    return try {
+        if (enable()) AdbSetup.WirelessState.ENABLE_REQUESTED else AdbSetup.WirelessState.ENABLE_FAILED
+    } catch (_: SecurityException) {
+        AdbSetup.WirelessState.PERMISSION_REQUIRED
+    } catch (_: RuntimeException) {
+        AdbSetup.WirelessState.ENABLE_FAILED
+    }
+}
+
+/** The authenticated control request is handled by the Receiver service even while it projects. */
+internal class RokidAdbSetup(private val context: Context) : AdbSetup.Receiver, Closeable {
     private val main = Handler(Looper.getMainLooper())
     private val nsd = context.getSystemService(NsdManager::class.java)
     private var closed = false
     private var current: AdbSetup.Request? = null
     private var owner: String? = null
-    private var settings = AdbSetup.SettingsState.DISCOVERY
-    private var wantsSettings = false
-    private val listeners = mutableListOf<NsdManager.DiscoveryListener>()
-    private val services = linkedMapOf<Pair<String, String>, NsdServiceInfo>()
-    private val pending = ArrayDeque<Pair<String, NsdServiceInfo>>()
-    private data class Port(val type: String, val localInterface: String, val number: Int)
-    private val ports = mutableMapOf<Pair<String, String>, Port>()
+    private var wireless = AdbSetup.WirelessState.ENABLE_REQUESTED
+    private val portReader = Executors.newSingleThreadExecutor()
+    private var readingPort = false
+    private var localPort = 0
+    private var listener: NsdManager.DiscoveryListener? = null
+    private val services = mutableMapOf<String, NsdServiceInfo>()
+    private val pending = ArrayDeque<NsdServiceInfo>()
+    private data class Port(val localInterface: String, val number: Int)
+    private val ports = mutableMapOf<String, Port>()
     private var resolving = false
     private val expire = Runnable { clearRequest() }
-    private data class Snapshot(val peer: String, val id: UUID, val settings: AdbSetup.SettingsState, val ports: List<Port>)
+    private data class Snapshot(val peer: String, val id: UUID, val wireless: AdbSetup.WirelessState,
+                                val localPort: Int, val ports: List<Port>)
     @Volatile private var snapshot: Snapshot? = null
 
     override fun report(peer: String, localAddress: InetAddress): AdbSetup.Report? {
         val current = snapshot?.takeIf { it.peer == peer } ?: return null
         val network = runCatching { NetworkInterface.getByInetAddress(localAddress)?.name }.getOrNull()
-        fun port(type: String) = current.ports.firstOrNull { it.type == type && it.localInterface == network }?.number ?: 0
-        return AdbSetup.Report(current.id, port(PAIR), port(CONNECT), current.settings)
+        val connect = when {
+            current.wireless == AdbSetup.WirelessState.ENABLE_FAILED -> 0
+            current.localPort > 0 -> current.localPort
+            else -> current.ports.firstOrNull { it.localInterface == network }?.number ?: 0
+        }
+        val state = if (connect != 0) AdbSetup.WirelessState.ENABLED else current.wireless
+        return AdbSetup.Report(current.id, localAddress, connect, state)
     }
 
     override fun requested(peer: String, request: AdbSetup.Request?) {
@@ -61,33 +82,71 @@ internal class RokidAdbSetup(private val context: Context, private val openDevel
                     owner = peer
                     current = request
                     AdbSetupIdentityReceiver.activeRequest = request.id
-                    discover(CONNECT)
-                    discover(PAIR)
-                    val enabled = runCatching { Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled") }.getOrNull()
-                    wantsSettings = request.openSettings || enabled == 0
+                    wireless = requestWirelessDebugging(wirelessEnabled()) {
+                        Settings.Global.putInt(context.contentResolver, "adb_wifi_enabled", 1)
+                    }
+                    discover()
+                    publish()
+                }
+            } else if (request != null) {
+                // Android can decline the switch or turn it back off pending network approval.
+                val observed = when (wirelessEnabled()) {
+                    true -> AdbSetup.WirelessState.ENABLED
+                    false -> if (wireless == AdbSetup.WirelessState.ENABLE_REQUESTED ||
+                        wireless == AdbSetup.WirelessState.ENABLED) AdbSetup.WirelessState.ENABLE_FAILED else wireless
+                    null -> wireless
+                }
+                if (observed != wireless) {
+                    wireless = observed
                     publish()
                 }
             }
-            showSettings()
             main.removeCallbacks(expire)
-            if (current != null) main.postDelayed(expire, 60_000)
+            if (request != null) {
+                refreshLocalPort(request)
+                main.postDelayed(expire, 60_000)
+            }
         }
     }
 
-    private fun showSettings() {
-        if (!wantsSettings) return
-        settings = try {
-            if (openDeveloperOptions()) AdbSetup.SettingsState.SETTINGS_OPEN else AdbSetup.SettingsState.OPEN_RECEIVER
-        } catch (_: android.content.ActivityNotFoundException) {
-            AdbSetup.SettingsState.SETTINGS_UNAVAILABLE
-        } catch (_: SecurityException) {
-            AdbSetup.SettingsState.SETTINGS_UNAVAILABLE
+    private fun wirelessEnabled(): Boolean? = try {
+        when (Settings.Global.getInt(context.contentResolver, "adb_wifi_enabled", -1)) {
+            0 -> false
+            1 -> true
+            else -> null
         }
-        wantsSettings = settings == AdbSetup.SettingsState.OPEN_RECEIVER
-        publish()
+    } catch (_: RuntimeException) { null }
+
+    private fun refreshLocalPort(original: AdbSetup.Request) {
+        if (readingPort) return
+        readingPort = true
+        portReader.execute {
+            val port = readLocalPort()
+            main.post {
+                readingPort = false
+                if (!closed && current == original && port != localPort) {
+                    localPort = port
+                    publish()
+                }
+            }
+        }
     }
 
-    private fun discover(type: String) {
+    private fun readLocalPort(): Int {
+        val process = try { ProcessBuilder("/system/bin/getprop", "service.adb.tls.port").start() }
+            catch (_: java.io.IOException) { return 0 }
+        return try {
+            if (!process.waitFor(500, TimeUnit.MILLISECONDS) || process.exitValue() != 0) return 0
+            process.inputStream.bufferedReader().use { it.readLine()?.toIntOrNull()?.takeIf { p -> p in 1..65535 } ?: 0 }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            0
+        } catch (_: java.io.IOException) {
+            0
+        } finally { process.destroy() }
+    }
+
+    private fun discover() {
         val original = current ?: return
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(t: String) {}
@@ -97,30 +156,28 @@ internal class RokidAdbSetup(private val context: Context, private val openDevel
             override fun onServiceFound(info: NsdServiceInfo) {
                 main.post {
                     if (current != original) return@post
-                    val key = type to info.serviceName
-                    if (services.put(key, info) !== info) pending.addLast(type to info)
+                    if (services.put(info.serviceName, info) !== info) pending.addLast(info)
                     resolveNext()
                 }
             }
             override fun onServiceLost(info: NsdServiceInfo) {
                 main.post {
                     if (current != original) return@post
-                    val key = type to info.serviceName
-                    services.remove(key)
-                    ports.remove(key)
+                    services.remove(info.serviceName)
+                    ports.remove(info.serviceName)
                     publish()
                 }
             }
         }
-        listeners.add(listener)
-        runCatching { nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, listener) }
+        this.listener = listener
+        runCatching { nsd.discoverServices(CONNECT, NsdManager.PROTOCOL_DNS_SD, listener) }
     }
 
     @Suppress("DEPRECATION")
     private fun resolveNext() {
         if (resolving) return
-        val (type, info) = pending.removeFirstOrNull() ?: return
-        val key = type to info.serviceName
+        val info = pending.removeFirstOrNull() ?: return
+        val key = info.serviceName
         if (services[key] !== info) { resolveNext(); return }
         resolving = true
         fun complete(resolved: NsdServiceInfo?, retry: Boolean) {
@@ -130,11 +187,11 @@ internal class RokidAdbSetup(private val context: Context, private val openDevel
                     val address = resolved?.host
                     val network = address?.let { runCatching { NetworkInterface.getByInetAddress(it)?.name }.getOrNull() }
                     if (network != null && resolved.port in 1..65535) {
-                        ports[key] = Port(type, network, resolved.port)
+                        ports[key] = Port(network, resolved.port)
                         publish()
                     } else if (retry) {
                         main.postDelayed({
-                            if (services[key] === info) { pending.addLast(type to info); resolveNext() }
+                            if (services[key] === info) { pending.addLast(info); resolveNext() }
                         }, 1000)
                     }
                 }
@@ -152,7 +209,7 @@ internal class RokidAdbSetup(private val context: Context, private val openDevel
     private fun publish() {
         val request = current ?: return
         val peer = owner ?: return
-        snapshot = Snapshot(peer, request.id, settings, ports.values.toList())
+        snapshot = Snapshot(peer, request.id, wireless, localPort, ports.values.toList())
     }
 
     private fun clearRequest() {
@@ -161,19 +218,17 @@ internal class RokidAdbSetup(private val context: Context, private val openDevel
         current = null
         owner = null
         snapshot = null
-        wantsSettings = false
-        settings = AdbSetup.SettingsState.DISCOVERY
+        localPort = 0
         services.clear()
         ports.clear()
         pending.clear()
-        listeners.forEach { runCatching { nsd.stopServiceDiscovery(it) } }
-        listeners.clear()
+        listener?.let { runCatching { nsd.stopServiceDiscovery(it) } }
+        listener = null
     }
-    override fun close() { closed = true; clearRequest() }
+    override fun close() { closed = true; clearRequest(); portReader.shutdownNow() }
 
     private companion object {
         const val CONNECT = "_adb-tls-connect._tcp"
-        const val PAIR = "_adb-tls-pairing._tcp"
     }
 }
 

@@ -48,15 +48,14 @@ internal class RokidAdbClient(context: Context) : Closeable {
         service ?: throw IOException("The Phone ADB client is unavailable.")
     }
 
-    private fun action(name: String, target: Target, request: UUID? = null, code: String = ""): String {
+    private fun action(name: String, target: Target, request: UUID): String {
         try {
-            return remote().command(name, target.host, target.port, request?.toString().orEmpty(), code)
+            return remote().command(name, target.host, target.port, request.toString())
         } catch (_: DeadObjectException) {
             throw IOException("The ADB connection ended. Retry from the Phone.")
         }
     }
 
-    fun pair(target: Target, code: String) { action("pair", target, code = code) }
     fun connected(target: Target): Boolean = remote().connected(target.host, target.port)
     fun verify(target: Target, request: UUID) { action("verify", target, request) }
     fun connect(target: Target, request: UUID) { action("connect", target, request) }

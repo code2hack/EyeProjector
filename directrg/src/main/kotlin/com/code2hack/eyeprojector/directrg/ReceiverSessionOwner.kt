@@ -43,7 +43,6 @@ internal class ReceiverSessionOwner(
         val receivedMonoNs: Long, val readEndMonoNs: Long)
 
     interface View {
-        fun openDeveloperOptions(): Boolean = false
         fun state(snapshot: Snapshot)
         fun input(source: ProjectionSession, event: ReceiverInput)
         fun mode(source: ProjectionSession,result: CoordinateModeResult) {}
@@ -141,7 +140,6 @@ internal class ReceiverSessionOwner(
         }
     }
 
-    fun openDeveloperOptions(): Boolean = listener?.openDeveloperOptions() == true
 
     fun start() = client.start()
     fun snapshot() = Snapshot(session, attachment.epoch, peer, requested,

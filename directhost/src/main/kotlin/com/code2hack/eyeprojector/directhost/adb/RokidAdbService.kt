@@ -6,6 +6,8 @@ import android.os.IBinder
 import android.os.Process
 import android.os.SystemClock
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
+import io.github.muntashirakon.adb.AdbAuthenticationFailedException
+import io.github.muntashirakon.adb.AdbPairingRequiredException
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.security.PrivateKey
@@ -14,7 +16,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-/** An app-private process bounds the lifetime of the library's blocking pairing and transport sockets. */
+/** The app-private service owns the ADB connection for the visible Phone panel. */
 class RokidAdbService : Service() {
     private val timer = Executors.newSingleThreadScheduledExecutor()
     private val manager by lazy {
@@ -32,20 +34,13 @@ class RokidAdbService : Service() {
     private var currentPort = 0
 
     private val binder = object : IRokidAdb.Stub() {
-        override fun connected(address: String, port: Int): Boolean =
+        @Synchronized override fun connected(address: String, port: Int): Boolean =
             currentAddress == address && currentPort == port && manager.isConnected
 
-        @Synchronized override fun command(action: String, address: String, port: Int, requestId: String, pairingCode: String): String {
+        @Synchronized override fun command(action: String, address: String, port: Int, requestId: String): String {
             val deadline = timer.schedule({ Process.killProcess(Process.myPid()) }, 30, TimeUnit.SECONDS)
             try {
                 require(port in 1..65535)
-                if (action == "pair") {
-                    require(pairingCode.matches(Regex("[0-9]{6}")))
-                    // Use the packaged TLS provider's public exporter for Android wireless pairing.
-                    check(org.conscrypt.Conscrypt.isAvailable())
-                    if (!manager.pair(address, port, pairingCode)) throw IOException("Pairing failed.")
-                    return ""
-                }
                 val request = UUID.fromString(requestId)
                 if (action == "connect") {
                     connect(address, port, request)
@@ -80,8 +75,11 @@ class RokidAdbService : Service() {
                     else -> throw IllegalArgumentException("Unknown ADB action.")
                 }
             } catch (error: Exception) {
-                val detail = if (action == "pair") "Pairing failed. Open a new code on the Rokid and try again."
-                    else error.message?.take(180) ?: "The Rokid ADB request failed."
+                val detail = when (error) {
+                    is AdbPairingRequiredException, is AdbAuthenticationFailedException ->
+                        "Android on the Rokid has not authorized this Phone’s ADB key."
+                    else -> error.message?.take(180) ?: "The Rokid ADB request failed."
+                }
                 throw IllegalStateException(detail)
             } finally {
                 deadline.cancel(false)
@@ -92,7 +90,7 @@ class RokidAdbService : Service() {
     private fun connect(address: String, port: Int, request: UUID) {
         currentAddress = null
         manager.disconnect()
-        if (!manager.connect(address, port)) throw IOException("Android did not authorize this ADB connection.")
+        if (!manager.connect(address, port)) throw IOException("The Rokid ADB connection timed out.")
         try {
             verify(request)
             currentAddress = address
@@ -138,8 +136,7 @@ class RokidAdbService : Service() {
     override fun onDestroy() {
         timer.shutdownNow()
         super.onDestroy()
-        // Only this non-exported ADB service lives in :rokid_adb. Unbinding closes all original sockets,
-        // including a pairing dialog that Android has dismissed while the library is blocked reading.
+        // Only this service lives in :rokid_adb. Unbinding closes its original transport sockets.
         Process.killProcess(Process.myPid())
     }
 }

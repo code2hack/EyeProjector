@@ -5,11 +5,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.text.InputFilter
-import android.text.InputType
 import android.view.View
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -23,10 +20,7 @@ class RokidAdbActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     private lateinit var sessions: PhoneSessionController
     private lateinit var status: TextView
-    private lateinit var code: EditText
-    private lateinit var pair: Button
     private lateinit var retry: Button
-    private lateinit var settings: Button
     private lateinit var openTcp: Button
     private lateinit var helper: Button
     private var worker: ExecutorService? = null
@@ -35,13 +29,11 @@ class RokidAdbActivity : Activity() {
     private var request: UUID? = null
     private var connected: RokidAdbClient.Target? = null
     private var tried: RokidAdbClient.Target? = null
-    private var needsCode = false
     private var busy = false
     private var checking = false
     private var lastCheck = 0L
     private var began = 0L
     private var message = ""
-    private val remembered by lazy { getSharedPreferences("rokid-adb-pairing", MODE_PRIVATE) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,16 +49,7 @@ class RokidAdbActivity : Activity() {
             column.addView(this)
         }
         status = TextView(this).apply { textSize = 18f; column.addView(this) }
-        code = EditText(this).apply {
-            hint = "6-digit Rokid pairing code"
-            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-            filters = arrayOf(InputFilter.LengthFilter(6))
-            isSaveEnabled = false
-            column.addView(this)
-        }
-        pair = button("Pair") { pairWithCode() }
-        retry = button("Retry connection") { begin(false) }
-        settings = button("Open pairing settings") { begin(true) }
+        retry = button("Retry connection") { begin() }
         openTcp = button("Open and connect 5555") { switchToTcp() }
         helper = button("Check/Start helper") { checkHelper() }
         setContentView(ScrollView(this).apply { addView(column) })
@@ -77,20 +60,18 @@ class RokidAdbActivity : Activity() {
         peer = runCatching { sessions.store.pairedPeer()?.identityId }.getOrNull()
         worker = Executors.newSingleThreadExecutor()
         client = RokidAdbClient(applicationContext)
-        begin(peer?.let { !remembered.getBoolean(it, false) } ?: false)
+        begin()
         main.post(refresh)
     }
 
-    private fun begin(pairing: Boolean) {
+    private fun begin() {
         val originalPeer = peer ?: return
-        needsCode = pairing
-        request = sessions.adbRequests.begin(originalPeer, pairing)
+        request = sessions.adbRequests.begin(originalPeer)
         connected = null
         tried = null
         checking = false
         lastCheck = 0L
         message = ""
-        code.text.clear()
         began = SystemClock.elapsedRealtime()
         render()
     }
@@ -113,26 +94,28 @@ class RokidAdbActivity : Activity() {
         val endpoint = id?.let(sessions.adbRequests::latest)
         val live = connected
         val now = SystemClock.elapsedRealtime()
-        val showCode = needsCode && endpoint != null && endpoint.report.pairingPort > 0
-        code.visibility = if (showCode) View.VISIBLE else View.GONE
-        pair.visibility = code.visibility
-        code.isEnabled = !busy
-        pair.isEnabled = !busy
+        val report = endpoint?.report
         openTcp.isEnabled = live != null && !busy
         helper.isEnabled = live != null && !busy
-        val waiting = !busy && live == null && id != null && !showCode && (message.isNotEmpty() || now - began > 10_000)
-        settings.visibility = if (waiting) View.VISIBLE else View.GONE
-        retry.visibility = if (waiting && !needsCode) View.VISIBLE else View.GONE
-        status.text = when {
+        val waiting = !busy && live == null && id != null && (message.isNotEmpty() || now - began > 10_000)
+        retry.visibility = if (waiting) View.VISIBLE else View.GONE
+        val summary = when {
             peer == null -> "Pair EyeProjector with the Rokid first."
             live != null -> listOf("ADB connected to ${live.serial}", message).filter(String::isNotBlank).joinToString("\n")
             message.isNotBlank() -> message
-            endpoint == null -> "Waiting for the paired Rokid. Open EyeProjector on the glasses."
-            showCode -> "Enter the code shown on the Rokid. Pairing endpoint: ${RokidAdbClient.Target(endpoint.address, endpoint.report.pairingPort).serial}"
-            endpoint.report.settings == AdbSetup.SettingsState.OPEN_RECEIVER -> "Open EyeProjector on the Rokid to show Developer options."
-            endpoint.report.settings == AdbSetup.SettingsState.SETTINGS_UNAVAILABLE -> "Open Wireless debugging in the Rokid’s Developer options."
-            needsCode -> "On the Rokid, enable Wireless debugging and choose Pair device with pairing code."
+            report == null -> "Waiting for the paired Rokid to answer the wireless debugging request."
+            report.wireless == AdbSetup.WirelessState.PERMISSION_REQUIRED ->
+                "Android has not granted Rokid EyeProjector permission to enable wireless debugging."
+            report.wireless == AdbSetup.WirelessState.ENABLE_FAILED ->
+                "Android could not enable wireless debugging on the Rokid."
             else -> "Waiting for the Rokid’s wireless ADB connection port."
+        }
+        status.text = buildString {
+            append(summary)
+            if (report != null) {
+                append("\nRokid IP ").append(report.address.hostAddress)
+                if (report.connectPort != 0) append("\nConnection port ").append(report.connectPort)
+            }
         }
         if (id == null || busy) return
         if (live != null) {
@@ -154,7 +137,7 @@ class RokidAdbActivity : Activity() {
                     }
                 }
             }
-        } else if (!needsCode && endpoint != null && endpoint.report.connectPort > 0) {
+        } else if (endpoint != null && endpoint.report.connectPort > 0) {
             val target = RokidAdbClient.Target(endpoint.address, endpoint.report.connectPort)
             if (tried != target) {
                 tried = target
@@ -163,23 +146,6 @@ class RokidAdbActivity : Activity() {
                     message = ""
                 }
             }
-        }
-    }
-
-    private fun pairWithCode() {
-        val id = request ?: return
-        val endpoint = sessions.adbRequests.latest(id) ?: return
-        if (endpoint.report.pairingPort == 0) return
-        val digits = code.text.toString()
-        if (!digits.matches(Regex("[0-9]{6}"))) { code.error = "Enter all six digits."; return }
-        val originalPeer = peer ?: return
-        code.text.clear()
-        val target = RokidAdbClient.Target(endpoint.address, endpoint.report.pairingPort)
-        perform("Pairing with the Rokid…", { it.pair(target, digits) }) {
-            remembered.edit().putBoolean(originalPeer, true).apply()
-            needsCode = false
-            tried = null
-            message = "Paired. Waiting for the wireless connection port."
         }
     }
 
@@ -231,7 +197,6 @@ class RokidAdbActivity : Activity() {
         connected = null
         checking = false
         busy = false
-        code.text.clear()
         client?.close()
         client = null
         worker?.shutdownNow()

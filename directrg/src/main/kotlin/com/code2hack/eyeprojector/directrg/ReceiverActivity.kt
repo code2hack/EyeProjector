@@ -131,11 +131,6 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         }
     }
     private val sessionView = object : ReceiverSessionOwner.View {
-        override fun openDeveloperOptions(): Boolean {
-            if (!usable() || isFinishing) return false
-            startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
-            return true
-        }
         override fun state(snapshot: ReceiverSessionOwner.Snapshot) { if (resumed) showSnapshot(snapshot) }
         override fun input(source: ProjectionSession, event: com.code2hack.eyeprojector.protocol.ReceiverInput) {
             if (session === source && usable()) completedInput.accept(event)
