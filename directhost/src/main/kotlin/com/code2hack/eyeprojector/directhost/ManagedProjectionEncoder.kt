@@ -21,13 +21,14 @@ internal class ManagedProjectionEncoder : Closeable {
     private var closeFailure: Throwable? = null
     private var formatObserved = false
     private var eosObserved = false
+    private var keyframeObserved = false
     private val pending = ArrayDeque<ScrcpyRecord>()
     lateinit var inputGeometry: Geometry
         private set
 
     val inputSurface: Surface get() = originalSurface ?: error("Encoder surface is unavailable")
 
-    fun prepare(physical: Geometry) {
+    fun prepare(physical: Geometry, repeatLastFrame: Boolean = false) {
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         originalCodec = codec // Retain originals before the next fallible native operation.
         val caps = codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities
@@ -43,6 +44,7 @@ internal class ManagedProjectionEncoder : Closeable {
             setInteger(MediaFormat.KEY_FRAME_RATE, 30)
             setFloat("max-fps-to-encoder", 30f) // Same max_fps as the existing scrcpy path.
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            if (repeatLastFrame) setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
         }
         codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         originalSurface = codec.createInputSurface()
@@ -94,6 +96,8 @@ internal class ManagedProjectionEncoder : Closeable {
                 check(formatObserved) { "Encoder output preceded its actual format" }
                 val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
                 val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                if (key && !config) keyframeObserved = true
+                if (!config && !keyframeObserved) return null
                 val stamp = if (config) Scrcpy.CONFIG else info.presentationTimeUs or (if (key) Scrcpy.KEY_FRAME else 0L)
                 return ScrcpyRecord.Packet(stamp, data)
             }

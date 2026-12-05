@@ -34,6 +34,7 @@ internal class ReceiverSessionOwner(
         PairedSessionClient(directory, state, unavailable, deliver = deliver, feature = feature)
     },
     private val cameraOwner: ReceiverCameraOwner? = null,
+    private val interactiveState: () -> Boolean = { true },
 ) : Closeable {
     companion object {
         @Volatile internal var windowPresentationObserver: WindowPresentationObserver? = null
@@ -101,6 +102,7 @@ internal class ReceiverSessionOwner(
         callbacks.forEach { runCatching { it() } }
     }
     private var uiUsable = false
+    private var androidInteractive = interactiveState()
     private var localPanel = true
     private var reportRevision = 0L
     private var lastReport: List<Any?>? = null
@@ -144,6 +146,14 @@ internal class ReceiverSessionOwner(
 
     fun openWirelessDebugging(): Boolean = listener?.openWirelessDebugging() == true
     fun start() = client.start()
+    fun powerChanged(interactive: Boolean) {
+        if (closed || androidInteractive == interactive) return
+        androidInteractive = interactive
+        if (!interactive) displayed = false
+        advanceInputRevision()
+        session?.power(interactive)
+        publish()
+    }
     fun snapshot() = Snapshot(session, attachment.epoch, peer, requested,
         if (session != null && mediaState == "STREAMING" && !currentDisplayed) "DISPLAY_DETACHED" else mediaState, session?.geometry, feature?.directive?.activationId)
     /** Diagnostic reads only: no locks, publication, revision allocation, I/O or authority export. */
@@ -191,8 +201,8 @@ internal class ReceiverSessionOwner(
             // then has a newer NONE even if this selected fact waits before application.
             val sourceRevision = usabilityRevision.incrementAndGet()
             // Direct projection has the same window authority even without an activation demand.
-            val shown = session != null && (d == null || attachment.epoch == d.ownerEpoch) && uiUsable && (localPanel || currentDisplayed)
-            val marker = listOf(d, incarnation, attachment.epoch, windowGeneration.get(), inputRevision, listener, uiUsable, localPanel, displayed, mediaState)
+            val shown = androidInteractive && session != null && (d == null || attachment.epoch == d.ownerEpoch) && uiUsable && (localPanel || currentDisplayed)
+            val marker = listOf(d, incarnation, attachment.epoch, windowGeneration.get(), inputRevision, listener, uiUsable, localPanel, displayed, mediaState, androidInteractive)
             if (marker != lastReport) {
                 lastReport = marker
                 lastPublishedInputRevision = inputRevision
@@ -382,7 +392,7 @@ internal class ReceiverSessionOwner(
                         wakeIfPending()
                         publish()
                     }
-                } })
+                } }, interactiveState = interactiveState)
             // This source record exists even with the optional window observer disabled.
             // A synchronous camera callback can retire it before attachProjection returns.
             val originalMedia = if (cameraOwner != null) MediaOriginal(next, video) else null

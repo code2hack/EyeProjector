@@ -7,6 +7,9 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Binder
@@ -57,10 +60,27 @@ class ReceiverSessionService : Service() {
     private var bindingPresent = false
     private var pendingUnpairedStop = false
     private var destroying = false
+    private var powerReceiverRegistered = false
+    private var lastInteractive: Boolean? = null
+    private fun interactiveState() = getSystemService(PowerManager::class.java).isInteractive
+    private fun reconcilePower() {
+        val actual = interactiveState()
+        if (actual == lastInteractive) return
+        lastInteractive = actual
+        if (!actual) wake.sleepObserved()
+        owner.powerChanged(actual)
+    }
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (destroying) return
+            reconcilePower()
+        }
+    }
     @Volatile private var cameraForeground = false
     private val pairingChanged: () -> Unit = { main.post { updateResources(); updateNotification() } }
     private val reconcile = object : Runnable {
         override fun run() {
+            reconcilePower()
             owner.retryCancellation(); wake.retryPending(); reconcileTasks()
             main.postDelayed(this, 1000)
         }
@@ -97,7 +117,13 @@ class ReceiverSessionService : Service() {
                 PairedSessionClient(directory, state, unavailable, { request, opened ->
                     pairedControl(directory, request, opened, adbSetup)
                 }, { action -> originalMain.post { action() } }, feature)
-            })
+            }, interactiveState = ::interactiveState)
+        @Suppress("UnspecifiedRegisterReceiverFlag")
+        registerReceiver(powerReceiver, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON)
+        })
+        powerReceiverRegistered = true
+        reconcilePower()
         startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         updateResources(); owner.start(); main.post(reconcile)
     }
@@ -221,6 +247,7 @@ class ReceiverSessionService : Service() {
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
     }
     override fun onDestroy() {
+        if (powerReceiverRegistered) { unregisterReceiver(powerReceiver); powerReceiverRegistered = false }
         adbSetup.close()
         destroying = true
         main.removeCallbacks(reconcile)

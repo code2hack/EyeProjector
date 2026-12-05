@@ -18,6 +18,7 @@ internal class SessionUsability(private val context: ProjectionContext) {
     private val gate = Any()
     private val current = AtomicReference(SessionUsabilitySnapshot(context))
     private var region: NativeSnapshotWriter? = null // gate-owned; resources close outside gate.
+    private var screenInteractive = true
     private val retiredRegions = mutableListOf<NativeSnapshotWriter>()
     fun snapshot(): SessionUsabilitySnapshot = current.get()
 
@@ -49,14 +50,24 @@ internal class SessionUsability(private val context: ProjectionContext) {
         if (before != null && (fact.incarnation.sequence < before.incarnation.sequence ||
             fact.incarnation.sequence == before.incarnation.sequence &&
             (fact.incarnation.id != before.incarnation.id || fact.revision <= before.revision))) return@synchronized false
-        val changed = before == null || !sameInput(before, fact)
+        storeFact(old, if (screenInteractive) fact else fact.copy(mode = ReceiverUsabilityMode.NONE))
+        true
+    }
+    /** A later positive presentation has to arrive after the actual wake. */
+    fun powerChanged(interactive: Boolean) = synchronized(gate) {
+        val old = current.get()
+        if (old.retired || interactive == screenInteractive) return@synchronized
+        screenInteractive = interactive
+        if (!interactive) old.fact?.let { storeFact(old, it.copy(mode = ReceiverUsabilityMode.NONE)) }
+    }
+    private fun storeFact(old: SessionUsabilitySnapshot, fact: ReceiverUsability) {
+        val changed = old.fact?.let { !sameInput(it, fact) } ?: true
         val writer = region
         if (writer != null && changed && writer.publish(mode(fact)) == NativeSnapshotWriter.Publication.ROTATE_REQUIRED) {
             region = null; retiredRegions.add(writer)
         }
         current.set(old.copy(fact = fact, regionId = writer?.regionId ?: old.regionId,
             word = writer?.publishedWord() ?: old.word))
-        true
     }
     fun needsRegion(): Boolean = synchronized(gate) { !current.get().retired && region == null }
     fun retire() = synchronized(gate) {

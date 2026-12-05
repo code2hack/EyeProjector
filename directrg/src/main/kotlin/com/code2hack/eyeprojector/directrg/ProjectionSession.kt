@@ -34,6 +34,7 @@ class ProjectionSession(
     private val tlsContextFactory: (File) -> SSLContext = Tls::context,
     private val onMode: (ProjectionSession, CoordinateModeResult) -> Unit = { _, _ -> },
     private val onWake: (ProjectionSession, ActivationDirective) -> Unit = { _, _ -> },
+    private val interactiveState: () -> Boolean = { true },
 ) : Closeable {
     private val running = AtomicBoolean(true)
     // TLS initialization stays on the connection worker. Camera roles retain this projection's
@@ -54,6 +55,11 @@ class ProjectionSession(
             synchronized(this) { heldTouchFrames++ }
         })
     private val outputLock = Any()
+    private val powerConnection = java.util.UUID.randomUUID().toString()
+    private var powerRevision = 0L
+    @Volatile private var sourcePower = ReceiverPower(powerConnection, powerRevision, interactiveState())
+    private val powerGate = Any()
+    private val pendingPower = java.util.ArrayDeque<ReceiverPower>()
     @Volatile private var controlReady = false
     @Volatile private var sourceUsability: ReceiverUsability? = null
     private var serializedUsability: ReceiverUsability? = null
@@ -100,7 +106,8 @@ class ProjectionSession(
     @Volatile private var presentationActive = true
     // Once explicit source ownership exists, an old legacy positive callback cannot
     // override a newer NONE. Legacy-only sessions retain their existing boolean behavior.
-    private val presentationUsable get() = sourceUsability?.let { it.mode != ReceiverUsabilityMode.NONE } ?: presentationActive
+    private val presentationUsable get() = sourcePower.interactive &&
+        (sourceUsability?.let { it.mode != ReceiverUsabilityMode.NONE } ?: presentationActive)
     private val readyForTouch get() = presentationUsable && videoReadiness.ready
 
     /** Rendering visibility is independent of authenticated transport and offscreen decoding. */
@@ -151,6 +158,7 @@ class ProjectionSession(
                 .put("packetReadToCallbackP95Ms", p95(renderDelayMs)).put("networkRoundTripP95Ms", p95(roundTripMs))
                 .put("latencyScope", "Receiver packet-read to decoder Surface callback receipt; network echo RTT; window presentation and optical/input timing are separate")
                 .put("presentationActive", presentationUsable)
+                .put("androidInteractive", sourcePower.interactive)
                 .put("maxEncodedPacketBytes", Wire.MAX_PAYLOAD).put("maxInflightFrames", 16)
             stats.put("videoLateDrops", droppedVideo)
                 .put("videoTiming", "Video PTS relative to first frame receipt in each decoder stream; Receiver monotonic clock")
@@ -211,10 +219,34 @@ class ProjectionSession(
         }
     }
     private fun writeUsabilityLocked(fact: ReceiverUsability?) {
+        writePowerLocked()
         if (controlReady && fact != null && fact != serializedUsability) {
             writeFrameLocked(Frame(Wire.RECEIVER_USABILITY, Wire.STREAM_WAKE_CAPABILITY, fact.bytes()))
             serializedUsability = fact
         }
+    }
+    /** Service-owned Android observation; serialized on this original connection before other controls. */
+    fun power(interactive: Boolean) {
+        synchronized(inputLock) {
+            if (!running.get()) return
+            observePower(interactive)
+            videoReadiness.power(interactive, System.nanoTime())
+            if (!interactive) cancelPendingInput()
+        }
+        scaleControls.submit(System.nanoTime() / 1_000_000, { running.get() }, "receiver-power", preserveTiming = false) {
+            synchronized(outputLock) { writePowerLocked() }
+        }
+    }
+    private fun writePowerLocked() {
+        if (!controlReady) return
+        val pending = synchronized(powerGate) { pendingPower.toList().also { pendingPower.clear() } }
+        for (fact in pending) {
+            writeFrameLocked(Frame(Wire.RECEIVER_POWER, payload = fact.bytes()))
+        }
+    }
+    private fun observePower(interactive: Boolean) = synchronized(powerGate) {
+        sourcePower = ReceiverPower(powerConnection, ++powerRevision, interactive)
+        pendingPower.add(sourcePower)
     }
     private fun writeFrameLocked(frame: Frame) {
         check(running.get())
@@ -259,7 +291,16 @@ class ProjectionSession(
                 // negotiated, static content or network delay is not a framing failure.
                 // Stop still closes this exact socket; existing startup/write lifetimes remain.
                 peer.soTimeout = 0
-                controlReady = true
+                // Resample after authentication: broadcasts may have been missed during connection setup.
+                synchronized(inputLock) {
+                    synchronized(powerGate) { pendingPower.clear() }
+                    observePower(interactiveState())
+                    videoReadiness.power(sourcePower.interactive, System.nanoTime())
+                }
+                synchronized(outputLock) {
+                    controlReady = true
+                    writePowerLocked()
+                }
                 val initialEpoch = videoReadiness.awaitInitialFrame(System.nanoTime())
                 synchronized(this) {
                     stats.put("tls", peer.session.protocol).put("peerAddress", peer.inetAddress.hostAddress)
@@ -404,7 +445,8 @@ class ProjectionSession(
 
     /** Native Mode shares the same ordered writer as Tap/contact/navigation. */
     fun cycleMode(): Boolean = controls.submit(SystemClock.uptimeMillis(),
-        { running.get() && (sourceUsability?.let { it.mode == ReceiverUsabilityMode.PROJECTED } ?: presentationActive) },"mode",preserveTiming=false) {
+        { running.get() && sourcePower.interactive &&
+            (sourceUsability?.let { it.mode == ReceiverUsabilityMode.PROJECTED } ?: presentationActive) },"mode",preserveTiming=false) {
         send(Frame(Wire.MODE_CYCLE))
     }
 

@@ -75,10 +75,25 @@ fun bytes(block: DataOutputStream.() -> Unit): ByteArray {
 
 data class Frame(val channel: Int, val stamp: Long = 0, val payload: ByteArray = byteArrayOf())
 
+/** An actual Android interactive observation, scoped to one authenticated STREAM connection. */
+data class ReceiverPower(val connection: String, val revision: Long, val interactive: Boolean) {
+    init { require(connection.isNotEmpty() && connection.length <= 64 && revision >= 0) }
+    fun bytes(): ByteArray = bytes { writeUTF(connection); writeLong(revision); writeBoolean(interactive) }
+    companion object {
+        const val MIN_BYTES = 12
+        const val MAX_BYTES = 203 // Modified UTF-8 identity (64 chars), revision and Boolean.
+        fun from(payload: ByteArray): ReceiverPower = DataInputStream(payload.inputStream()).use {
+            val result = ReceiverPower(it.readUTF(), it.readLong(), it.readBoolean())
+            require(it.available() == 0)
+            result
+        }
+    }
+}
+
 object Wire {
     const val MAGIC = 0x50415631
     // Source IDs were compacted after removing Glasses HID; both peers must use this revision.
-    const val VERSION = 15
+    const val VERSION = 16
     const val SCRCPY_VERSION = "5.0.1"
     const val H264 = 0x68323634
     const val MAX_PAYLOAD = 1024 * 1024
@@ -107,6 +122,7 @@ object Wire {
     const val COORDINATE_STATE = 24 // Phone -> Receiver: authoritative app/mode/positions/result.
     const val PASSIVE_SCROLL = 27 // Head-derived motion, distinct from a user wheel action.
     const val RECEIVER_WAKE = 28 // Phone -> Receiver, only after its usability advertisement.
+    const val RECEIVER_POWER = 29 // Receiver -> Phone, actual Android interactive state for this STREAM.
     const val STREAM_WAKE_CAPABILITY = 1L // Optional stamp on RECEIVER_USABILITY; older Phones ignore it.
     const val STREAM = 1
     const val STOP_HOST = 2
@@ -129,7 +145,7 @@ object Wire {
         require(input.readUTF() == SCRCPY_VERSION && input.readInt() == H264)
     }
     private fun validate(channel: Int, length: Int) {
-        require(channel in GEOMETRY..RECEIVER_WAKE && length in 0..MAX_PAYLOAD)
+        require(channel in GEOMETRY..RECEIVER_POWER && length in 0..MAX_PAYLOAD)
         when (channel) {
             GEOMETRY -> require(length == 8)
             TAP -> require(length == 16)
@@ -138,6 +154,7 @@ object Wire {
             RECEIVER_INPUT -> require(length == ReceiverInput.PAYLOAD_SIZE)
             RECEIVER_USABILITY -> require(length in ReceiverUsability.MIN_PAYLOAD_SIZE..ReceiverUsability.MAX_PAYLOAD_SIZE)
             RECEIVER_WAKE -> require(length in StreamWake.MIN_BYTES..StreamWake.MAX_BYTES)
+            RECEIVER_POWER -> require(length in ReceiverPower.MIN_BYTES..ReceiverPower.MAX_BYTES)
             MODE_CYCLE -> require(length == 0)
             COORDINATE_STATE -> require(length >= 17)
             SCROLL, PASSIVE_SCROLL -> require(length == 20)

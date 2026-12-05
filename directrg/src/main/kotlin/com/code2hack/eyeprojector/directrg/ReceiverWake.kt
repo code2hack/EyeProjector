@@ -13,6 +13,12 @@ internal class ReceiverWake(private val context: Context, private val feature: R
     private var retryable = false
     private var fulfilled: ReceiverDemand? = null
     var outcome = "STANDBY"; private set
+    /** Actual sleep retires the previous wake's retries. Only a later demand may wake again. */
+    fun sleepObserved() {
+        current = feature.demand(); fulfilled = current; retryable = false
+        release()
+        outcome = "SLEEP_OBSERVED"
+    }
     fun request(directive: ActivationDirective) {
         if (!feature.permits(directive)) return
         val key = feature.demand() ?: return
