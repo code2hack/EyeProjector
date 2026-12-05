@@ -32,9 +32,12 @@ files += [suite / 'ProfilesTest.kt', root / 'directhost/src/test/kotlin/com/code
 if a.callers:
     files.remove(suite / 'ProfilesTest.kt')
     files.remove(suite / 'doubles/PanelRuntime.kt')
+    files.remove(suite / 'doubles/Routes.kt')
     files.remove(root / 'directhost/src/test/hidnavigation/ActivationBoundary.kt')
     files += [host / 'hid' / (n + '.kt') for n in ['PhoneHidRuntime', 'PhoneHidKeyService']]
     files += [host / 'activation/HidWakeRequest.kt', suite / 'CallerTest.kt']
+    files += [host / 'input/PhoneHidRoute.kt', host / 'input/PhoneHidOriginal.kt',
+              suite.parent / 'activation/doubles/InputSession.kt']
     files += [host / 'activation/snapshot' / (n + '.kt') for n in [
         'PhoneHidSnapshotLease', 'NativeSnapshotRegion', 'SnapshotWord']]
     files += sorted((suite / 'caller-doubles').glob('*.kt'))

@@ -11,6 +11,8 @@ import android.widget.Button
 import android.widget.Spinner
 import android.widget.TextView
 import com.code2hack.eyeprojector.directhost.PhoneSessionController
+import com.code2hack.eyeprojector.directhost.ProjectionContext
+import com.code2hack.eyeprojector.directhost.activation.ActivationHandle
 import com.code2hack.eyeprojector.directhost.activation.PhoneHidDisposition
 import com.code2hack.eyeprojector.directhost.activation.snapshot.SnapshotWord
 import com.code2hack.eyeprojector.protocol.*
@@ -60,7 +62,10 @@ class CallerTest {
     private fun context(entries: Map<PhoneHidAction, PhoneHidBinding>, snapshotMode: Int? = SnapshotWord.PROJECTED): Context {
         resetSingleton(); MainQueue.drain()
         ContextServices.inputManager.devices.clear(); Shizuku.connections.clear()
-        sessions.calls.clear(); sessions.wakeRequests.clear()
+        sessions.calls.clear(); sessions.wakeRequests.clear(); sessions.wakeRoutes.clear()
+        sessions.context = ProjectionContext("fixture-attempt", "fixture-session")
+        sessions.handle = ActivationHandle()
+        sessions.bootstrap.modeOwner.replace(sessions.context)
         sessions.openSnapshot(snapshotMode)
         SystemClock.now = 0L
         val context = Context()
@@ -173,6 +178,126 @@ class CallerTest {
             sessions.snapshot.publish(SnapshotWord.NONE)
             sessions.stateChanged(); pump(runtime)
             assertEquals(listOf(PhoneHidDisposition.UNKNOWN, PhoneHidDisposition.NONE), wakes)
+            assertTrue(calls.isEmpty())
+        } finally { close(runtime, service) }
+    }
+
+    @Test fun queuedPinnedLockCannotWakeReplacementSessionOrActivation() {
+        for (replacement in listOf("context and activation", "activation only", "session route only")) {
+            val backend = Backend(); Shizuku.binder = backend
+            val runtime = PhoneHidRuntime.get(context(mapOf(PhoneHidAction.LOCK to nativeBinding())))
+            val service = PhoneHidKeyService()
+            val release = CountDownLatch(1)
+            try {
+                service.onServiceConnected(); pump(runtime)
+                runtime.pin.refresh(); pump(runtime); runtime.pin.select("N"); runtime.pin.pinSelected()
+                PhoneHidPinService().onCreate(); pump(runtime)
+                assertTrue(runtime.pin.state.intercepted)
+                assertEquals(PhoneHidDisposition.USABLE, runtime.controller.activation.capture().disposition)
+                sessions.wakeRequests.clear(); sessions.wakeRoutes.clear()
+                val old = sessions.bootstrap.modeOwner.captureOriginal()
+                assertTrue(old.context.available); assertFalse(old.discarded)
+                val entered = CountDownLatch(1)
+                val lane = executor(runtime.pin, "lane")
+                lane.execute { entered.countDown(); check(release.await(4, TimeUnit.SECONDS)) }
+                assertTrue(entered.await(2, TimeUnit.SECONDS))
+                backend.listener.onInput(backend.input(1000))
+                backend.listener.onInput(backend.input(1020, 1000, true))
+                if (replacement == "session route only") {
+                    // This time both events have reached the main queue before the original route retires.
+                    release.countDown()
+                    lane.submit {}.get(2, TimeUnit.SECONDS)
+                }
+                if (replacement == "context and activation") {
+                    sessions.snapshot.close()
+                    sessions.context = ProjectionContext("replacement-attempt", "replacement-session")
+                    sessions.openSnapshot(SnapshotWord.NONE)
+                } else sessions.snapshot.publish(SnapshotWord.NONE)
+                if (replacement != "activation only") sessions.bootstrap.modeOwner.replace(sessions.context)
+                if (replacement != "session route only") sessions.handle = ActivationHandle("replacement-H2")
+                assertEquals(replacement != "activation only", old.discarded)
+                sessions.invalidateInput(false)
+                sessions.stateChanged()
+                // Install the successor snapshot while either the pin lane or its main queue holds the original events.
+                MainQueue.drain()
+                executor(runtime, "writer").submit {}.get(2, TimeUnit.SECONDS)
+                MainQueue.drain()
+                assertEquals(PhoneHidDisposition.NONE, runtime.controller.activation.capture().disposition)
+                release.countDown(); pump(runtime)
+                assertTrue("Queued original gesture woke the successor after $replacement replacement", wakes.isEmpty())
+                assertTrue(calls.isEmpty())
+                backend.listener.onInput(backend.input(2000))
+                backend.listener.onInput(backend.input(2020, 2000, true))
+                pump(runtime)
+                assertEquals(listOf(PhoneHidDisposition.NONE), wakes)
+                assertEquals(sessions.handle, sessions.wakeRequests.single().first.authority.handle)
+                assertEquals(sessions.context, sessions.wakeRoutes.single()?.context)
+            } finally { release.countDown(); close(runtime, service) }
+        }
+    }
+
+    @Test fun delayedPinnedShortLockKeepsItsOwnActivationAcrossSharedKeyReplacement() {
+        val backend = Backend(); Shizuku.binder = backend
+        val lock = nativeBinding()
+        val runtime = PhoneHidRuntime.get(context(mapOf(PhoneHidAction.LOCK to lock,
+            PhoneHidAction.BACK to lock.copy(gesture = PhoneHidGesture.clicks(2)))))
+        val service = PhoneHidKeyService()
+        try {
+            service.onServiceConnected(); pump(runtime)
+            runtime.pin.refresh(); pump(runtime); runtime.pin.select("N"); runtime.pin.pinSelected()
+            PhoneHidPinService().onCreate(); pump(runtime)
+            assertTrue(runtime.pin.state.intercepted)
+            sessions.wakeRequests.clear()
+            sessions.snapshot.publish(SnapshotWord.NONE)
+            fun click(at: Long) {
+                backend.listener.onInput(backend.input(at))
+                backend.listener.onInput(backend.input(at + 20, at, true))
+                pump(runtime)
+            }
+            val main = field(runtime, "main") as Handler
+            click(1000)
+            assertTrue(wakes.isEmpty())
+            val oldTimer = main.pending.single { !it.canceled && it.deadline == 1520L }.task
+            sessions.handle = ActivationHandle("replacement-H2")
+            // Setup observes H2 while old input retirement is still queued elsewhere.
+            sessions.stateChanged(); pump(runtime)
+            click(1200)
+            main.advance(1520); oldTimer.run()
+            assertTrue(wakes.isEmpty())
+            main.advance(1720)
+            assertEquals(listOf(PhoneHidDisposition.NONE), wakes)
+            assertEquals(sessions.handle, sessions.wakeRequests.single().first.authority.handle)
+            assertTrue(calls.isEmpty())
+        } finally { close(runtime, service) }
+    }
+
+    @Test fun originallyIdlePinnedSourceCanWakeOnlyWithItsSavedLock() {
+        val backend = Backend(); Shizuku.binder = backend
+        val lock = nativeBinding()
+        val context = context(mapOf(PhoneHidAction.LOCK to lock,
+            PhoneHidAction.TAP to lock.copy(button = lock.button.copy(keyCode = 32))))
+        val runtime = PhoneHidRuntime.get(context); val service = PhoneHidKeyService()
+        try {
+            service.onServiceConnected(); pump(runtime)
+            runtime.pin.refresh(); pump(runtime); runtime.pin.select("N"); runtime.pin.pinSelected()
+            PhoneHidPinService().onCreate(); pump(runtime)
+            assertTrue(runtime.pin.state.intercepted)
+            sessions.wakeRequests.clear()
+            sessions.handle = null
+            sessions.context = ProjectionContext("", "")
+            sessions.bootstrap.modeOwner.replace(null)
+            sessions.invalidateInput(false)
+            fun click(at: Long, key: Int) {
+                backend.listener.onInput(backend.input(at, key = key))
+                backend.listener.onInput(backend.input(at + 20, at, true, key = key))
+                pump(runtime)
+            }
+            click(1000, 32); click(1100, 33)
+            assertTrue(wakes.isEmpty()); assertNull(sessions.handle)
+            click(1200, 31)
+            assertEquals(listOf(PhoneHidDisposition.UNKNOWN), wakes)
+            assertNull(sessions.wakeRequests.single().first.authority.handle)
+            assertNotNull(sessions.handle)
             assertTrue(calls.isEmpty())
         } finally { close(runtime, service) }
     }

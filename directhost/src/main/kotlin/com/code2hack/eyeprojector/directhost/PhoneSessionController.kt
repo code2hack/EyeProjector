@@ -151,18 +151,25 @@ class PhoneSessionController private constructor(context: Context) {
     internal fun isHidAuthorityCurrent(original: HidInputAuthority): Boolean = synchronized(fastLock) {
         originalHidScopeCurrentLocked(original)
     }
+    /** A reader installed since receipt may qualify the same original H/A/C. */
+    internal fun qualifyPinnedHidAuthority(original: HidInputAuthority): HidInputAuthority? = synchronized(fastLock) {
+        original.takeIf(::originalHidScopeCurrentLocked)?.copy(regionGeneration = hidRegionGeneration)
+    }
     internal fun retireHidRegion(original: HidInputAuthority) = synchronized(fastLock) {
         if (original.regionGeneration == hidRegionGeneration && original.context == hidRegionContext) {
             hidRegionId = null; hidRegionContext = ProjectionContext(); hidRegionGeneration++
         }
     }
     /** Original scope validation, pure identity and merge are one fast transition; effects follow it. */
-    internal fun requestHidActivation(wake: HidWakeRequest, originalSetup: HidInputAuthority? = null): ActivationHandle? {
+    internal fun requestHidActivation(wake: HidWakeRequest, originalSetup: HidInputAuthority? = null,
+                                      originalRoute: PhoneHidOriginal? = null): ActivationHandle? {
         if (!userControl()) return null
         val route = if (wake.disposition == PhoneHidDisposition.NONE)
-            bootstrap.modeOwner.captureOriginal().takeIf { it.context == wake.authority.context } else null
+            (originalRoute ?: bootstrap.modeOwner.captureOriginal()).takeIf { it.context == wake.authority.context } else null
         val handle = synchronized(fastLock) {
             if (originalSetup != null && !originalHidScopeCurrentLocked(originalSetup)) return@synchronized null
+            if (originalRoute != null && (originalRoute.discarded || originalRoute.context.available &&
+                wake.authority.context.available && originalRoute.context != wake.authority.context)) return@synchronized null
             if (!originalHidScopeCurrentLocked(wake.authority) || wake.disposition == PhoneHidDisposition.USABLE ||
                 wake.disposition == PhoneHidDisposition.NONE && !validHidWakeLocked(wake)) return@synchronized null
             val h = requestIdentityLocked(ActivationCause.HID_PRESS)
