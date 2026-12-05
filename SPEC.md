@@ -73,7 +73,7 @@ The four-digit EyeProjector pairing remembers a peer for video, control and came
 | Phone app selection | Chosen-app icons, with + first; tap to open, hold for the app menu. |
 | Phone HID setup | Select device/profile, Pin, assign Tap / Scroll down / Scroll up / Back / Home / Lock / Mode, Unpin, Reset selected profile. |
 | Glasses, paired | Connect or Disconnect, Forget and actual connection status. |
-| Glasses local settings | Separate X/Y pointer sensitivity, scroll speed and head-motion scrolling. Bluetooth HID bindings are Phone-only. |
+| Glasses local settings | Separate X/Y pointer sensitivity, one **Reverse head motion** switch for both axes, scroll speed and head-motion scrolling. Bluetooth HID bindings are Phone-only. |
 
 Host availability, remembered pairing, authenticated connection and usable projection are distinct states. The UI must not present a queued request as a completed connection or native operation.
 
@@ -102,11 +102,24 @@ Opening EyeProjector on paired Glasses requests automatic connection. When proje
 
 A HID press consumed for wake/reconnection is not replayed as an app action after readiness. Later presses operate the saved controls. Explicit Stop, Disconnect and app exit cancel the current activation and pending input; a subsequent allowed trigger can request a new activation.
 
+The Rokid EyeProjector foreground service listens for Android `ACTION_SCREEN_OFF` and `ACTION_SCREEN_ON`. It samples the current interactive state at startup and on reconnection, and reports transitions to the Fold6 through the paired, authenticated EyeProjector connection. A built-in Lock, HID Lock or idle timeout pauses video when Android reports the Rokid asleep. An unsuccessful Lock request leaves an awake session streaming.
+
+While the Rokid sleeps, the Fold6 suspends projection video capture, encoding and transmission. It retains the original projected display, app workspace and wake/control path. On wake it resumes with fresh, decodable video from that workspace. A duplicate or superseded state report cannot change a newer session. Stop or Disconnect while paused releases the original session. With **Keep projecting when Phone locks** enabled, locking the Fold6 continues projection to awake glasses.
+
 Temporary Glasses Activity/Surface loss suspends or detaches local presentation/input while retaining the connection and Phone workspace. Sleep/wake and genuine transport/process failure are distinct: failure recovery releases the old owner before creating a replacement, and old input is not replayed into it.
 
 ### Chosen apps and notifications
 
 Both launchers use the Phone's chosen-app list. EyeProjector Home is a taskbar-free icon grid; selecting an app opens it on the projection display. Apps retain their ordinary interfaces.
+
+When projection is connected, native Rokid navigation and the corresponding Phone HID commands use these destinations.
+
+| Current view | Back | Home |
+| --- | --- | --- |
+| EyeProjector projected icon grid | Open the Rokid control panel, retaining the workspace | Stay on the grid |
+| Rokid control panel | Disconnect, release the original projection and exit to the Rokid system launcher | Return to the projected icon grid |
+
+The control panel covers the entire Rokid viewport with opaque black, including during a live projection. Its controls, text and pointer remain visible. **Reverse head motion** is saved locally and defaults to off. Switching it keeps the pointer at its current position and reverses subsequent horizontal and vertical head movement together in the panel, Normal and Anchor Settings. Edge scrolling follows the resulting pointer position. A selected Anchor keeps its saved coordinates. Direct touch and HID directions retain their ordinary mapping.
 
 Long-pressing a chosen Phone icon opens a menu headed by its app name, containing **Glasses notifications**, editable **Scale** with a slider, and **Remove**. Opening the menu or changing notification preference alone does not launch the app. Remove edits only the chosen-app list.
 
@@ -238,7 +251,7 @@ After that rendering correction, the Owner reported **“Typing is prompt and st
 
 Start, Stop, Connect, Disconnect and Forget share explicit ownership. Phone Stop, Glasses Disconnect, app exit and genuine failure release their owned sockets, capture/control children, virtual display, codecs, camera resources, input and sensor subscriptions. Async native retirement may remain pending; a submitted stop is not proof of release. Pairing and ordinary system Bluetooth state remain independent.
 
-Opening the control panel from EyeProjector Home and returning with local Back preserve a live session. Sleep/temporary detachment preserves the connection/workspace contract; actual peer/network/process loss follows recovery. No overall elapsed-time cutoff ends a healthy session. Startup and genuinely blocked resource operations retain their applicable finite bounds.
+Opening the control panel from the projected icon grid and returning with Home preserve the live workspace. Back from the control panel explicitly disconnects. Rokid sleep pauses Phone video production. Temporary presentation detachment retains the connection and workspace. Actual peer, network or process loss follows recovery. No overall elapsed-time cutoff ends a healthy session. Startup and genuinely blocked resource operations retain their applicable finite bounds.
 
 The Owner accepted v0.2 and the experiment and authorized publication/merge/cleanup after the camera, microphone, scaling and keyboard follow-ups. Run records retain the earlier failures and the distinction between implementation checks, device observations and Owner acceptance. Acceptance does not retroactively convert an old rejected candidate or an unexecuted matrix into a pass.
 
