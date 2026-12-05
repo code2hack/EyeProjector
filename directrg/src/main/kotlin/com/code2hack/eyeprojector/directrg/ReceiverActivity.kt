@@ -444,22 +444,24 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         original.source?.navigate(Navigation.BACK)
     }
 
-    private fun resize() {
-        if (root.width <= 0 || root.height <= 0) return
-        val retirement = cancelInputOperation(cancelFunction = false, reason = "resize")?.second ?: return
+    private fun resize(): Long? {
+        if (root.width <= 0 || root.height <= 0) return null
+        val canceled = cancelInputOperation(cancelFunction = false, reason = "resize") ?: return null
+        val retirement = canceled.second
         val geometry = currentGeometry
         val fit = geometry?.let { Fit.inside(root.width, root.height, it) }
         if (fit != null) {
             File(filesDir, "display.json").writeText(JSONObject().put("drawableWidth", root.width).put("drawableHeight", root.height)
                 .put("rotation", display?.rotation).put("videoWidth", geometry.width).put("videoHeight", geometry.height)
                 .put("fitLeft", fit.left).put("fitTop", fit.top).put("fitWidth", fit.width).put("fitHeight", fit.height).toString())
-            if (retirement.superseded()) return
+            if (retirement.superseded()) return null
             val old = screen.layoutParams
             if (old.width != fit.width || old.height != fit.height) screen.layoutParams = FrameLayout.LayoutParams(fit.width, fit.height, Gravity.CENTER)
         }
-        if (retirement.superseded()) return
+        if (retirement.superseded()) return null
         updatePointerBounds()
         if (!retirement.superseded()) publishHeadPointer()
+        return canceled.first.takeUnless { retirement.superseded() }
     }
 
     private fun updatePointerBounds() {
@@ -582,7 +584,14 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         if (projectionContext) {
             if (!projectedInput()) return
             original.source?.navigate(Navigation.CONTEXTUAL_HOME)
-        } else exitToLauncherAdmitted()
+        } else {
+            val source = original.source ?: return
+            presentation.requestProjected()
+            connectionView.visibility = View.GONE
+            // Resize retires queued input. Submit Home only after that retirement and publication.
+            val projectedRevision = resize()
+            if (currentNavigation(original.copy(panel = false), projectedRevision)) source.navigate(Navigation.HOME)
+        }
     }
     private fun sleepGlasses() {
         localControl(ReceiverControlSource.LOCAL_UI) { sleepGlassesAdmitted() }
@@ -602,10 +611,8 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         val original = navigationContext()
         val canceledRevision = cancelInputRevision()
         if (!currentNavigation(original, canceledRevision)) return
-        if (presentation.panelVisible) {
-            if (presentation.back()) { connectionView.visibility = View.GONE; resize() }
-            else { finishProjection() }
-        } else remoteBack(original, canceledRevision)
+        if (presentation.panelVisible) exitToLauncherAdmitted()
+        else remoteBack(original, canceledRevision)
     }
     private fun finishProjection() {
         val activation = visibleActivation

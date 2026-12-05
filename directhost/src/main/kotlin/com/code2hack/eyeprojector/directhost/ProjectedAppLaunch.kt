@@ -23,6 +23,9 @@ internal object ProjectionLaunchCommands {
     const val HOME_PACKAGE = "com.code2hack.eyeprojector.directhost"
     const val HOME_COMPONENT = "$HOME_PACKAGE/.ProjectedHomeActivity"
 
+    fun isHome(component: String?): Boolean = component == HOME_COMPONENT ||
+        component == "$HOME_PACKAGE/$HOME_PACKAGE.ProjectedHomeActivity"
+
     fun resolve(packageName: String): List<String> = listOf("/system/bin/cmd", "package", "resolve-activity", "--brief",
         "--user", "current", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", packageName)
 
@@ -106,21 +109,30 @@ internal class ProjectedAppLaunch(
     }
 
     /** Decide against this display's real foreground, serialized with app/Home launches. */
-    fun contextualHome(onGrid: () -> Unit) = contextualHome(null, null, onGrid)
-
-    fun contextualHome(commitOriginal: (() -> Boolean)?, currentOriginal: (() -> Boolean)? = null, onGrid: () -> Unit) = synchronized(admission) {
+    fun contextualHome(commitOriginal: (() -> Boolean)? = null, currentOriginal: (() -> Boolean)? = null) = synchronized(admission) {
         if (closed.get()) return@synchronized
         executor.execute {
             val display = state.get().displayId ?: return@execute
             if (closed.get()) return@execute
             val component = runCatching { adapter.foregroundComponent(display) }.getOrNull()
             if (closed.get()) return@execute
-            val home = component == ProjectionLaunchCommands.HOME_COMPONENT ||
-                component == "${ProjectionLaunchCommands.HOME_PACKAGE}/${ProjectionLaunchCommands.HOME_PACKAGE}.ProjectedHomeActivity"
-            if (home) {
+            if (ProjectionLaunchCommands.isHome(component)) {
                 if (commitOriginal != null) { if (!commitOriginal()) return@execute } else beforeLaunch()
-                if (!closed.get() && !Thread.currentThread().isInterrupted && currentOriginal?.invoke()!=false) onGrid()
             } else execute(0, ProjectionLaunchCommands.HOME_PACKAGE, true, commitOriginal,currentOriginal)
+        }
+    }
+
+    fun contextualBack(commitOriginal: (() -> Boolean)?, currentOriginal: (() -> Boolean)?,
+        onGrid: () -> Unit, onApp: () -> Unit) = synchronized(admission) {
+        if (closed.get()) return@synchronized
+        executor.execute {
+            val display = state.get().displayId ?: return@execute
+            if (closed.get()) return@execute
+            val component = runCatching { adapter.foregroundComponent(display) }.getOrNull()
+            if (closed.get()) return@execute
+            if (commitOriginal != null) { if (!commitOriginal()) return@execute } else beforeLaunch()
+            if (closed.get() || Thread.currentThread().isInterrupted || currentOriginal?.invoke() == false) return@execute
+            if (ProjectionLaunchCommands.isHome(component)) onGrid() else onApp()
         }
     }
 
@@ -140,8 +152,7 @@ internal class ProjectedAppLaunch(
             executor.submit<ProjectionDisplayState> {
                 val previous = state.get()
                 val component = adapter.foregroundComponent(previous.displayId!!)
-                foregroundIsHome = component == ProjectionLaunchCommands.HOME_COMPONENT ||
-                    component == "${ProjectionLaunchCommands.HOME_PACKAGE}/${ProjectionLaunchCommands.HOME_PACKAGE}.ProjectedHomeActivity"
+                foregroundIsHome = ProjectionLaunchCommands.isHome(component)
                 val foreground = component?.substringBefore('/') ?: adapter.foreground(previous.displayId!!)
                 state.updateAndGet { current -> if (closed.get()) current else previous.copy(foregroundPackage = foreground) }
                 state.get()

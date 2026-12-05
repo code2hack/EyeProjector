@@ -801,20 +801,21 @@ private class Session(
         val commit: () -> Boolean = { commitUserControl(originalControl, originalSource) }
         val current: () -> Boolean = { currentUserControl(originalControl,originalSource) }
         when (action) {
-            Navigation.BACK -> inputControls.navigate(Navigate(action, size))
-            Navigation.HOME -> launches.home(commit,current)
-            Navigation.CONTEXTUAL_HOME -> {
-                val original = receiverUsability.snapshot().fact ?: return
-                launches.contextualHome(commit,current) {
+            Navigation.BACK -> {
+                val original = receiverUsability.snapshot().fact
+                launches.contextualBack(commit,current, onGrid = {
                     val latest = receiverUsability.snapshot()
                     val fact = latest.fact
-                    if (running.get() && !latest.retired && fact != null &&
+                    if (running.get() && !latest.retired && original != null && fact != null &&
                         fact.ownerEpoch == original.ownerEpoch && fact.incarnation == original.incarnation &&
                         fact.inputRevision == original.inputRevision && fact.mode == original.mode) {
                         send(Frame(Wire.RECEIVER_INPUT, payload = ReceiverInput(ReceiverInputKind.PANEL, original.inputRevision).bytes()))
                     }
-                }
+                }, onApp = {
+                    inputOperation { if (current()) inputControls.navigate(Navigate(action, size)) }
+                })
             }
+            Navigation.HOME, Navigation.CONTEXTUAL_HOME -> launches.contextualHome(commit,current)
         }
     }
 

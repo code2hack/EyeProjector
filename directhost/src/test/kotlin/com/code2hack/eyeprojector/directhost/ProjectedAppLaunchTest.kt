@@ -141,56 +141,52 @@ class ProjectedAppLaunchTest {
         } finally { finish.countDown(); launcher.close(); callers.shutdownNow() }
     }
 
-    @Test fun contextualHomeUsesActualSourceComponentAndRetiresContactBeforeGridOrPanel() {
+    @Test fun contextualNavigationUsesActualComponentAndPreservesGridHome() {
         val touch = PhoneTouchDispatcher { }
         val size = Geometry(480, 640)
         touch.geometry(size)
         var component = "example.app/.Main"
-        val observations = mutableListOf<Pair<Int, String>>()
         val adapter = object : Adapter() {
-            override fun foregroundComponent(displayId: Int): String {
-                observations.add(displayId to component)
-                return component
-            }
+            override fun foregroundComponent(displayId: Int): String { assertEquals(47, displayId); return component }
         }
         var panels = 0
+        var backs = 0
         ProjectedAppLaunch("context:source", adapter, beforeLaunch = { touch.cancel() }).use { launcher ->
-            launcher.initialize(47)
-            assertEquals("example.app", launcher.snapshot(true).foregroundPackage)
-            assertEquals(listOf(47 to component), observations)
-            val callback = { assertFalse(touch.holding); panels++; Unit }
-            fun contextualHomeAndObserveMode(expectedPackage: String?) {
-                val before = observations.size
-                launcher.contextualHome(callback)
-                assertEquals(expectedPackage, launcher.currentModePackage())
-                // One decision read, then one serialized mode/foreground observation of the same source.
-                assertEquals(listOf(47 to component, 47 to component), observations.drop(before))
+            launcher.initialize(47); launcher.snapshot(true)
+            fun back() {
+                touch.touch(Touch(Touch.Phase.DOWN, 71, Tap(40, 50, size)))
+                launcher.contextualBack(null, null, { assertFalse(touch.holding); panels++ }, { assertFalse(touch.holding); backs++ })
+                launcher.snapshot(true)
+                assertFalse(touch.holding)
             }
-            touch.touch(Touch(Touch.Phase.DOWN, 71, Tap(40, 50, size)))
-            contextualHomeAndObserveMode("example.app")
-            assertEquals(2, adapter.calls.size)
-            assertFalse(touch.holding); assertEquals(0, panels)
+            back()
+            assertEquals(1, backs); assertEquals(0, panels); assertEquals(1, adapter.calls.size)
             for (grid in listOf(ProjectionLaunchCommands.HOME_COMPONENT,
                 "${ProjectionLaunchCommands.HOME_PACKAGE}/${ProjectionLaunchCommands.HOME_PACKAGE}.ProjectedHomeActivity")) {
                 component = grid
-                touch.touch(Touch(Touch.Phase.DOWN, 72, Tap(40, 50, size)))
-                contextualHomeAndObserveMode(null)
+                back()
+                launcher.contextualHome(); assertNull(launcher.currentModePackage())
+                assertEquals(1, adapter.calls.size) // Home retains the current grid Activity.
             }
-            assertEquals(2, panels); assertEquals(2, adapter.calls.size)
-            // The package alone is insufficient: another EyeProjector Activity is not the app grid.
+            assertEquals(2, panels); assertEquals(1, backs)
             component = "${ProjectionLaunchCommands.HOME_PACKAGE}/.HostActivity"
-            contextualHomeAndObserveMode(ProjectionLaunchCommands.HOME_PACKAGE)
-            assertEquals(3, adapter.calls.size); assertEquals(2, panels)
+            back()
+            assertEquals(2, backs); assertEquals(2, panels)
+            launcher.contextualHome(); launcher.snapshot(true)
+            assertEquals(2, adapter.calls.size)
             assertTrue(adapter.calls.all { it.first == 47 && it.third })
         }
     }
 
-    @Test fun contextualHomeObservationReturningAfterCloseCannotOpenAnotherPanel() {
+    @Test fun contextualBackObservationReturningAfterCloseCannotOpenAnotherPanel() {
         val entered = CountDownLatch(1); val finish = CountDownLatch(1)
+        var block = false
         val adapter = object : Adapter() {
             override fun foregroundComponent(displayId: Int): String {
-                entered.countDown()
-                while (finish.count > 0) try { finish.await() } catch (_: InterruptedException) { }
+                if (block) {
+                    entered.countDown()
+                    while (finish.count > 0) try { finish.await() } catch (_: InterruptedException) { }
+                }
                 return ProjectionLaunchCommands.HOME_COMPONENT
             }
             override fun close() { super.close(); finish.countDown() }
@@ -198,8 +194,8 @@ class ProjectedAppLaunchTest {
         val panels = java.util.concurrent.atomic.AtomicInteger()
         val launcher = ProjectedAppLaunch("retiring:source", adapter) {}
         try {
-            launcher.initialize(47); launcher.snapshot(true)
-            launcher.contextualHome { panels.incrementAndGet() }
+            launcher.initialize(47); launcher.snapshot(true); block = true
+            launcher.contextualBack(null, null, { panels.incrementAndGet() }, { error("app callback") })
             assertTrue(entered.await(2, TimeUnit.SECONDS))
             launcher.close()
             assertEquals(0, panels.get())
