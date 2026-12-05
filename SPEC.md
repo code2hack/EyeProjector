@@ -71,7 +71,7 @@ The four-digit EyeProjector pairing remembers a peer for video, control and came
 | Phone, paired | Start, Stop, Forget, ADB and actual setup/connection status. |
 | Phone projection settings | Independent, persisted **Keep projecting when Phone locks** and **Use Glasses camera** switches. |
 | Phone app selection | Chosen-app icons, with + first; tap to open, hold for the app menu. |
-| Phone HID setup | Select device/profile, Pin, assign Tap / Scroll down / Scroll up / Back / Home / Lock / Mode, Unpin, Reset selected profile. |
+| Phone HID setup | Select device/profile, Pin, assign Tap / Scroll down / Scroll up / Back / Home / Lock/Wake / Mode, Unpin, Reset selected profile. |
 | Glasses, paired | Connect or Disconnect, Forget and actual connection status. |
 | Glasses local settings | Separate X/Y pointer sensitivity, one **Reverse head motion** switch for both axes, scroll speed and head-motion scrolling. Bluetooth HID bindings are Phone-only. |
 
@@ -98,9 +98,9 @@ Leaving the Phone’s ADB panel closes its setup request and ADB connection. The
 
 ### Launch, wake and recovery
 
-Opening EyeProjector on paired Glasses requests automatic connection. When projected controls are unavailable, reconnecting a Phone HID device or pressing any assigned key can request wake or reconnection. If the authenticated stream is still connected and the receiver advertises support, the Phone sends the wake request on that stream. The paired status exchange also reconciles pending requests. An enabled chosen-app notification can request wake and open its app. Overlapping requests share the existing session.
+Opening EyeProjector on paired Glasses requests automatic connection. When projected controls are unavailable, only the active Phone HID profile’s **Lock/Wake** gesture can request wake or reconnection from a key press. A HID device reconnect remains a separate activation event. If the authenticated stream is still connected and the receiver advertises support, the Phone sends the wake request on that stream. The paired status exchange also reconciles pending requests. An enabled chosen-app notification can request wake and open its app. Overlapping requests share the existing session.
 
-A HID press consumed for wake/reconnection is not replayed as an app action after readiness. Later presses operate the saved controls. Explicit Stop, Disconnect and app exit cancel the current activation and pending input; a subsequent allowed trigger can request a new activation.
+The Phone consumes the whole Lock/Wake gesture used to wake the glasses, including its repeats and release. The next distinct press operates the saved controls. While the glasses are asleep, other HID key presses, unassigned keys and learning gestures leave them asleep. With no Lock/Wake assignment, HID key presses cannot wake the glasses. Explicit Stop, Disconnect and app exit cancel the current activation and pending input; a subsequent allowed trigger can request a new activation.
 
 The Rokid EyeProjector foreground service listens for Android `ACTION_SCREEN_OFF` and `ACTION_SCREEN_ON`. It samples the current interactive state at startup and on reconnection, and reports transitions to the Fold6 through the paired, authenticated EyeProjector connection. A built-in Lock, HID Lock or idle timeout pauses video when Android reports the Rokid asleep. An unsuccessful Lock request leaves an awake session streaming.
 
@@ -193,17 +193,17 @@ Old v0.3 descriptors do not contain the new coordinate lists. Do not guess posit
 
 Bluetooth controllers connect to the Phone only. The pinned physical group and its input collections are dedicated to EyeProjector; unassigned inputs do not operate Android independently. Keep actual interception, saved pin intent, retry, explicit Unpin and profile reset, and wake/reconnection behavior distinct.
 
-The assignment rows are **Tap, Scroll down, Scroll up, Back, Home, Lock and Mode**. Remove the Anchor row and combined Back/Lock/Home role. Back, Home and Lock are separate semantic actions rather than a built-in one/two/three-click navigation sequence.
+The assignment rows are **Tap, Scroll down, Scroll up, Back, Home, Lock/Wake and Mode**. Remove the Anchor row and combined Back/Lock/Home role. Back, Home and Lock are separate semantic actions rather than a built-in one/two/three-click navigation sequence.
 
 | Assignment | Learning | Runtime |
 | --- | --- | --- |
 | Tap | Capture a single click only | Retain existing Tap/multi-tap/real hold/drag behavior |
 | Scroll down / Scroll up | Capture a single click only | One direction action on press; holding repeats according to the active mode |
-| Back / Home / Lock / Mode | Capture and distinguish short press, long press and multi-click | Resolve the key's assigned gesture set and perform exactly one matching action |
+| Back / Home / Lock/Wake / Mode | Capture and distinguish short press, long press and multi-click | Resolve the key's assigned gesture set and perform exactly one matching action |
 
 **Same-key gesture coexistence and timing (v0.4.2):** implemented by [#165](https://github.com/code2hack/EyeProjector/issues/165). Historical v0.4.1 checkpoints retain button-wide assignment exclusivity.
 
-Within a device profile, **Back, Home, Lock and Mode** may assign different gestures of the same physical key to different actions. For example, short A → Back, long A → Home and double A → Mode coexist. A conflict is the same key plus the same gesture kind and multi-click count. Moving that exact key/gesture to another action replaces only the collided assignment; learning another gesture on A must leave its other assignments intact and visible. Each action row retains one learned binding.
+Within a device profile, **Back, Home, Lock/Wake and Mode** may assign different gestures of the same physical key to different actions. For example, short A → Back, long A → Home and double A → Mode coexist. A conflict is the same key plus the same gesture kind and multi-click count. Moving that exact key/gesture to another action replaces only the collided assignment; learning another gesture on A must leave its other assignments intact and visible. Each action row retains one learned binding.
 
 **Tap, Scroll down and Scroll up keys are exclusive.** A physical key assigned to any of those actions cannot also serve another action or gesture. Assigning Tap/Scroll to a key moves that key from all previous assignments to the raw action. Assigning a discrete action on a raw-owned key replaces that raw assignment; subsequent distinct Back/Home/Lock/Mode gestures may coexist. Keep the existing move-on-conflict behavior and show the resulting rows accurately; no new confirmation flow is required.
 
@@ -225,7 +225,7 @@ Repeats, pending gestures and release tails belong to the original device, bindi
 
 Existing compatible Tap/Scroll bindings and pin intent are retained. Where a legacy single-button Anchor assignment is migrated, its short gesture becomes Mode. A legacy combined navigation assignment can preserve its single-click Back as Back; Home/Lock need explicit assignments and must not silently inherit multiple actions from one binding. The persistence migration must be explicit and tested, without resetting unrelated settings. Migration from the v0.4 global map retains each recorded device's bindings in its own profile, including mixed-device records, and keeps legacy data recoverable. Unpinning must not erase those records.
 
-The Phone interprets HID Lock and sends the completed command to the Glasses over the projection session. On the Rokid, the receiver asks its local shell helper to put the display to sleep. That helper also reads native pad and Function input. The separate ADB connection is for helper maintenance. [Rokid wireless ADB and helper recovery](#rokid-wireless-adb-and-helper-recovery)
+On awake glasses, the Phone sends a completed **Lock/Wake** gesture as the existing Lock command. On sleeping glasses, the same gesture requests wake once. If a button has short Back and long Lock/Wake, only the long press wakes the glasses. Existing saved Lock assignments retain their button and gesture under the new label. The binding applies to Phone HID only. The Rokid’s own gestures retain their native behavior. On the Rokid, the receiver asks its local shell helper to put the display to sleep. That helper also reads native pad and Function input. The separate ADB connection is for helper maintenance. [Rokid wireless ADB and helper recovery](#rokid-wireless-adb-and-helper-recovery)
 
 ### Per-app native layout scale
 
