@@ -53,6 +53,22 @@ class SessionControlTest {
         }
     }
 
+    @Test fun onlyNegotiatedPresentationCarriesAnAttachmentAttempt() {
+        val report = PresentationReport("activation", "owner", 4, ReceiverIncarnation("receiver", 2),
+            12, ReceiverUsabilityMode.NONE, "DISPLAY_DETACHED", attachmentAttempt = 7)
+        val request = SessionControl.Request(SessionControl.Operation.STATUS, presentation = report)
+        val legacy = request.copy(presentation = report.copy(attachmentAttempt = null))
+        fun encode(value: SessionControl.Request, negotiated: Boolean) = ByteArrayOutputStream().also {
+            SessionControl.writeRequest(DataOutputStream(it), value, negotiated)
+        }.toByteArray()
+        assertArrayEquals(encode(legacy, false), encode(request, false))
+        for (value in listOf(request, legacy)) {
+            val input = DataInputStream(encode(value, true).inputStream())
+            assertEquals(value, SessionControl.readRequest(input, attachment = true))
+            assertEquals(-1, input.read())
+        }
+    }
+
     @Test fun typedStateRoundTripSeparatesListenerAndRenderedReadiness() {
         for (phase in SessionPhase.entries) {
             val bytes = ByteArrayOutputStream()
@@ -147,12 +163,18 @@ class SessionControlTest {
                 phone.remember(RememberedPeer(g, endpoint))
                 glasses.remember(RememberedPeer(p, endpoint))
                 val state = SessionState("", SessionPhase.INACTIVE)
+                val control = SessionControl.Request(SessionControl.Operation.STATUS,
+                    presentation = PresentationReport("activation", "owner", 1, ReceiverIncarnation("receiver", 1),
+                        2, ReceiverUsabilityMode.PROJECTED, attachmentAttempt = 1))
                 for ((serverExtension, clientExtension) in listOf(host to receiver, null to receiver, host to null, null to null)) {
                     val result = executor.submit(Callable { server.accept().use { socket ->
-                        SessionControl.serve(phone.directory, socket, serverExtension) { state }
+                        SessionControl.serve(phone.directory, socket, serverExtension) { incoming ->
+                            assertEquals(control, incoming)
+                            state
+                        }
                     } })
                     assertEquals(state.copy(supportsStreamAttachment = true), SessionControl.exchange(glasses.directory, glasses.pairedPeer()!!,
-                        SessionControl.Request(SessionControl.Operation.STATUS), clientExtension) {})
+                        control, clientExtension) {})
                     result.get(8, TimeUnit.SECONDS)
                 }
                 assertEquals(listOf(report), phoneReports)
@@ -168,7 +190,9 @@ class SessionControlTest {
         val g = glasses.ensureIdentity()
         val state = SessionState("owner", SessionPhase.STREAMING,
             activation = ActivationReply(ActivationDirective("activation", true, 1, "owner")))
-        val request = SessionControl.Request(SessionControl.Operation.STATUS)
+        val report = PresentationReport("activation", "owner", 1, ReceiverIncarnation("receiver", 1),
+            2, ReceiverUsabilityMode.PROJECTED, attachmentAttempt = 1)
+        val request = SessionControl.Request(SessionControl.Operation.STATUS, presentation = report)
         val receiver = object : AdbSetup.Receiver {
             override fun report(peer: String, localAddress: java.net.InetAddress): AdbSetup.Report? = null
             override fun requested(peer: String, request: AdbSetup.Request?) { assertNull(request) }
@@ -196,7 +220,8 @@ class SessionControlTest {
                                 Tls.requireTrustedPeer(it, phone.directory)
                                 assertEquals(expected, it.applicationProtocol)
                                 val input = DataInputStream(it.inputStream)
-                                assertEquals(request, SessionControl.readRequest(input))
+                                assertEquals(request.copy(presentation = report.copy(attachmentAttempt = null)),
+                                    SessionControl.readRequest(input))
                                 assertFalse(input.readBoolean())
                                 val output = DataOutputStream(it.outputStream)
                                 SessionControl.writeState(output, state)
@@ -217,6 +242,8 @@ class SessionControlTest {
         val p = phone.ensureIdentity()
         val g = glasses.ensureIdentity()
         val status = SessionState("owner", SessionPhase.AVAILABLE)
+        val unbound = PresentationReport("activation", "owner", 1, ReceiverIncarnation("receiver", 1),
+            2, ReceiverUsabilityMode.PROJECTED)
         val reports = AtomicInteger()
         val requests = AtomicInteger()
         val receiver = object : AdbSetup.Receiver {
@@ -238,12 +265,12 @@ class SessionControlTest {
                             assertNull(report)
                             reports.incrementAndGet()
                             null
-                        }) { status }
+                        }) { incoming -> assertNull(incoming.presentation); status }
                     }
                 })
                 assertEquals(status.copy(supportsStreamAttachment = true),
                     SessionControl.exchange(glasses.directory, glasses.pairedPeer()!!,
-                        SessionControl.Request(SessionControl.Operation.STATUS), receiver) {})
+                        SessionControl.Request(SessionControl.Operation.STATUS, presentation = unbound), receiver) {})
                 result.get(8, TimeUnit.SECONDS)
                 assertEquals(1, reports.get())
                 assertEquals(1, requests.get())

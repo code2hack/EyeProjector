@@ -15,6 +15,7 @@ internal class PhoneActivationEngine(
     private val newId: () -> String = { UUID.randomUUID().toString() },
     private val contextRevision: () -> Long = { 0L },
     private val retainsWorkspace: (String) -> Boolean = { false },
+    private val admitsPresentation: (ProjectionContext, PresentationReport) -> Boolean = { _, _ -> true },
 ) {
     val local = PhoneActivationOwner<ProjectionContext>()
     @Volatile var journal = read(); private set
@@ -266,6 +267,13 @@ internal class PhoneActivationEngine(
         if (!c.desired || c.id in journal.canceled) return
         val actual = core.ownership()
         val contextNow = reconcilePresentationContext()
+        inputPresentation?.let {
+            if (!admitsPresentation(contextNow, it)) {
+                inputPresentation = null
+                presentation = null
+                localAttempt?.let(local::invalidatePresentation)
+            }
+        }
         if (c.attempt != null && actual.released) {
             localAttempt?.let { local.released(it) }; localAttempt = null
             save(journal.copy(current = c.copy(attempt = null, ownerEpoch = "")))
@@ -326,7 +334,7 @@ internal class PhoneActivationEngine(
         val c = journal.current ?: return false
         return c.desired && c.id !in journal.canceled && report.incarnation == journal.incarnation &&
             report.revision > presentationRevision && report.activationId == c.id && report.ownerEpoch == c.ownerEpoch &&
-            report.wakeRevision <= c.wakeRevision
+            report.wakeRevision <= c.wakeRevision && admitsPresentation(context(), report)
     }
     private fun satisfies(goal: ActivationGoal, mode: ReceiverUsabilityMode) =
         mode == ReceiverUsabilityMode.PROJECTED || goal == ActivationGoal.USABLE && mode == ReceiverUsabilityMode.LOCAL_PANEL

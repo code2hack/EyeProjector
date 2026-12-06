@@ -31,7 +31,7 @@ internal class PanelFixture(val ownerEpoch: String = "owner-1") : AutoCloseable 
     val peer = Peer { events.add("peer-close") }
     val session: Any = type.declaredConstructors.single().apply { isAccessible = true }.newInstance(
         peer, DataInputStream(ByteArrayInputStream(byteArrayOf())),
-        directory, directory.resolve("unused.jar"), timer, ownerEpoch, null, {} as () -> Unit, { _: Any -> })
+        directory, directory.resolve("unused.jar"), timer, ownerEpoch, null, null, {} as () -> Unit, { _: Any -> })
     val output = object : OutputStream() {
         override fun write(value: Int) = error("Expected whole stock messages")
         override fun write(payload: ByteArray) {
