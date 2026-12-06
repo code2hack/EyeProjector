@@ -218,17 +218,24 @@ internal class ReceiverSessionOwner(
             val sourceRevision = usabilityRevision.incrementAndGet()
             // Direct projection has the same window authority even without an activation demand.
             val current = session
-            val shown = androidInteractive && current != null && (d == null || attachment.epoch == d.ownerEpoch) &&
+            val shown = androidInteractive && current?.transportActive() == true && (d == null || attachment.epoch == d.ownerEpoch) &&
                 uiUsable && (localPanel || currentDisplayed && current.projectedVideoReady())
-            val marker = listOf(d, incarnation, attachment.epoch, windowGeneration.get(), inputRevision, listener, uiUsable, localPanel, displayed, mediaState, androidInteractive)
+            val mode = when {
+                !shown -> ReceiverUsabilityMode.NONE
+                localPanel -> ReceiverUsabilityMode.LOCAL_PANEL
+                else -> ReceiverUsabilityMode.PROJECTED
+            }
+            val sampledAttachment = d?.let { current?.presentationAttachmentAttempt(it) }
+            val marker = listOf(d, incarnation, attachment.epoch, sampledAttachment, mode, windowGeneration.get(),
+                inputRevision, listener, uiUsable, localPanel, displayed, mediaState, androidInteractive)
             if (marker != lastReport) {
                 lastReport = marker
                 lastPublishedInputRevision = inputRevision
                 attachment.epoch?.let { originalEpoch -> session?.usability(ReceiverUsability(originalEpoch, incarnation,
-                    sourceRevision, inputRevision,
-                    if (!shown) ReceiverUsabilityMode.NONE else if (localPanel) ReceiverUsabilityMode.LOCAL_PANEL else ReceiverUsabilityMode.PROJECTED)) }
+                    sourceRevision, inputRevision, mode)) }
                 if (d != null) {
-                    feature.report(d, ++reportRevision, if (!shown) ReceiverUsabilityMode.NONE else if (localPanel) ReceiverUsabilityMode.LOCAL_PANEL else ReceiverUsabilityMode.PROJECTED, if (shown) { if (localPanel) "LOCAL_PANEL" else "PROJECTED" } else "DISPLAY_DETACHED")
+                    // The queued request carries this sample even if its attachment is replaced in flight.
+                    feature.report(d, ++reportRevision, mode, if (shown) mode.name else "DISPLAY_DETACHED", sampledAttachment)
                     client.presentationChanged()
                 }
             }

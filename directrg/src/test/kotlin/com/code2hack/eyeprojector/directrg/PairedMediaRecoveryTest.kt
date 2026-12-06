@@ -25,9 +25,13 @@ class PairedMediaRecoveryTest {
 
     @Test fun mediaOperationFollowsNegotiatedSupportForEachCurrentPeer() {
         Fixture(initialSupport = false, initialPhase = SessionPhase.AVAILABLE).use { f ->
+            val view = RetainedReceiverSessionTest.View()
+            f.owner.attach(view, Surface())
+            f.owner.presentation(view, true, true)
             val legacy = f.media(1, Wire.STREAM)
             assertNotNull(f.owner.snapshot().peer?.activation?.directive)
             assertTrue(f.power(legacy).interactive)
+            assertNull(f.sentPresentation("retained", ReceiverUsabilityMode.LOCAL_PANEL).attachmentAttempt)
 
             f.supportsStreamAttachment = true
             f.phase = SessionPhase.STREAMING
@@ -42,6 +46,41 @@ class PairedMediaRecoveryTest {
             f.epoch = "other-legacy-phone"
             assertTrue(f.power(f.media(3, Wire.STREAM)).interactive)
             assertEquals("other-legacy-phone", f.owner.snapshot().epoch)
+            assertNull(f.sentPresentation("other-legacy-phone", ReceiverUsabilityMode.LOCAL_PANEL).attachmentAttempt)
+        }
+    }
+
+    @Test fun presentationSampledOnOriginalRemainsBoundToItAfterFreshSameWorkspaceAttachment() {
+        Fixture().use { f ->
+            val view = RetainedReceiverSessionTest.View()
+            f.owner.attach(view, Surface())
+            f.owner.presentation(view, true, false)
+            val original = f.attachment(1)
+            f.video(original, Geometry(480, 640), f.power(original).revision)
+            // Hold the report from the sent control request until S2 is current.
+            val delayedS1 = f.sentPresentation("retained", ReceiverUsabilityMode.PROJECTED)
+            val s1 = original.attachment()
+
+            f.frame(original, Frame(Wire.END))
+            val replacement = f.attachment(2)
+            val s2 = replacement.attachment()
+            assertTrue(original.isClosed)
+            assertTrue(f.power(replacement).interactive)
+            assertFalse("S2 has yet to present", f.store.presentation?.presented == true)
+            assertEquals(s1.ownerEpoch, delayedS1.ownerEpoch)
+            assertEquals(s1.incarnation, delayedS1.incarnation)
+            assertEquals(s1.attempt, delayedS1.attachmentAttempt)
+
+            f.owner.presentation(view, true, true)
+            val freshS2 = f.sentPresentation("retained", ReceiverUsabilityMode.LOCAL_PANEL)
+
+            assertEquals(s1.ownerEpoch, freshS2.ownerEpoch)
+            assertEquals(delayedS1.activationId, freshS2.activationId)
+            assertEquals(delayedS1.wakeRevision, freshS2.wakeRevision)
+            assertEquals(s2.incarnation, freshS2.incarnation)
+            assertEquals(s2.attempt, freshS2.attachmentAttempt)
+            assertTrue(freshS2.revision > delayedS1.revision)
+            assertNull("A real local panel is ready before replacement video", f.owner.session?.geometry)
         }
     }
 
@@ -281,7 +320,10 @@ class PairedMediaRecoveryTest {
                 rendering = it; info.presentationTimeUs = it; 0
             } ?: -1 }
             codec.releasedOutput = { render ->
-                if (render) codec.frameListener!!.onFrameRendered(codec, rendering, System.nanoTime())
+                if (render) {
+                    codec.configuredSurface!!.texture!!.frame(rendering)
+                    codec.frameListener!!.onFrameRendered(codec, rendering, System.nanoTime())
+                }
             }
         }
 
@@ -303,6 +345,14 @@ class PairedMediaRecoveryTest {
                 peers.getOrNull(number - 1)?.let { runCatching { it.request() }.isSuccess } == true
             }
             return peers[number - 1].also { assertEquals(operation, it.request()) }
+        }
+
+        fun sentPresentation(epoch: String, mode: ReceiverUsabilityMode): PresentationReport {
+            fun sample() = commands.asReversed().firstNotNullOfOrNull { request ->
+                request.presentation?.takeIf { it.ownerEpoch == epoch && it.mode == mode }
+            }
+            await("control sent $mode presentation for $epoch") { sample() != null }
+            return checkNotNull(sample())
         }
 
         fun sleep() {
