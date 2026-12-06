@@ -10,3 +10,10 @@ The Fold6 owns the projected Android workspace. After a hotspot interruption the
 - Exercise managed and legacy display ownership, deferred callbacks, repeated recovery, lost replies, genuine workspace loss and explicit exit. Test both applications together and record whether a check used host transport, Android, or physical hardware.
 
 The integration branch is `version/v0.4.4`, based on released v0.4.3. Physical installation or interruption of an in-use hotspot is a separate device operation.
+
+## Implementation
+
+- The Phone retains the display and running task while replacing the media connection. It finishes a held touch on the original input target before letting the replacement use that display. [Phone workspace recovery, issue #182](https://github.com/code2hack/EyeProjector/issues/182)
+- The Rokid obtains current state from the paired Phone, opens a new stream and rebuilds its decoder. Either app can stream to a v0.4.3 peer during an upgrade. Retaining the workspace across a media outage requires both apps to support the new attachment request. [Rokid reconnection, issue #183](https://github.com/code2hack/EyeProjector/issues/183)
+
+The [v0.4.4 verification record](../../runs/v0.4.4.md) describes the hotspot reproduction and the Android results.
