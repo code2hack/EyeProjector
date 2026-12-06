@@ -36,17 +36,11 @@ private class CameraBridgeOriginal(peers: PhoneCameraTestPeers, ownerEpoch: Stri
     fun readyToTransfer() = type.getDeclaredMethod("readyForAttachment").apply { isAccessible = true }.invoke(session) as Boolean
     fun transferDisplay(to: CameraBridgeOriginal) =
         type.getDeclaredMethod("transferDisplayTo", type).apply { isAccessible = true }.invoke(session, to.session)
-    fun presentationBinding(): IPhoneInputSession {
-        lateinit var binding: IPhoneInputSession
-        val mode = object : IPhoneModeOwner.Stub() {
-            override fun onSession(ownerEpoch: String, projectionToken: String, session: IPhoneInputSession) {
-                binding = session
-            }
-            override fun decide(owner: String, token: String, packageName: String?, operation: Int, x: Double, y: Double): ByteArray? = null
-        }
-        type.getDeclaredMethod("installModeOwner", IPhoneModeOwner::class.java).apply { isAccessible = true }.invoke(session, mode)
-        return binding
-    }
+    // Exercise the real check behind the Binder method without constructing Android Binder stubs.
+    fun acceptsPresentation(incarnationId: String, incarnationSequence: Long, hasAttempt: Boolean, attachmentAttempt: Long): Boolean =
+        type.getDeclaredMethod("acceptsPresentation", String::class.java, Long::class.javaPrimitiveType,
+            Boolean::class.javaPrimitiveType, Long::class.javaPrimitiveType).apply { isAccessible = true }
+            .invoke(session, incarnationId, incarnationSequence, hasAttempt, attachmentAttempt) as Boolean
     fun sendWelcome() {
         type.getDeclaredMethod("sendWelcome").apply { isAccessible = true }.invoke(session)
         Wire.readWelcome(DataInputStream(client.inputStream))
@@ -73,21 +67,19 @@ class CameraBridgeDispatchTest {
     @Test fun presentationBindingMatchesOnlyItsWelcomedOriginalAttachment() {
         PhoneCameraTestPeers().use { peers ->
             CameraBridgeOriginal(peers, "bridge-owner", resumable = true).use { first ->
-                val old = first.presentationBinding()
-                assertFalse(old.acceptsPresentation("receiver", 1, true, 1))
+                assertFalse(first.acceptsPresentation("receiver", 1, true, 1))
                 first.sendWelcome()
-                assertTrue(old.acceptsPresentation("receiver", 1, true, 1))
+                assertTrue(first.acceptsPresentation("receiver", 1, true, 1))
                 first.detach()
-                assertFalse(old.acceptsPresentation("receiver", 1, true, 1))
+                assertFalse(first.acceptsPresentation("receiver", 1, true, 1))
                 CameraBridgeOriginal(peers, "bridge-owner", resumable = true, attachmentAttempt = 2).use { next ->
-                    val replacement = next.presentationBinding()
-                    assertFalse(replacement.acceptsPresentation("receiver", 1, true, 2))
+                    assertFalse(next.acceptsPresentation("receiver", 1, true, 2))
                     next.sendWelcome()
-                    assertFalse(replacement.acceptsPresentation("receiver", 1, true, 1))
-                    assertFalse(replacement.acceptsPresentation("receiver", 1, false, 2))
-                    assertFalse(replacement.acceptsPresentation("receiver", 2, true, 2))
-                    assertFalse(replacement.acceptsPresentation("different-receiver", 1, true, 2))
-                    assertTrue(replacement.acceptsPresentation("receiver", 1, true, 2))
+                    assertFalse(next.acceptsPresentation("receiver", 1, true, 1))
+                    assertFalse(next.acceptsPresentation("receiver", 1, false, 2))
+                    assertFalse(next.acceptsPresentation("receiver", 2, true, 2))
+                    assertFalse(next.acceptsPresentation("different-receiver", 1, true, 2))
+                    assertTrue(next.acceptsPresentation("receiver", 1, true, 2))
                 }
             }
         }
