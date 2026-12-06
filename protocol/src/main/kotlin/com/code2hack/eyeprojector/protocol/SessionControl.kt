@@ -11,8 +11,8 @@ import javax.net.ssl.SSLSocket
 object SessionControl {
     private const val MAGIC = 0x45505331 // EPS1; separate from pairing and media framing.
     private const val VERSION = 3 // Typed attempt receipts; independent of media Wire7.
-    private const val ATTACHMENT = "eyeprojector-stream-attachment/1"
-    private const val ATTACHMENT_ADB = "eyeprojector-stream-attachment-adb/1" // Same framing as ADB setup /3.
+    private const val ATTACHMENT = "eyeprojector-stream-attachment/2"
+    private const val ATTACHMENT_ADB = "eyeprojector-stream-attachment-adb/2" // Same ADB extension as setup /3.
     enum class Operation { STATUS, START, STOP, CONNECTING, RENDERED, FAILED }
     // startEpoch is the admission identity, allocated before STATUS; empty retains legacy owner operations.
     data class Request(val operation: Operation, val epoch: String = "", val startEpoch: String = "",
@@ -40,11 +40,12 @@ object SessionControl {
                 it.startHandshake()
                 Tls.requireTrustedPeer(it, directory)
                 val protocol = socket.applicationProtocol
+                val attachment = supportsAttachment(protocol)
                 val pairing = protocol == ATTACHMENT_ADB || protocol == AdbSetup.ALPN
                 val directAdb = pairing || protocol == AdbSetup.SWITCH_ALPN
                 val input = DataInputStream(it.inputStream)
                 val output = DataOutputStream(it.outputStream)
-                writeRequest(output, request)
+                writeRequest(output, request, attachment)
                 if (directAdb) {
                     AdbSetup.writeReport(output, checkNotNull(adb).report(peer.identityId, socket.localAddress), pairing)
                 } else if (protocol == AdbSetup.SETTINGS_ALPN) {
@@ -56,7 +57,7 @@ object SessionControl {
                 } else if (protocol == AdbSetup.SETTINGS_ALPN) {
                     AdbSetup.discardSettingsRequest(input)
                 }
-                return state.copy(supportsStreamAttachment = protocol == ATTACHMENT || protocol == ATTACHMENT_ADB)
+                return state.copy(supportsStreamAttachment = attachment)
             }
         }
     }
@@ -75,7 +76,7 @@ object SessionControl {
             val protocol = socket.applicationProtocol
             val input = DataInputStream(it.inputStream)
             val output = DataOutputStream(it.outputStream)
-            val request = readRequest(input)
+            val request = readRequest(input, supportsAttachment(protocol))
             if (protocol == AdbSetup.SETTINGS_ALPN) AdbSetup.discardSettingsReport(input)
             val pairing = protocol == ATTACHMENT_ADB || protocol == AdbSetup.ALPN
             val directAdb = pairing || protocol == AdbSetup.SWITCH_ALPN
@@ -90,6 +91,8 @@ object SessionControl {
             }
         }
     }
+
+    private fun supportsAttachment(protocol: String?) = protocol == ATTACHMENT || protocol == ATTACHMENT_ADB
 
     private fun configure(socket: SSLSocket, adb: Boolean) {
         socket.soTimeout = 4000; socket.tcpNoDelay = true
@@ -109,7 +112,7 @@ object SessionControl {
         }
     }
 
-    internal fun writeRequest(output: DataOutputStream, request: Request) {
+    internal fun writeRequest(output: DataOutputStream, request: Request, attachment: Boolean = false) {
         require(request.epoch.length <= 64 && request.startEpoch.length <= 64)
         output.writeInt(MAGIC); output.writeInt(VERSION)
         output.writeByte(request.operation.ordinal); output.writeUTF(request.epoch); output.writeUTF(request.startEpoch)
@@ -120,11 +123,12 @@ object SessionControl {
         output.optional(request.presentation) {
             id(it.activationId); id(it.ownerEpoch); writeLong(it.wakeRevision); incarnation(it.incarnation)
             writeLong(it.revision); writeByte(it.mode.ordinal); detail(it.detail)
+            if (attachment) optional(it.attachmentAttempt) { writeLong(it) }
         }
         output.flush()
     }
 
-    internal fun readRequest(input: DataInputStream): Request {
+    internal fun readRequest(input: DataInputStream, attachment: Boolean = false): Request {
         require(input.readInt() == MAGIC && input.readInt() == VERSION)
         val operation = Operation.entries[input.readUnsignedByte()]
         val epoch = input.readUTF().also { require(it.length <= 64) }
@@ -133,7 +137,11 @@ object SessionControl {
         val cancelTrigger = input.optional { CancelTrigger(id(), id()) }
         val cancelActivation = input.optional { CancelActivation(id()) }
         val incarnation = input.optional { incarnation() }
-        val presentation = input.optional { PresentationReport(id(), id(), readLong(), incarnation(), readLong(), ReceiverUsabilityMode.entries[readUnsignedByte()], detail()) }
+        val presentation = input.optional {
+            PresentationReport(id(), id(), readLong(), incarnation(), readLong(),
+                ReceiverUsabilityMode.entries[readUnsignedByte()], detail(),
+                if (attachment) optional { readLong() } else null)
+        }
         return Request(operation, epoch, startEpoch, intent, cancelTrigger, cancelActivation, incarnation, presentation)
     }
 
