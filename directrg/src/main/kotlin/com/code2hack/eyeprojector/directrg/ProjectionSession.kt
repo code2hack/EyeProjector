@@ -385,7 +385,6 @@ class ProjectionSession(
     }
 
     internal fun heartbeat(nowNs: Long = System.nanoTime(), elapsedNs: Long = SystemClock.elapsedRealtimeNanos()) {
-        if (!running.get()) return
         val stamp = System.nanoTime()
         if (mediaHeartbeat?.beginProbe(stamp, elapsedNs) == false) {
             closeWithState("TRANSPORT_STALLED")

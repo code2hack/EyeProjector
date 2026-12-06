@@ -51,7 +51,7 @@ if a.retained:
            'LatestHeadPointer','SessionAttachment','ReceiverActivationStore','SurfaceDecoder','VideoReadiness','RetainedVideoOutput']
     classes=['RetainedReceiverSessionTest','ReceiverUsabilityTest','PairedSessionClientTest','ReceiverDisconnectTest',
              'PairedMediaRecoveryTest','VideoStreamTimeoutTest','VideoSilenceTest','SessionAttachmentTest',
-             'VideoReadinessTest','ReadinessSessionTest','ReceiverPowerTest']
+             'VideoReadinessTest','ReadinessSessionTest','ReceiverPowerTest','CameraProjectionDispatchTest']
     files=[glass/(n+'.kt') for n in names]
     files += [protocol/n for n in ['Wire.kt','StreamAttachmentRequest.kt']]
     files += sorted((tests/'android').rglob('*.kt'))+sorted((tests/'org/json').glob('*.kt'))
