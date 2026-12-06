@@ -36,8 +36,9 @@ import com.code2hack.eyeprojector.protocol.ScrcpyRecord
  * No CDM association is created here, and an unavailable custom camera policy never falls back.
  */
 internal class ManagedProjectionDisplay private constructor(
-    private val status: (String, Int?, Int?) -> Unit,
+    @Volatile private var status: (String, Int?, Int?) -> Unit,
 ) : Closeable {
+    fun observeFrom(observer: (String, Int?, Int?) -> Unit) { status = observer }
     internal data class SourceObservation(
         val logical: Geometry,
         val physical: Geometry,

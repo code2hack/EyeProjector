@@ -96,12 +96,12 @@ internal class ProjectedAppLaunch(
     private val executor = Executors.newSingleThreadExecutor()
     @Volatile private var foregroundIsHome = false
 
-    fun initialize(displayId: Int) = synchronized(admission) {
+    fun initialize(displayId: Int, openHome: Boolean = true) = synchronized(admission) {
         if (closed.get()) return@synchronized
         val previous = state.get()
         if (previous.displayId != null) return@synchronized
         state.set(previous.copy(displayId = displayId, status = ProjectionLaunchStatus.READY))
-        executor.execute { execute(0, ProjectionLaunchCommands.HOME_PACKAGE, true) }
+        if (openHome) executor.execute { execute(0, ProjectionLaunchCommands.HOME_PACKAGE, true) }
     }
 
     fun home(commitOriginal: (() -> Boolean)? = null, currentOriginal: (() -> Boolean)? = null) = synchronized(admission) {

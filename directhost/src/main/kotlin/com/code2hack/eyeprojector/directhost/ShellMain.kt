@@ -48,7 +48,7 @@ import org.json.JSONObject
 internal enum class SessionStopReason {
     OWNER_CLOSE, SESSION_ERROR, HOST_STOP, STARTUP_DEADLINE, WRITE_DEADLINE,
     CONTROL_END, CONTROL_EOF, CONTROL_TIMEOUT, CONTROL_IO, CONTROL_ERROR,
-    VIDEO_END, VIDEO_EOF, VIDEO_TIMEOUT, VIDEO_IO, VIDEO_ERROR,
+    VIDEO_END, VIDEO_EOF, VIDEO_TIMEOUT, VIDEO_IO, VIDEO_ERROR, REPLACED,
 }
 
 private enum class StartupStage { CREATED, RECEIVER_POWER, CREATE_MANAGED_DISPLAY, CREATE_LEGACY_DISPLAY, COPY_JAR, START_SERVER, ACCEPT_CONTROL, VIDEO_STREAM }
@@ -119,22 +119,35 @@ internal class Bridge(
     private val directory: File,
     private val jar: File,
     private val timer: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(),
-    private val listener: SSLServerSocket = Tls.context(directory).serverSocketFactory.createServerSocket() as SSLServerSocket,
+    listener: SSLServerSocket = Tls.context(directory).serverSocketFactory.createServerSocket() as SSLServerSocket,
     private val reportStatus: ((String) -> Unit)? = null,
     private val ownerEpoch: String = UUID.randomUUID().toString(),
     private val managedDisplayFactory: (((String, Int?, Int?) -> Unit) -> ManagedProjectionDisplay)? = null,
     private val glassesCamera: Boolean = true,
+    private val followPairedAddress: Boolean = false,
 ) : Closeable {
-    @Volatile private var modeOwner: IPhoneModeOwner? = null
+    private val modePublication = Any()
+    private var modeOwner: IPhoneModeOwner? = null
     fun installModeOwner(client: IPhoneModeOwner?) {
-        val original = synchronized(admission) { modeOwner = client; active.get() }
-        original?.installModeOwner(client)
+        synchronized(modePublication) {
+            modeOwner = client
+            active.get()?.takeIf(Session::recognizeUserInput)?.installModeOwner(client)
+        }
+    }
+
+    private fun publishModeSession(session: Session) = synchronized(modePublication) {
+        if (active.get() === session && session.recognizeUserInput()) session.installModeOwner(modeOwner)
     }
     private val cameraTasksPrepared = CameraTasks.prepare()
     private val running = AtomicBoolean(true)
     private val release = OwnedRelease()
     private val admission = Any()
     private val active = AtomicReference<Session?>()
+    private data class Attachment(val socket: SSLSocket, val input: DataInputStream)
+    private val attachmentOrder = StreamAttachmentOrder(ownerEpoch)
+    private val attachmentWorker = Executors.newSingleThreadExecutor { Thread(it, "eyeprojector-attachment") }
+    private var attachmentScheduled = false
+    private var pendingAttachment: Attachment? = null
     private var launchOperationsAccepted = true
     @Volatile private var lastPanelState = PanelPowerState.unavailable()
     @Volatile private var lastManagedProjection = JSONObject()
@@ -142,13 +155,24 @@ internal class Bridge(
     private val peers = ConcurrentHashMap.newKeySet<SSLSocket>()
     private val workers = ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS, ArrayBlockingQueue(2))
     private val settings = Tls.settings(directory)
+    @Volatile private var listener = listener
+    private val listenerFactory by lazy { Tls.context(directory).serverSocketFactory }
+    @Volatile private var requestedHost = settings.getProperty("host")
+    @Volatile private var boundHost = requestedHost
+    val workspaceToken: String = UUID.randomUUID().toString()
     private var inputTraceConfiguration: PhoneInputTraceConfig? = null
     fun installInputTraceConfiguration(config: PhoneInputTraceConfig?) { inputTraceConfiguration = config }
-    private fun createSession(socket: SSLSocket, input: DataInputStream): Session =
-        Session(socket, input, directory, jar, timer, ownerEpoch) { if (running.get()) status("STREAMING") }.also {
+    private fun createSession(socket: SSLSocket, input: DataInputStream, resumable: Boolean = false): Session {
+        val homeContext = if (resumable) ProjectionContext(ownerEpoch, workspaceToken) else null
+        return Session(socket, input, directory, jar, timer, ownerEpoch, homeContext, ::scheduleAttachment) { original ->
+            synchronized(admission) {
+                if (running.get() && active.get() === original && original.recognizeUserInput()) status("STREAMING")
+            }
+        }.also {
             it.installProjectionOptions(managedDisplayFactory, glassesCamera)
             it.installInputTraceConfiguration(inputTraceConfiguration)
         }
+    }
     private val refused = AtomicLong()
     private val unauthenticatedRefused = AtomicLong()
     private var boundPort = 0
@@ -158,7 +182,7 @@ internal class Bridge(
         val data = JSONObject().put("state", state).put("model", Build.MODEL)
             .put("pid", Process.myPid()).put("shellUid", Process.myUid()).put("refused", refused.get())
             .put("unauthenticatedRefused", unauthenticatedRefused.get())
-            .put("bind", settings.getProperty("host")).put("port", boundPort)
+            .put("bind", boundHost).put("port", boundPort)
             .put("scrcpy", Wire.SCRCPY_VERSION).put("audio", "system-bluetooth")
             .put("cameraMediaStatusFile", active.get()?.cameraStatusFileName ?: JSONObject.NULL)
             .put("managedProjection", managedProjectionStatus())
@@ -169,19 +193,49 @@ internal class Bridge(
         println(data.toString())
     }
 
-    fun run() {
-        val address = InetAddress.getByName(settings.getProperty("host"))
+    fun updateAddress(host: String) {
+        if (followPairedAddress) requestedHost = host
+    }
+
+    private fun bind(socket: SSLServerSocket, host: String, port: Int) {
+        val address = InetAddress.getByName(host)
         require(!address.isAnyLocalAddress && !address.isLoopbackAddress && address.isSiteLocalAddress)
+        socket.reuseAddress = followPairedAddress
+        socket.needClientAuth = true
+        socket.enabledProtocols = socket.supportedProtocols.filter { it in listOf("TLSv1.3", "TLSv1.2") }.toTypedArray()
+        socket.bind(InetSocketAddress(address, port), 2)
+        socket.soTimeout = 1000
+    }
+
+    private fun reconcileAddress(port: Int) {
+        val host = requestedHost
+        if (host == boundHost) return
+        val next = runCatching {
+            listenerFactory.createServerSocket() as SSLServerSocket
+        }.getOrNull() ?: return
+        if (runCatching { bind(next, host, port) }.isFailure) {
+            runCatching { next.close() }
+            return
+        }
+        val obsolete = synchronized(admission) {
+            if (!running.get()) next else listener.also {
+                listener = next
+                boundHost = host
+            }
+        }
+        runCatching { obsolete.close() }
+    }
+
+    fun run() {
         val port = settings.getProperty("port").toInt().also { require(it in 1024..65535) }
-        listener.reuseAddress = false
-        listener.needClientAuth = true
-        listener.enabledProtocols = listener.supportedProtocols.filter { it in listOf("TLSv1.3", "TLSv1.2") }.toTypedArray()
-        listener.bind(InetSocketAddress(address, port), 2)
+        val host = requestedHost
+        bind(listener, host, port)
+        boundHost = host
         boundPort = listener.localPort
-        listener.soTimeout = 1000
         // Session deadlines remain active; elapsed host lifetime alone does not stop this bootstrap.
         status("HOST_READY")
         while (running.get()) {
+            reconcileAddress(port)
             val socket = try { listener.accept() as SSLSocket }
             catch (_: java.net.SocketTimeoutException) { continue }
             catch (error: Exception) { if (running.get()) throw error else break }
@@ -194,7 +248,7 @@ internal class Bridge(
 
     private fun serve(socket: SSLSocket) {
         var session: Session? = null
-        var cameraTransferred = false
+        var transferred = false
         var authenticated = false
         var reason = SessionStopReason.OWNER_CLOSE
         try {
@@ -208,22 +262,39 @@ internal class Bridge(
                 Wire.CAMERA -> {
                     val trustedPeer = CapturedTrustedPeer.authenticated(socket)
                     val transfer = synchronized(admission) {
-                        if (!running.get()) null else active.get()?.cameraRoles?.takePendingSocket(socket, input, trustedPeer)
+                        if (!running.get()) null else active.get()?.takeIf(Session::recognizeUserInput)
+                            ?.cameraRoles?.takePendingSocket(socket, input, trustedPeer)
                     }
                     if (transfer?.claimed == true) {
                         // Claim precedes external start. This original Session now owns even failed starts.
-                        cameraTransferred = true
+                        transferred = true
                         peers.remove(socket)
                         transfer.pending!!.startOwnedLane()
                     }
                 }
                 Wire.STOP_HOST -> { stopFromUser() }
+                Wire.ATTACH_STREAM -> {
+                    val request = StreamAttachmentRequest.read(input)
+                    val (obsolete, original) = synchronized(admission) {
+                        val current = active.get()
+                        if (!running.get() || !launchOperationsAccepted || current?.resumable == false ||
+                            !attachmentOrder.admit(request)) return
+                        val previous = pendingAttachment
+                        pendingAttachment = Attachment(socket, input)
+                        transferred = true
+                        current?.markSuperseded()
+                        scheduleAttachment()
+                        previous to current
+                    }
+                    obsolete?.socket?.let(::closeAttachmentSocket)
+                    original?.interruptTransport()
+                }
                 Wire.STREAM -> {
                     session = synchronized(admission) {
-                        if (!running.get() || active.get() != null) return
+                        if (!running.get() || !launchOperationsAccepted || active.get() != null || pendingAttachment != null) return
                         createSession(socket, input).also { active.set(it) }
                     }
-                    session.installModeOwner(modeOwner)
+                    publishModeSession(session)
                     status("SESSION_STARTING")
                     session.run()
                 }
@@ -237,11 +308,78 @@ internal class Bridge(
             var releaseFailed = false
             try { session?.close(reason) }
             catch (_: Exception) { releaseFailed = true }
-            finally { if (!cameraTransferred) runCatching { socket.close() }; peers.remove(socket) }
+            finally { if (!transferred) closeAttachmentSocket(socket) }
             if (session != null && active.get() === session && running.get()) {
                 try {
                     status(session.terminationStatus(releaseFailed))
                 } finally { close(reason) }
+            }
+        }
+    }
+
+    private fun closeAttachmentSocket(socket: SSLSocket) {
+        runCatching { socket.close() }
+        peers.remove(socket)
+    }
+
+    private fun scheduleAttachment() = synchronized(admission) {
+        val original = active.get()
+        if (!running.get() || !launchOperationsAccepted || attachmentScheduled || original?.resumable == false) return@synchronized
+        if (original?.attachmentCleanupFailed() != true &&
+            (pendingAttachment == null || original?.readyForAttachment() == false)) return@synchronized
+        attachmentScheduled = true
+        attachmentWorker.execute(::runAttachment)
+    }
+
+    private fun runAttachment() {
+        var attachment: Attachment? = null
+        var session: Session? = null
+        var terminal = false
+        try {
+            synchronized(admission) {
+                if (!running.get() || !launchOperationsAccepted) return
+                val original = active.get()
+                if (original?.attachmentCleanupFailed() == true) {
+                    terminal = true
+                    running.set(false)
+                    return@synchronized
+                }
+                val next = pendingAttachment ?: return
+                pendingAttachment = null
+                attachment = next
+                try {
+                    session = createSession(next.socket, next.input, resumable = true)
+                } catch (error: Exception) {
+                    // This open died before it owned anything. The detached original stays available.
+                    return
+                }
+                original?.transferDisplayTo(checkNotNull(session))
+                active.set(session)
+            }
+            val current = session ?: return
+            try {
+                synchronized(admission) { if (running.get() && current.recognizeUserInput()) status("SESSION_STARTING") }
+                publishModeSession(current)
+                current.run()
+            } catch (error: Exception) {
+                current.closeAfterAttachmentError(error)
+            } finally {
+                current.finishAttachment()
+            }
+            synchronized(admission) {
+                if (!running.get()) return@synchronized
+                terminal = current.terminalAttachment()
+                if (terminal) running.set(false)
+                else if (pendingAttachment == null) status("HOST_READY")
+            }
+        } finally {
+            attachment?.let { closeAttachmentSocket(it.socket) }
+            if (terminal) {
+                try { status(if (session?.stopReason == SessionStopReason.CONTROL_END) "DISCONNECTED" else "SESSION_FAILED") }
+                finally { close(SessionStopReason.SESSION_ERROR) }
+            } else synchronized(admission) {
+                attachmentScheduled = false
+                scheduleAttachment()
             }
         }
     }
@@ -251,13 +389,11 @@ internal class Bridge(
     /** A user Stop is a control; internal/fatal close remains unconditional. */
     fun stopFromUser(): Boolean {
         val received = active.get()
-        val receipt = received?.receiveUserControl()
-        if (received != null && !received.consumeUserControl(receipt!!)) return false
+        val receipt = received?.stopReceipt()
+        if (receipt?.current() == false) return false
         val accepted = synchronized(admission) {
             if (!running.get()) return@synchronized false
-            val original = active.get()
-            if (original !== received) return@synchronized false
-            if (original != null && !original.consumeUserControl(receipt!!)) return@synchronized false
+            if (active.get() !== received || receipt?.current() == false) return@synchronized false
             running.set(false) // Claim this original Host before another STREAM can be admitted.
             true
         }
@@ -343,15 +479,15 @@ internal class Bridge(
         release.close {
             running.set(false)
             runCatching { listener.close() }
-            val owned = synchronized(admission) { active.get() }
+            val owned = synchronized(admission) { pendingAttachment = null; active.get() }
             peers.filterNot { owned?.owns(it) == true }.forEach { runCatching { it.close() } }
             peers.clear()
-            try { owned?.close(reason) }
+            try { owned?.endWorkspace(); owned?.close(reason) }
             finally {
                 lastPanelState = owned?.panelState() ?: lastPanelState
                 lastManagedProjection = owned?.managedProjectionStatus() ?: lastManagedProjection
                 if (owned != null) lastManagedSession = owned
-                workers.shutdownNow(); timer.shutdownNow()
+                workers.shutdownNow(); timer.shutdownNow(); attachmentWorker.shutdown()
             }
             active.compareAndSet(owned, null)
             status("HOST_STOPPED")
@@ -366,8 +502,11 @@ private class Session(
     private val jar: File,
     private val timer: java.util.concurrent.ScheduledExecutorService,
     private val ownerEpoch: String,
-    private val firstFrame: () -> Unit,
+    private val homeContext: ProjectionContext?,
+    private val attachmentChanged: () -> Unit,
+    private val firstFrame: (Session) -> Unit,
 ) : Closeable, CapturedProjection {
+    val resumable: Boolean get() = homeContext != null
     private val running = AtomicBoolean(true)
     private val release = OwnedRelease()
     private val resources = Any()
@@ -398,8 +537,14 @@ private class Session(
     @Volatile private var managedDisplay: ManagedProjectionDisplay? = null
     private var managedDisplayCreating = false
     private var managedDisplayCloseRequested = false
-    private var managedMediaCloseObserved = false
-    private var managedTransportRetired = false
+    @Volatile private var managedMediaCloseObserved = false
+    @Volatile private var managedTransportRetired = false
+    @Volatile private var heldInputRetired = false
+    @Volatile private var superseded = false
+    @Volatile private var workspaceFailure = false
+    @Volatile private var cameraRetirementFailed = false
+    private var sourceLayoutPrepared = false
+    private var workspaceHomeRequested = false
     private val managedMediaCloseStarted = AtomicBoolean()
     private val managedDisplayReleaseStarted = AtomicBoolean()
     @Volatile private var managedDisplayState = if (managedDisplayFactory == null) "OFF" else "NOT_STARTED"
@@ -484,7 +629,7 @@ private class Session(
         }
         try {
             recordManagedProjection()
-            val original = factory(::observeManagedProjection) // No Session/controller lock around native creation.
+            val original = useCapture { factory(::observeManagedProjection) } // No lock around native creation.
             val admitted = synchronized(managedDisplayGate) {
                 managedDisplay = original // Retain returned originals even if Stop won during creation.
                 managedDeviceId = original.deviceId
@@ -518,37 +663,39 @@ private class Session(
         }
     }
 
-    private fun retireManagedDisplay() {
+    fun endWorkspace() {
         synchronized(managedDisplayGate) {
             managedDisplayCloseRequested = true
             if (managedDisplayState !in setOf("FAILED", "CLOSED", "CLOSED_AFTER_FAILURE", "CLOSED_NOT_CREATED", "RELEASING", "RELEASE_FAILED"))
                 managedDisplayState = "WAITING_CAMERA_RETIREMENT"
         }
+        tryReleaseManagedDisplay(cameraMediaOwner.snapshot())
+    }
+
+    private fun retireCamera() {
         if (managedMediaCloseStarted.compareAndSet(false, true)) {
             cameraMediaOwner.closeResourcesAsync(java.util.concurrent.Executor { it.run() }) { observation ->
                 if (observation.snapshot.originalSession !== this) return@closeResourcesAsync
                 if (observation.failure != null) {
                     synchronized(managedDisplayGate) {
-                        managedMediaCloseObserved = false
-                        if (managedDisplayState != "FAILED") managedDisplayState = "WAITING_CAMERA_RETIREMENT"
+                        cameraRetirementFailed = true
+                        if (managedDisplayCloseRequested && managedDisplayState != "FAILED")
+                            managedDisplayState = "WAITING_CAMERA_RETIREMENT"
                         if (managedDisplayFailure == null) managedDisplayFailure = "CAMERA_RESOURCE_RETIREMENT_FAILED"
                     }
-                    runCatching { recordManagedProjection() }
-                    return@closeResourcesAsync
+                } else if (cameraResourcesClear(observation.snapshot)) {
+                    managedMediaCloseObserved = true
+                    tryReleaseManagedDisplay(observation.snapshot)
+                } else {
+                    cameraRetirementFailed = true
                 }
-                synchronized(managedDisplayGate) { managedMediaCloseObserved = true }
-                tryReleaseManagedDisplay(observation.snapshot)
-                recordManagedProjection()
+                runCatching { recordManagedProjection() }
+                if (resumable) attachmentChanged()
             }
         }
     }
 
-    private fun tryReleaseManagedDisplay(value: PhoneCameraMediaSnapshot) {
-        if (value.originalSession !== this || !value.closeRequested) return
-        val eligible = synchronized(managedDisplayGate) {
-            managedDisplayCloseRequested && managedMediaCloseObserved && managedTransportRetired && !managedDisplayCreating
-        }
-        if (!eligible) return
+    private fun cameraResourcesClear(value: PhoneCameraMediaSnapshot): Boolean {
         // The resource-close observer supplies fresh original media/native outcomes; never infer
         // successful retirement merely from the callback returning or an earlier cached revision.
         val registration = value.registration?.original?.snapshot()
@@ -561,7 +708,15 @@ private class Session(
             it.resourcesClear && (!it.producerBound || it.producerUseStopped)
         } }
         val mediaClear = value.groups.all { it.retired && it.fanout.nativeResourcesClear && it.fanout.joined }
-        if (!registrationClear || !inputsClear || !mediaClear) return // Remain owned/pending; no invented full-H or timer.
+        return registrationClear && inputsClear && mediaClear
+    }
+
+    private fun tryReleaseManagedDisplay(value: PhoneCameraMediaSnapshot) {
+        if (value.originalSession !== this || !value.closeRequested) return
+        val eligible = synchronized(managedDisplayGate) {
+            managedDisplayCloseRequested && managedMediaCloseObserved && managedTransportRetired && !managedDisplayCreating
+        }
+        if (!eligible || !cameraResourcesClear(value)) return
         val original: Closeable = synchronized(managedDisplayGate) {
             (managedDisplay ?: legacyDisplay).also { if (it == null) managedDisplayState = "CLOSED_NOT_CREATED" }
         } ?: return
@@ -709,7 +864,7 @@ private class Session(
             }
         },
     )
-    private var localListener: LocalServerSocket? = null
+    @Volatile private var localListener: LocalServerSocket? = null
     private var control: LocalSocket? = null
     private val ordinaryWork = InputWork("eyeprojector-phone-mode-input")
     @Volatile private var inputTrace: PhoneInputTrace? = null
@@ -831,7 +986,8 @@ private class Session(
     private val lastPongNs = AtomicLong()
     private val lastWriteChannel = AtomicLong(-1)
     private val scid = SecureRandom().nextInt(Int.MAX_VALUE)
-    private val launches: ProjectedAppLaunch = ProjectedAppLaunch("$projectionToken:scrcpy-%08x".format(scid), PlatformProjectionLaunch(context = context), context) {
+    private val launches = ProjectedAppLaunch("$projectionToken:scrcpy-%08x".format(scid),
+        PlatformProjectionLaunch(context = homeContext ?: context), context) {
         phoneInput.invalidateForLaunch()
     }
     private fun phoneNavigation(action: Navigation, size: Geometry) {
@@ -894,6 +1050,64 @@ private class Session(
 
     fun owns(socket: SSLSocket): Boolean = peer === socket
 
+    fun markSuperseded() {
+        superseded = true
+        running.set(false)
+        videoPower.retire()
+    }
+
+    /** Nothing here touches the shared display. The attachment lane drains the original first. */
+    fun interruptTransport() {
+        if (!managedTransportRetired) {
+            runCatching { peer.close() }
+            runCatching { localListener?.close() }
+        }
+    }
+
+    fun attachmentCleanupFailed(): Boolean = managedTransportRetired && cameraRetirementFailed
+    fun readyForAttachment(): Boolean = managedTransportRetired && managedMediaCloseObserved && heldInputRetired
+    fun terminalAttachment(): Boolean = workspaceFailure || cameraRetirementFailed ||
+        (!superseded && stopReason == SessionStopReason.CONTROL_END)
+
+    fun transferDisplayTo(successor: Session) {
+        synchronized(managedDisplayGate) {
+            successor.managedDisplay = managedDisplay
+            successor.legacyDisplay = legacyDisplay
+            successor.managedPlatformStage = managedPlatformStage
+            successor.managedDeviceId = managedDeviceId
+            successor.managedSourceDisplayId = managedSourceDisplayId
+            successor.scrcpyNewDisplayId = scrcpyNewDisplayId
+            successor.sourceLayoutPrepared = sourceLayoutPrepared
+            successor.workspaceHomeRequested = workspaceHomeRequested
+            successor.managedDisplayState = managedDisplayState
+            managedDisplay?.observeFrom(successor::observeManagedProjection)
+            managedDisplay = null
+            legacyDisplay = null
+        }
+    }
+
+    fun closeAfterAttachmentError(error: Exception) {
+        if (!superseded && running.get() && startupStage.get() != StartupStage.RECEIVER_POWER)
+            workspaceFailure = true
+        closeSafely(sessionFailureReason(error, control = false), error)
+    }
+
+    fun finishAttachment() {
+        closeSafely(if (superseded) SessionStopReason.REPLACED else SessionStopReason.VIDEO_END)
+        if (cleanupFailure.get() != null) workspaceFailure = true
+        try {
+            managedDisplay?.videoActive(false)
+            legacyDisplay?.videoActive(false)
+            videoProduction = "DETACHED"
+            runCatching { recordVideoPower() }
+        } catch (_: Exception) {
+            workspaceFailure = true
+        } finally {
+            managedTransportRetired = true
+            tryReleaseManagedDisplay(cameraMediaOwner.snapshot())
+        }
+    }
+
     fun requestScale(id: Long, value: Double, streamRequest: Boolean = false): ScaleState {
         if (!running.get()) return LiveScale.unavailable(id, value)
         val original = receiveUserControl()
@@ -943,6 +1157,8 @@ private class Session(
                 now.inputRevision == source.inputRevision && now.mode == source.mode)
         }
     }
+    fun stopReceipt(): SessionInputReceipt? =
+        if (resumable && !recognizeUserInput()) null else receiveUserControl()
     override fun consumeUserControl(): Boolean = running.get()
     fun consumeUserControl(original: SessionInputReceipt): Boolean = original.current()
     override fun receiverUsability(): SessionUsabilitySnapshot = receiverUsability.snapshot()
@@ -989,7 +1205,11 @@ private class Session(
         catch (_: java.util.concurrent.RejectedExecutionException) { preparingHidRegion.set(false) }
     }
     private fun beginStartup(): java.util.concurrent.ScheduledFuture<*> {
-        val deadline = timer.schedule({ closeSafely(SessionStopReason.STARTUP_DEADLINE) }, 8, TimeUnit.SECONDS)
+        val deadline = timer.schedule({
+            if (resumable && running.get() &&
+                startupStage.get() !in setOf(StartupStage.RECEIVER_POWER, StartupStage.VIDEO_STREAM)) workspaceFailure = true
+            closeSafely(SessionStopReason.STARTUP_DEADLINE)
+        }, 8, TimeUnit.SECONDS)
         prepareHidRegionAsync()
         return deadline
     }
@@ -1110,25 +1330,35 @@ private class Session(
             check(running.get())
             LocalServerSocket(socketName).also { localListener = it }
         }
-        val startup = beginStartup() // Deadline is armed before asynchronous native work can block.
         startupStage.set(StartupStage.RECEIVER_POWER)
+        val startup = beginStartup() // Deadline is armed before asynchronous native work can block.
+        try {
+            runStream(local, startup)
+        } finally {
+            startup.cancel(false)
+        }
+    }
+
+    private fun runStream(local: LocalServerSocket, startup: java.util.concurrent.ScheduledFuture<*>) {
         writeStreamWelcome(peer, output)
         val initialPower = Wire.readFrame(input)
         require(initialPower.channel == Wire.RECEIVER_POWER && initialPower.stamp == 0L)
         observeReceiverPower(ReceiverPower.from(initialPower.payload))
         if (managedDisplayFactory != null) startupStage.set(StartupStage.CREATE_MANAGED_DISPLAY)
-        val source = createManagedDisplay()
+        val source = managedDisplay ?: createManagedDisplay()
         if (source != null) inputControls.bindMotionTarget(ManagedProjectionInput(source))
-        val legacy = if (source == null) {
+        val legacy = if (source == null) legacyDisplay ?: run {
             startupStage.set(StartupStage.CREATE_LEGACY_DISPLAY)
             synchronized(managedDisplayGate) {
                 check(running.get() && !managedDisplayCloseRequested)
                 managedDisplayCreating = true
             }
             try {
-                LegacyProjectionDisplay.create(jar) { original ->
-                    synchronized(managedDisplayGate) { legacyDisplay = original }
-                }.also { scrcpyNewDisplayId = it.sourceDisplayId }
+                useCapture {
+                    LegacyProjectionDisplay.create(jar) { original ->
+                        synchronized(managedDisplayGate) { legacyDisplay = original }
+                    }.also { scrcpyNewDisplayId = it.sourceDisplayId }
+                }
             } finally {
                 synchronized(managedDisplayGate) { managedDisplayCreating = false }
                 tryReleaseManagedDisplay(cameraMediaOwner.snapshot())
@@ -1167,10 +1397,11 @@ private class Session(
             else cameraMediaOwner.startRegistration(PhoneCameraProfile(cameraProfile.streams,
                 android.companion.virtualcamera.LensFacing.BACK, cameraProfile.sensorOrientation, source.deviceId))
         }
-        if (source != null) {
+        if (source != null && !sourceLayoutPrepared) {
             // This display already exists. Give it real app content before waiting for
             // encoder metadata; an empty managed display may not produce the first frame.
-            source.prepareInitialLayout()
+            useCapture { source.prepareInitialLayout() }
+            sourceLayoutPrepared = true
         }
         inputThread = Thread(::readControls, "eyeprojector-control").apply { start() }
         startupStage.set(StartupStage.VIDEO_STREAM)
@@ -1180,7 +1411,7 @@ private class Session(
         try {
             while (running.get()) {
                 if (videoPower.takePause() || !videoPower.interactive) {
-                    source?.videoActive(false); legacy?.videoActive(false)
+                    produceVideo(false)
                     videoProduction = "PAUSED"
                     // An asleep peer legitimately has no initial video frame.
                     startup.cancel(false)
@@ -1189,10 +1420,11 @@ private class Session(
                 }
                 val powerEpoch = videoPower.epoch
                 producingVideoEpoch = powerEpoch
-                source?.videoActive(true); legacy?.videoActive(true)
+                produceVideo(true)
                 if (!launched && running.get()) {
                     launched = true
-                    launches.initialize(sourceId)
+                    launches.initialize(sourceId, openHome = !workspaceHomeRequested)
+                    workspaceHomeRequested = true
                 }
                 if (videoProduction != "ACTIVE") {
                     encoderEpochs.incrementAndGet(); videoProduction = "ACTIVE"
@@ -1200,7 +1432,7 @@ private class Session(
                 }
                 val currentVideo: () -> Boolean = { running.get() && videoPower.permits(powerEpoch) }
                 val record = if (source != null) {
-                    when (val next = source.readRecord(currentVideo)) {
+                    when (val next = useCapture { source.readRecord(currentVideo) }) {
                         null -> continue
                         is ManagedProjectionDisplay.Read.Layout -> {
                             val videoGeometry = geometry.get()
@@ -1214,7 +1446,7 @@ private class Session(
                         }
                         is ManagedProjectionDisplay.Read.Video -> next.record
                     }
-                } else legacy!!.readRecord(currentVideo) ?: continue
+                } else useCapture { legacy!!.readRecord(currentVideo) } ?: continue
                 if (!currentVideo()) continue
                 when (record) {
                     is ScrcpyRecord.Session -> {
@@ -1233,7 +1465,7 @@ private class Session(
                         if (send(Frame(Wire.VIDEO, record.stamp, record.data)) &&
                             !record.config && frames.incrementAndGet() == 1L) {
                             firstVideoFrameMs.set((System.nanoTime() - begin) / 1_000_000)
-                            firstFrame()
+                            firstFrame(this)
                         }
                     }
                 }
@@ -1243,9 +1475,20 @@ private class Session(
             failure = error
             throw error
         } finally {
-            if (failure == null) close(reason) else closeSafely(reason, failure)
+            if (failure == null) close(if (superseded) SessionStopReason.REPLACED else reason) else closeSafely(reason, failure)
             runCatching { recordVideoPower() }
         }
+    }
+
+    private fun produceVideo(active: Boolean) = useCapture {
+        managedDisplay?.videoActive(active)
+        legacyDisplay?.videoActive(active)
+    }
+
+    private inline fun <T> useCapture(operation: () -> T): T = try { operation() }
+    catch (error: Exception) {
+        workspaceFailure = true
+        throw error
     }
 
     /** Actual authenticated control consumer, shared by the reader and composition checks. */
@@ -1262,6 +1505,7 @@ private class Session(
     }
 
     private fun receiveControl(frame: Frame): Boolean {
+        if (!running.get()) return false
         val trace = inputTrace
         if (frame.channel in setOf(Wire.TAP,Wire.TOUCH,Wire.SCROLL,Wire.PASSIVE_SCROLL,Wire.NAVIGATE,
                 Wire.MODE_CYCLE,Wire.HEAD_POINTER)) {
@@ -1377,14 +1621,15 @@ private class Session(
                 Log.w("EyeProjectorTransport", "first_close reason=${request.reason} uptimeMs=${request.uptimeMs} lastWriteChannel=${request.lastChannel} writeAgeMs=$ageMs lastPingMonoNs=${request.lastPing} lastPongMonoNs=${request.lastPong} controlState=${request.controlState} streamState=${request.streamState} observation=${closeObservation(request)}")
             }
         }
+        running.set(false)
+        videoPower.retire()
         pongLane.retire()
         cameraMediaOwner.requestClose(CameraEndReason.PROJECTION_CLOSED)
-        retireManagedDisplay() // Admission closed first; actual VDM destruction is later/off-caller.
+        if (!resumable) endWorkspace()
+        retireCamera() // Actual VDM destruction, when requested, follows camera retirement.
         cameraRoles.retireAll(CameraEndReason.PROJECTION_CLOSED)
         retireNativeResources() // Terminal store precedes resource/deadline/stock cleanup; never joins setup.
         try { release.close {
-        running.set(false)
-        videoPower.retire()
         ordinaryWork.close()
         val stopStartedMs = (System.nanoTime() - begin) / 1_000_000
         val lastStartupStage = startupStage.get()
@@ -1410,7 +1655,11 @@ private class Session(
                     try {
                         try { phoneInput.sourceLost() }
                         finally { try { inputControls.close() } finally { panelPower.close() } }
-                    } finally { originalObservation?.close() }
+                    } finally {
+                        originalObservation?.close()
+                        heldInputRetired = true
+                        if (resumable) attachmentChanged()
+                    }
                 }
             }
 
@@ -1461,8 +1710,10 @@ private class Session(
         check(server?.isAlive != true) { "Owned stock child release incomplete" }
         launchRelease.getOrThrow()
         } } finally { inputTrace?.close() }
-        synchronized(managedDisplayGate) { managedTransportRetired = true }
-        tryReleaseManagedDisplay(cameraMediaOwner.snapshot())
+        if (!resumable) {
+            managedTransportRetired = true
+            tryReleaseManagedDisplay(cameraMediaOwner.snapshot())
+        }
     }
 }
 

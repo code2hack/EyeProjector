@@ -8,6 +8,7 @@ import java.io.Closeable
 import com.code2hack.eyeprojector.protocol.ScaleState
 import com.code2hack.eyeprojector.protocol.PhoneHidEdge
 import com.code2hack.eyeprojector.protocol.PhoneHidPhase
+import com.code2hack.eyeprojector.protocol.Tls
 import com.code2hack.eyeprojector.directhost.input.PhoneHidRoute
 import com.code2hack.eyeprojector.directhost.activation.snapshot.PhoneHidSnapshotSource
 import com.code2hack.eyeprojector.directhost.activation.snapshot.NativeSnapshotReadLane
@@ -32,7 +33,7 @@ import rikka.shizuku.Shizuku
 class HostBootstrap private constructor(private val context: Context) {
     enum class Setup { MISSING, UNAVAILABLE, UPDATE_REQUIRED, AUTHORIZATION_REQUIRED, SHELL_REQUIRED, AVAILABLE }
     data class Status(val setup: Setup, val backend: String, val detail: String? = null, val sessionEpoch: String = "", val rejectedEpoch: String? = null,
-        val projectionToken: String = "") {
+        val projectionToken: String = "", val workspaceToken: String = "") {
         val projectionContext: ProjectionContext get() = ProjectionContext(sessionEpoch, projectionToken)
     }
     private enum class Action { START, STOP }
@@ -557,6 +558,14 @@ class HostBootstrap private constructor(private val context: Context) {
         val service = remote
         if (service != null) {
             if (pending == Action.STOP || forget.awaitingTeardown()) { pending = Action.STOP; performPending(); return }
+            if (current.sessionEpoch.isNotEmpty() && current.backend in setOf("STARTING", "READY", "SESSION_STARTING", "STREAMING")) {
+                // Discovery writes this file atomically. Use the paired LAN route selected by
+                // discovery without rebuilding the backend or changing the workspace epoch.
+                runCatching {
+                    val host = Tls.settings(File(context.filesDir, "session")).getProperty("host")
+                    if (!host.isNullOrEmpty()) service.updateProjectionAddress(current.sessionEpoch, host)
+                }
+            }
             val source = contextPublisher.capture()
             runCatching { readStatus(service.status(), source) }.onFailure { remote = null; publish("UNKNOWN", "SERVICE_UNREACHABLE") }
         } else if (!connecting && setup() == Setup.AVAILABLE) {
@@ -593,16 +602,17 @@ class HostBootstrap private constructor(private val context: Context) {
             catch (error: Exception) { file.failWrite(output); throw error }
         }
         publish(observedBackend, data.optString("failure").takeIf { it.isNotBlank() && it != "null" } ?: localDetail,
-            epoch, projectionToken = token, source = source)
+            epoch, projectionToken = token, source = source, workspaceToken = data.optString("workspaceToken"))
     }
     private fun publish(backend: String, detail: String? = null, sessionEpoch: String = current.sessionEpoch, rejectedEpoch: String? = null,
-        projectionToken: String? = null, source: ActivationContextPublisher.Observation = contextPublisher.capture()) {
+        projectionToken: String? = null, source: ActivationContextPublisher.Observation = contextPublisher.capture(),
+        workspaceToken: String = current.workspaceToken.takeIf { current.sessionEpoch == sessionEpoch }.orEmpty()) {
         val token = if (backend in setOf("SESSION_STARTING", "STREAMING"))
             projectionToken ?: current.projectionToken.takeIf { current.sessionEpoch == sessionEpoch }.orEmpty() else ""
         val target = ProjectionContext(sessionEpoch,token)
         val candidate = backend in setOf("SESSION_STARTING", "STREAMING") && pending != Action.STOP && revokedBinder == null
         contextPublisher.stage(source,target,candidate) // Before package/Shizuku queries, no general observer.
-        val value = Status(setup(), backend, detail, sessionEpoch, rejectedEpoch, token)
+        val value = Status(setup(), backend, detail, sessionEpoch, rejectedEpoch, token, workspaceToken)
         val disposition = synchronized(contextPublisher.gate) {
             // Gate -> fastLock. No caller ever takes this gate while holding fastLock.
             if (!contextPublisher.commit(source,target,candidate && value.setup == Setup.AVAILABLE)) -1

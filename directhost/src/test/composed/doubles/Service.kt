@@ -8,6 +8,7 @@ interface IHostBootstrap {
  fun status(): String
  fun start(identity: ByteArray, password: ByteArray, legacy: ByteArray?, endpoint: ByteArray, paired: ByteArray?, sessionEpoch: String): String
  fun stop(): String
+ fun updateProjectionAddress(expectedOwnerEpoch: String, host: String) {}
  fun destroy()
  fun requestScale(requestId: Long, scale: Double, expectedOwnerEpoch: String, expectedProjectionToken: String): ByteArray
  fun scaleState(expectedOwnerEpoch: String, expectedProjectionToken: String): ByteArray

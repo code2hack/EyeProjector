@@ -127,14 +127,15 @@ object Wire {
     const val STREAM = 1
     const val STOP_HOST = 2
     const val CAMERA = 3
+    const val ATTACH_STREAM = 4
 
     fun writeRequest(output: DataOutputStream, operation: Int) {
-        require(operation == STREAM || operation == STOP_HOST || operation == CAMERA)
+        require(operation in STREAM..ATTACH_STREAM)
         output.writeInt(MAGIC); output.writeInt(VERSION); output.writeByte(operation); output.flush()
     }
     fun readRequest(input: DataInputStream): Int {
         require(input.readInt() == MAGIC && input.readInt() == VERSION)
-        return input.readUnsignedByte().also { require(it == STREAM || it == STOP_HOST || it == CAMERA) }
+        return input.readUnsignedByte().also { require(it in STREAM..ATTACH_STREAM) }
     }
     fun writeWelcome(output: DataOutputStream) {
         output.writeInt(MAGIC); output.writeInt(VERSION); output.writeUTF(SCRCPY_VERSION)
