@@ -889,17 +889,21 @@ private class Session(
     private var modeAppObserved=false
     private fun refreshModeApp() { modePackage=launches.currentModePackage();modeAppObserved=true }
 
+    private fun acceptsPresentation(incarnationId: String, incarnationSequence: Long, hasAttempt: Boolean,
+        attachmentAttempt: Long): Boolean {
+        if (!running.get()) return false
+        val request = attachmentRequest ?: return !hasAttempt
+        return attachmentWelcomed && hasAttempt && request.attempt == attachmentAttempt &&
+            request.incarnation.id == incarnationId && request.incarnation.sequence == incarnationSequence
+    }
+
     fun installModeOwner(owner: IPhoneModeOwner?) {
         modeOwner = owner
         owner?.onSession(context.ownerEpoch,context.projectionToken,object : IPhoneInputSession.Stub() {
             override fun active() = running.get()
             override fun acceptsPresentation(incarnationId: String, incarnationSequence: Long, hasAttempt: Boolean,
-                attachmentAttempt: Long): Boolean {
-                if (!running.get()) return false
-                val request = attachmentRequest ?: return !hasAttempt
-                return attachmentWelcomed && hasAttempt && request.attempt == attachmentAttempt &&
-                    request.incarnation.id == incarnationId && request.incarnation.sequence == incarnationSequence
-            }
+                attachmentAttempt: Long) =
+                this@Session.acceptsPresentation(incarnationId, incarnationSequence, hasAttempt, attachmentAttempt)
             override fun edge(routeId: Long, typedEdge: ByteArray, regionId: String, word: Long) {
                 phoneHidStampedEdge(routeId,PhoneHidEdge.from(typedEdge),regionId,word)
             }
