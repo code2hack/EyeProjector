@@ -11,8 +11,10 @@ class PanelPowerState
 class HostBootstrap(initialContext: ProjectionContext, initialPublishedContext: ProjectionContext = initialContext) {
     enum class Setup { MISSING, UNAVAILABLE, UPDATE_REQUIRED, AUTHORIZATION_REQUIRED, SHELL_REQUIRED, AVAILABLE }
     data class Status(val setup: Setup, val backend: String, val detail: String? = null,
-        val sessionEpoch: String = "", val rejectedEpoch: String? = null, val projectionToken: String = "") {
+        val sessionEpoch: String = "", val rejectedEpoch: String? = null, val projectionToken: String = "",
+        val workspaceToken: String = "") {
         val projectionContext get() = ProjectionContext(sessionEpoch, projectionToken)
+        internal fun retainsWorkspace(ownerEpoch: String) = ownerEpoch == sessionEpoch && workspaceToken.isNotEmpty()
     }
     data class Call(val kind: String, val expected: ProjectionContext, val packageName: String? = null,
         val value: Double? = null, val foregroundAtDispatch: String? = null, val complete: (Any?) -> Unit)
@@ -35,9 +37,10 @@ class HostBootstrap(initialContext: ProjectionContext, initialPublishedContext: 
     fun status() = current
     fun observe(observer: (Status) -> Unit) { observers.add(observer); observer(current) }
     fun removeObserver(observer: (Status) -> Unit) { observers.remove(observer) }
-    fun emit(context: ProjectionContext, backend: String = "STREAMING", updateActual: Boolean = true) {
+    fun emit(context: ProjectionContext, backend: String = "STREAMING", updateActual: Boolean = true, workspaceToken: String = "") {
         if (updateActual) actualContext = context
-        current = Status(Setup.AVAILABLE, backend, sessionEpoch = context.ownerEpoch, projectionToken = context.projectionToken)
+        current = Status(Setup.AVAILABLE, backend, sessionEpoch = context.ownerEpoch, projectionToken = context.projectionToken,
+            workspaceToken = workspaceToken)
         observers.toList().forEach { it(current) }
     }
     fun start(epoch: String) { starts++ }

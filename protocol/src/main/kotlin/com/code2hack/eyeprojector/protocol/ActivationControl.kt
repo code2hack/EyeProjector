@@ -11,6 +11,7 @@ data class PresentationReport(
     val activationId: String, val ownerEpoch: String, val wakeRevision: Long,
     val incarnation: ReceiverIncarnation, val revision: Long, val mode: ReceiverUsabilityMode,
     val detail: String = "",
+    val attachmentAttempt: Long? = null,
 ) { val presented: Boolean get() = mode != ReceiverUsabilityMode.NONE }
 enum class TriggerDisposition { MAPPED, CANCELED }
 data class TriggerReceipt(val triggerId: String, val activationId: String?, val disposition: TriggerDisposition)

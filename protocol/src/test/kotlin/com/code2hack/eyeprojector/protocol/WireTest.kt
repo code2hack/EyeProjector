@@ -101,6 +101,19 @@ class WireTest {
         assertEquals(16, Wire.VERSION)
     }
 
+    @Test fun attachmentUsesAnAdditiveOperationAndTheExistingWelcome() {
+        val request = StreamAttachmentRequest("owner", ReceiverIncarnation("receiver", 7), 3)
+        val stream = input {
+            Wire.writeRequest(this, Wire.ATTACH_STREAM)
+            request.write(this)
+            Wire.writeWelcome(this)
+        }
+        assertEquals(Wire.ATTACH_STREAM, Wire.readRequest(stream))
+        assertEquals(request, StreamAttachmentRequest.read(stream))
+        Wire.readWelcome(stream)
+        assertEquals(-1, stream.read())
+    }
+
     @Test fun incompatibleVersionsAndVideoCodecsAreRejected() {
         for (revision in listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 999)) {
             assertThrows(Exception::class.java) { Wire.readRequest(input {

@@ -161,9 +161,11 @@ internal class LegacyProjectionDisplay private constructor(private val loader: C
         }
         override fun touch(event: Touch): Boolean {
             val terminal = event.phase == Touch.Phase.UP || event.phase == Touch.Phase.CANCEL
+            if (event.phase == Touch.Phase.CANCEL && held == null) return true
             val point = (if (terminal) held?.takeIf { it.contactId == event.contactId }?.target else map(event.target))
                 ?: return false
             val mapped = event.copy(target = point)
+            if (event.phase == Touch.Phase.DOWN) held = mapped // Retain a possibly submitted original.
             write(Scrcpy.touch(mapped))
             held = if (terminal) null else mapped
             return true

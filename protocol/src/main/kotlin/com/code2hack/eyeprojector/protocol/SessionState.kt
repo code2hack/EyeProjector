@@ -14,4 +14,6 @@ data class AttemptReceipt(val id: String, val owner: String?, val disposition: A
 
 /** AVAILABLE means the authenticated host listener is ready; STREAMING requires a Receiver render. */
 data class SessionState(val epoch: String, val phase: SessionPhase, val detail: String = "", val receipt: AttemptReceipt? = null,
-    val activation: ActivationReply? = null)
+    val activation: ActivationReply? = null,
+    /** Learned from the authenticated control TLS profile, outside the serialized state. */
+    val supportsStreamAttachment: Boolean = false)

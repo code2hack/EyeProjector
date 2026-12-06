@@ -11,6 +11,8 @@ import javax.net.ssl.SSLSocket
 object SessionControl {
     private const val MAGIC = 0x45505331 // EPS1; separate from pairing and media framing.
     private const val VERSION = 3 // Typed attempt receipts; independent of media Wire7.
+    private const val ATTACHMENT = "eyeprojector-stream-attachment/2"
+    private const val ATTACHMENT_ADB = "eyeprojector-stream-attachment-adb/2" // Same ADB extension as setup /3.
     enum class Operation { STATUS, START, STOP, CONNECTING, RENDERED, FAILED }
     // startEpoch is the admission identity, allocated before STATUS; empty retains legacy owner operations.
     data class Request(val operation: Operation, val epoch: String = "", val startEpoch: String = "",
@@ -37,29 +39,32 @@ object SessionControl {
                 it.sslParameters = it.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
                 it.startHandshake()
                 Tls.requireTrustedPeer(it, directory)
-                val protocol = if (adb != null) socket.applicationProtocol else null
+                val protocol = socket.applicationProtocol
+                val attachment = supportsAttachment(protocol)
+                val pairing = protocol == ATTACHMENT_ADB || protocol == AdbSetup.ALPN
+                val directAdb = pairing || protocol == AdbSetup.SWITCH_ALPN
                 val input = DataInputStream(it.inputStream)
                 val output = DataOutputStream(it.outputStream)
-                writeRequest(output, request)
-                when (protocol) {
-                    AdbSetup.ALPN, AdbSetup.SWITCH_ALPN -> AdbSetup.writeReport(output,
-                        adb!!.report(peer.identityId, socket.localAddress), pairing = protocol == AdbSetup.ALPN)
-                    AdbSetup.SETTINGS_ALPN -> AdbSetup.writeReport(output, null)
+                writeRequest(output, request, attachment)
+                if (directAdb) {
+                    AdbSetup.writeReport(output, checkNotNull(adb).report(peer.identityId, socket.localAddress), pairing)
+                } else if (protocol == AdbSetup.SETTINGS_ALPN) {
+                    AdbSetup.writeReport(output, null)
                 }
                 val state = readState(input)
-                when (protocol) {
-                    AdbSetup.ALPN, AdbSetup.SWITCH_ALPN -> adb!!.requested(peer.identityId,
-                        AdbSetup.readRequest(input, pairing = protocol == AdbSetup.ALPN))
-                    AdbSetup.SETTINGS_ALPN -> AdbSetup.discardSettingsRequest(input)
+                if (directAdb) {
+                    checkNotNull(adb).requested(peer.identityId, AdbSetup.readRequest(input, pairing))
+                } else if (protocol == AdbSetup.SETTINGS_ALPN) {
+                    AdbSetup.discardSettingsRequest(input)
                 }
-                return state
+                return state.copy(supportsStreamAttachment = attachment)
             }
         }
     }
 
     fun serve(directory: File, raw: Socket, handle: (Request) -> SessionState) = serve(directory, raw, null, handle)
 
-    /** Old peers negotiate no ALPN and continue using the original control framing. */
+    /** Peers without a matching profile continue using the original control framing. */
     fun serve(directory: File, raw: Socket, adb: AdbSetup.Phone?, handle: (Request) -> SessionState) {
         val socket = Tls.context(directory).socketFactory.createSocket(raw, raw.inetAddress.hostAddress, raw.port, true) as SSLSocket
         socket.use {
@@ -68,34 +73,49 @@ object SessionControl {
             configure(it, adb != null)
             it.startHandshake()
             Tls.requireTrustedPeer(it, directory)
-            val protocol = if (adb != null) socket.applicationProtocol else null
+            val protocol = socket.applicationProtocol
             val input = DataInputStream(it.inputStream)
             val output = DataOutputStream(it.outputStream)
-            val request = readRequest(input)
+            val attachment = supportsAttachment(protocol)
+            val decoded = readRequest(input, attachment)
+            val request = if (attachment && decoded.presentation != null && decoded.presentation.attachmentAttempt == null)
+                decoded.copy(presentation = null) else decoded
             if (protocol == AdbSetup.SETTINGS_ALPN) AdbSetup.discardSettingsReport(input)
-            val pairing = protocol == AdbSetup.ALPN
-            val supportsSwitch = pairing || protocol == AdbSetup.SWITCH_ALPN
-            val report = if (supportsSwitch) AdbSetup.readReport(input, pairing) else null
+            val pairing = protocol == ATTACHMENT_ADB || protocol == AdbSetup.ALPN
+            val directAdb = pairing || protocol == AdbSetup.SWITCH_ALPN
+            val report = if (directAdb) AdbSetup.readReport(input, pairing) else null
             val state = handle(request)
             writeState(output, state)
-            if (supportsSwitch) {
+            if (directAdb) {
                 val certificate = socket.session.peerCertificates.first() as java.security.cert.X509Certificate
-                AdbSetup.writeRequest(output, adb!!.exchange(PeerStore.fingerprint(certificate), raw.inetAddress, report), pairing)
+                AdbSetup.writeRequest(output, checkNotNull(adb).exchange(PeerStore.fingerprint(certificate), raw.inetAddress, report), pairing)
             } else if (protocol == AdbSetup.SETTINGS_ALPN) {
                 AdbSetup.writeRequest(output, null)
             }
         }
     }
 
+    private fun supportsAttachment(protocol: String?) = protocol == ATTACHMENT || protocol == ATTACHMENT_ADB
+
     private fun configure(socket: SSLSocket, adb: Boolean) {
         socket.soTimeout = 4000; socket.tcpNoDelay = true
         socket.enabledProtocols = socket.supportedProtocols.filter { it in listOf("TLSv1.3", "TLSv1.2") }.toTypedArray()
-        if (adb) socket.sslParameters = socket.sslParameters.apply {
-            applicationProtocols = arrayOf(AdbSetup.ALPN, AdbSetup.SWITCH_ALPN, AdbSetup.SETTINGS_ALPN)
+        val withAdb = arrayOf(ATTACHMENT_ADB, ATTACHMENT, AdbSetup.ALPN, AdbSetup.SWITCH_ALPN, AdbSetup.SETTINGS_ALPN)
+        if (socket.useClientMode) {
+            // Setup /1 exchanges empty fields with v0.4.3 without invoking either ADB callback.
+            socket.sslParameters = socket.sslParameters.apply {
+                applicationProtocols = if (adb) withAdb else arrayOf(ATTACHMENT, AdbSetup.SETTINGS_ALPN)
+            }
+        } else {
+            val supported = if (adb) withAdb else arrayOf(ATTACHMENT)
+            socket.setHandshakeApplicationProtocolSelector { _, offered ->
+                // Empty selects ordinary session control when the older client only offers ADB.
+                supported.firstOrNull { it in offered }.orEmpty()
+            }
         }
     }
 
-    internal fun writeRequest(output: DataOutputStream, request: Request) {
+    internal fun writeRequest(output: DataOutputStream, request: Request, attachment: Boolean = false) {
         require(request.epoch.length <= 64 && request.startEpoch.length <= 64)
         output.writeInt(MAGIC); output.writeInt(VERSION)
         output.writeByte(request.operation.ordinal); output.writeUTF(request.epoch); output.writeUTF(request.startEpoch)
@@ -106,11 +126,12 @@ object SessionControl {
         output.optional(request.presentation) {
             id(it.activationId); id(it.ownerEpoch); writeLong(it.wakeRevision); incarnation(it.incarnation)
             writeLong(it.revision); writeByte(it.mode.ordinal); detail(it.detail)
+            if (attachment) optional(it.attachmentAttempt) { writeLong(it) }
         }
         output.flush()
     }
 
-    internal fun readRequest(input: DataInputStream): Request {
+    internal fun readRequest(input: DataInputStream, attachment: Boolean = false): Request {
         require(input.readInt() == MAGIC && input.readInt() == VERSION)
         val operation = Operation.entries[input.readUnsignedByte()]
         val epoch = input.readUTF().also { require(it.length <= 64) }
@@ -119,7 +140,11 @@ object SessionControl {
         val cancelTrigger = input.optional { CancelTrigger(id(), id()) }
         val cancelActivation = input.optional { CancelActivation(id()) }
         val incarnation = input.optional { incarnation() }
-        val presentation = input.optional { PresentationReport(id(), id(), readLong(), incarnation(), readLong(), ReceiverUsabilityMode.entries[readUnsignedByte()], detail()) }
+        val presentation = input.optional {
+            PresentationReport(id(), id(), readLong(), incarnation(), readLong(),
+                ReceiverUsabilityMode.entries[readUnsignedByte()], detail(),
+                if (attachment) optional { readLong() } else null)
+        }
         return Request(operation, epoch, startEpoch, intent, cancelTrigger, cancelActivation, incarnation, presentation)
     }
 

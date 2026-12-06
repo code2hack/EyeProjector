@@ -83,6 +83,23 @@ fun main() {
         check(home.statuses.last().startsWith("resource:2:"))
     }
 
+    scenario("retained Home taps capture the active attachment and old launch feedback cannot follow") { f ->
+        val workspace = ProjectionContext(f.context.ownerEpoch, "stable-workspace")
+        f.bootstrap.emit(f.context, workspaceToken = workspace.projectionToken)
+        val (_, home) = f.home(workspace)
+        home.onAppSelected!!(ChosenApp("glasses.first", "First"))
+        check(f.bootstrap.pending.single().expected == f.context)
+        val next = f.context.copy(projectionToken = "next-attachment")
+        f.bootstrap.emit(next, workspaceToken = workspace.projectionToken)
+        val oldFeedback = home.statuses.toList()
+        f.bootstrap.finishAll()
+        check(home.statuses == oldFeedback)
+        home.onAppSelected!!(ChosenApp("glasses.current", "Current"))
+        check(f.bootstrap.pending.single().expected == next)
+        f.bootstrap.finishAll()
+        check(home.statuses.last().startsWith("resource:2:"))
+    }
+
     scenario("dispatched A pinch drains before same-session B launch across real Phone seam") { f ->
         check(f.profiles.write("app.b", .75))
         val a = f.phone.launchAppForScale("app.a", f.context) {}

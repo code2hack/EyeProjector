@@ -20,6 +20,11 @@ internal class PairedSessionClient(
     private val deliver: (() -> Unit) -> Unit = { it() },
     private val feature: ReceiverActivationStore? = null,
 ) : Closeable {
+    companion object {
+        private const val POLL_INTERVAL_SECONDS = 1L
+        val POLL_INTERVAL_NS = TimeUnit.SECONDS.toNanos(POLL_INTERVAL_SECONDS)
+    }
+
     private val executor = Executors.newSingleThreadScheduledExecutor()
     private val closed = AtomicBoolean()
     private val lock = Any()
@@ -40,7 +45,14 @@ internal class PairedSessionClient(
     private data class FeatureCompletion(val trigger: String?, val activation: String?, val complete: () -> Unit)
     private val featureCompletions = mutableListOf<FeatureCompletion>()
 
-    fun start() { executor.scheduleWithFixedDelay(::poll, 0, 1, TimeUnit.SECONDS) }
+    fun start() { executor.scheduleWithFixedDelay(::poll, 0, POLL_INTERVAL_SECONDS, TimeUnit.SECONDS) }
+
+    fun mediaLost() {
+        synchronized(lock) {
+            commandGeneration++
+            runCatching { active?.close() }
+        }
+    }
 
     fun connect() {
         synchronized(lock) {
@@ -73,7 +85,7 @@ internal class PairedSessionClient(
             if (closed.get() || generation != commandGeneration) return
             (admission ?: Attempt().also { admission = it })
         }
-        val state = exchange(SessionControl.Request.observeAttempt(attempt.id)) ?: return
+        val state = exchange(SessionControl.Request.observeAttempt(attempt.id), generation = generation) ?: return
         val receipt = state.receipt
         synchronized(lock) {
             if (closed.get() || generation != commandGeneration || admission !== attempt) return
@@ -85,7 +97,7 @@ internal class PairedSessionClient(
             connectWanted = false
             attempt.baseline = state.epoch
         }
-        exchange(SessionControl.Request(SessionControl.Operation.START, state.epoch, attempt.id))
+        exchange(SessionControl.Request(SessionControl.Operation.START, state.epoch, attempt.id), generation = generation)
     }
 
     private fun reconcile() {
@@ -185,18 +197,18 @@ internal class PairedSessionClient(
                     (original.request.operation !in setOf(SessionControl.Operation.CONNECTING, SessionControl.Operation.RENDERED) ||
                         original.request.epoch !in failedOwners))
 
-    private fun exchange(request: SessionControl.Request, notify: Boolean = true, original: OwnerCommand? = null): SessionState? {
-        if (closed.get()) return null
+    private fun exchange(request: SessionControl.Request, notify: Boolean = true, original: OwnerCommand? = null,
+        generation: Long = original?.generation ?: synchronized(lock) { commandGeneration }): SessionState? {
+        if (closed.get() || synchronized(lock) { generation != commandGeneration }) return null
         val actualRequest = if (feature == null) request else request.copy(incarnation = feature.incarnation,
             intent = if (request.operation in setOf(SessionControl.Operation.STATUS, SessionControl.Operation.START) &&
                 request.cancelTrigger == null && request.cancelActivation == null) feature.intent() else null,
             presentation = feature.presentation)
-        val generation = original?.generation ?: synchronized(lock) { commandGeneration }
         val observation = controlObservation(request.operation)
         return try {
             val state = observedTransport(transport, actualRequest, { socket ->
                 synchronized(lock) {
-                    if (closed.get() || original != null && !commandCurrent(original)) {
+                    if (closed.get() || generation != commandGeneration || original != null && !commandCurrent(original)) {
                         socket.close(); error("Original Receiver command retired")
                     }
                     active = socket
@@ -219,11 +231,11 @@ internal class PairedSessionClient(
                     (!commandCurrent(original) ||
                         (feature == null || original.request.operation != SessionControl.Operation.STOP) && original.attempt !== admission)) false
                 else {
+                    feature?.accept(state.activation)
                     if (state.phase != SessionPhase.UNKNOWN) observedActiveEpoch = state.epoch.takeIf { state.phase.active }
                     true
                 }
             }
-            if (current) feature?.accept(state.activation)
             // A STOP reply describes reconciliation; it cannot grant attachment to any owner.
             if (current && (state.receipt?.disposition == AttemptDisposition.RETRYABLE || state.detail in setOf("SESSION_CONTROL_STATE_UNAVAILABLE", "ACTIVATION_STORAGE_PENDING")))
                 dispatch(generation, onUnavailable, observation, original)

@@ -362,11 +362,14 @@ class PhoneSessionController private constructor(context: Context) {
     private fun scheduleDrain() {
         if (drainQueued.compareAndSet(false, true)) featureLane.execute { drainQueued.set(false); drain() }
     }
-    private fun drain(control: SessionControl.Request? = null, receipt: RemoteControlReceipt? = null): SessionState? {
+    private fun drain(originalControl: SessionControl.Request? = null, receipt: RemoteControlReceipt? = null,
+        presentationSource: Long? = null): SessionState? {
         val revision = synchronized(fastLock) {
             turnProducerVersion = contextAuthority.version
             localRevision.get()
         }
+        val control = if (presentationSource != null && presentationSource != turnProducerVersion)
+            originalControl?.copy(presentation = null) else originalControl
         try {
             if (!::controller.isInitialized) {
                 val attempts = SessionAttemptStore(File(featureFiles, "session-attempts.properties"))
@@ -377,7 +380,9 @@ class PhoneSessionController private constructor(context: Context) {
                 val journal = ActivationStore(File(featureFiles, "activation.properties"))
                 activation = PhoneActivationEngine(controller, journal::read, journal::write,
                     { if (store.pairedPeer() == null) "PAIRING_REQUIRED" else bootstrap.status().setup.takeIf { it != HostBootstrap.Setup.AVAILABLE }?.name },
-                    { bootstrap.status().projectionContext }, contextRevision = { synchronized(fastLock) { contextAuthority.version } })
+                    { bootstrap.status().projectionContext }, contextRevision = { synchronized(fastLock) { contextAuthority.version } },
+                    retainsWorkspace = { bootstrap.status().retainsWorkspace(it) },
+                    admitsPresentation = bootstrap.modeOwner::acceptsPresentation)
                 synchronized(fastLock) {
                     // Capture only the journal owner observed BEFORE any feature effects. An initial
                     // offered ticket can be stopped before its alias is written; never bind it to a later H.
@@ -401,7 +406,7 @@ class PhoneSessionController private constructor(context: Context) {
             stopped.forEach { id ->
                 try { activation.cancel(id, initialOfferOrigin?.takeIf { it.first == id }?.second) } catch (error: Exception) { synchronized(pendingStops) { pendingStops.add(id) }; throw error }
             }
-            val consumed = control?.let { remoteControlConsumed(it, receipt) } == true
+            val consumed = control?.let { activation.remoteControlConsumed(it, receipt) } == true
             // Retire fast authority only for an accepted original, never a consumed control tail.
             control?.takeUnless { consumed }?.let { request ->
                 val cancelId = request.cancelActivation?.activationId?.let(activation::resolve)
@@ -419,7 +424,7 @@ class PhoneSessionController private constructor(context: Context) {
             }
             val reply = control?.let { request ->
                 if (consumed) activation.consumeRemoteControl(receipt?.request ?: request)
-                else activation.command(request)
+                else activation.command(request, presentationSource)
             }
             synchronized(fastLock) { pendingRequest.getAndSet(null) }?.let(::applyLocalRequest)
             pendingForget.getAndSet(null)?.let { done ->
@@ -643,22 +648,17 @@ class PhoneSessionController private constructor(context: Context) {
      * No HID edge is submitted; the receipt retains the original session. */
     private fun captureRemoteControl(request: SessionControl.Request): RemoteControlReceipt {
         val original = bootstrap.modeOwner.captureOriginal()
-        return RemoteControlReceipt(request, original::consumeUserControl)
-    }
-
-    /** Runs on the feature writer after its original state reconciliation, before command effects. */
-    private fun remoteControlConsumed(request: SessionControl.Request, receipt: RemoteControlReceipt?): Boolean {
-        return activation.consumedRemoteControl(request) ||
-            activation.requiresUserControl(request) && receipt?.admit() == false
+        return RemoteControlReceipt(request, original::consumeUserControl, original::inactiveOwner)
     }
 
     private fun command(request: SessionControl.Request): SessionState {
+        val presentationSource = request.presentation?.let { synchronized(fastLock) { contextAuthority.version } }
         val key = request.remoteControlKey()
         // Capture before putIfAbsent/FIFO waits. Duplicates retain the first request's receipt.
         val arrived = key?.let { captureRemoteControl(request) }
         val original = if (key != null && arrived != null) remoteControls.putIfAbsent(key, arrived) ?: arrived else null
         return featureLane.submit<SessionState> {
-            val result = drain(request, original) ?: state().copy(detail = "ACTIVATION_STORAGE_PENDING")
+            val result = drain(request, original, presentationSource) ?: state().copy(detail = "ACTIVATION_STORAGE_PENDING")
             if (key != null && original != null && ::activation.isInitialized && activation.remoteControlRecorded(request))
                 remoteControls.remove(key, original)
             result

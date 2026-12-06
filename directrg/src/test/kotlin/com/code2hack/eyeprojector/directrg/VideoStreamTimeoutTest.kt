@@ -4,6 +4,7 @@ import android.media.MediaCodec
 import android.view.Surface
 import com.code2hack.eyeprojector.protocol.Frame
 import com.code2hack.eyeprojector.protocol.Geometry
+import com.code2hack.eyeprojector.protocol.StreamAttachmentRequest
 import com.code2hack.eyeprojector.protocol.Wire
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -42,10 +43,10 @@ class VideoStreamTimeoutTest {
         write(DataOutputStream(it))
     }.toByteArray()
 
-    private class Peer : SSLSocket() {
+    internal class Peer(setupTimeoutMs: Int = SETUP_TIMEOUT_MS) : SSLSocket() {
         private val incoming = LinkedBlockingQueue<Int>()
         private val written = ByteArrayOutputStream()
-        @Volatile private var timeout = SETUP_TIMEOUT_MS
+        @Volatile private var timeout = setupTimeoutMs
         @Volatile private var ended = false
         val timeoutChanges = CopyOnWriteArrayList<Int>()
         val readTimeouts = CopyOnWriteArrayList<Int>()
@@ -73,6 +74,23 @@ class VideoStreamTimeoutTest {
         }
         fun offer(data: ByteArray) { data.forEach { incoming.add(it.toInt() and 0xff) } }
         fun request(): Int = Wire.readRequest(DataInputStream(written.toByteArray().inputStream()))
+        fun attachment(): StreamAttachmentRequest = attachmentInput().use(StreamAttachmentRequest::read)
+        fun frames(): List<Frame> = DataInputStream(written.toByteArray().inputStream()).use { input ->
+            when (Wire.readRequest(input)) {
+                Wire.ATTACH_STREAM -> StreamAttachmentRequest.read(input)
+                Wire.STREAM -> Unit
+                else -> error("Expected media request")
+            }
+            buildList {
+                while (input.available() > 0) {
+                    try { add(Wire.readFrame(input)) }
+                    catch (_: java.io.EOFException) { break }
+                }
+            }
+        }
+        private fun attachmentInput() = DataInputStream(written.toByteArray().inputStream()).also {
+            check(Wire.readRequest(it) == Wire.ATTACH_STREAM)
+        }
         override fun getInputStream(): InputStream = input
         override fun getOutputStream(): OutputStream = written
         override fun setSoTimeout(value: Int) { timeout = value; timeoutChanges.add(value) }

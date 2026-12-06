@@ -13,6 +13,12 @@ internal class PhoneHidOriginal(private val remote: IPhoneInputSession?, val con
     val discarded: Boolean get() = !current()
     fun consumeUserControl(): Boolean = current() &&
         (remote?.let { runCatching { it.active() && current() }.getOrDefault(false) } ?: !context.available)
+    fun inactiveOwner(): String? {
+        val source = remote ?: return null
+        if (!context.available || !current()) return null
+        return context.ownerEpoch.takeIf { runCatching { !source.active() && current() }.getOrDefault(false) }
+    }
+
     fun wake(directive: ActivationDirective) {
         if (current() && context.available && context.ownerEpoch == directive.ownerEpoch) {
             // STATUS remains the durable recovery path if this original Binder disappeared.

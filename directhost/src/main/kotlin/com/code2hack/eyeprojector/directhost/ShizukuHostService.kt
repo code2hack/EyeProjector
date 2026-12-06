@@ -44,6 +44,7 @@ class ShizukuHostService internal constructor(
             .put("sessionEpoch", route?.owner?.epoch ?: sessionEpoch)
             .put("panelPower", panelPowerJson(panel))
             .put("projectionToken", projection.projectionToken.takeIf { projection.ownerEpoch == route?.owner?.epoch }.orEmpty())
+            .put("workspaceToken", route?.target?.workspaceToken.orEmpty())
             .put("shellUid", Process.myUid()).put("pid", Process.myPid())
             .put("glassesMicrophone", microphoneStatus())
             .put("managedProjection", (route?.target ?: projectionBridge ?: lastProjectionBridge)?.managedProjectionStatus() ?: JSONObject())
@@ -114,9 +115,15 @@ class ShizukuHostService internal constructor(
         val managedDisplayFactory: (((String, Int?, Int?) -> Unit) -> ManagedProjectionDisplay)? =
             if (options.managed) ({ observe -> ManagedProjectionDisplay.create(observe, options.glassesCamera) }) else null
         return Bridge(session, jar, reportStatus = report, ownerEpoch = ownerEpoch,
-            managedDisplayFactory = managedDisplayFactory, glassesCamera = options.glassesCamera).also {
+            managedDisplayFactory = managedDisplayFactory, glassesCamera = options.glassesCamera,
+            followPairedAddress = files.pairedPeer != null).also {
                 it.installInputTraceConfiguration(PhoneInputTraceConfig.fromEndpoint(endpoint))
             }
+    }
+
+    override fun updateProjectionAddress(expectedOwnerEpoch: String, host: String) {
+        val route = panelRoutes.current() ?: return
+        if (route.owner.epoch == expectedOwnerEpoch) route.target.updateAddress(host)
     }
 
     @Synchronized override fun stop(): String {
@@ -138,7 +145,9 @@ class ShizukuHostService internal constructor(
             else if (kind == UserControls.STOP) route.target.stopFromUser()
             else route.target.consumeUserControl(if (expected.available) expected else route.target.projectionContext())
         if (!normal) return 1
-        if (kind == UserControls.STOP) stop() // The same original Bridge has already claimed its user Stop.
+        if (kind == UserControls.STOP) synchronized(this) {
+            if (sessionEpoch == route.owner.epoch) stop()
+        }
         return 0
     }
 

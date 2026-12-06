@@ -14,6 +14,8 @@ internal class PhoneActivationEngine(
     private val context: () -> ProjectionContext,
     private val newId: () -> String = { UUID.randomUUID().toString() },
     private val contextRevision: () -> Long = { 0L },
+    private val retainsWorkspace: (String) -> Boolean = { false },
+    private val admitsPresentation: (ProjectionContext, PresentationReport) -> Boolean = { _, _ -> true },
 ) {
     val local = PhoneActivationOwner<ProjectionContext>()
     @Volatile var journal = read(); private set
@@ -140,6 +142,23 @@ internal class PhoneActivationEngine(
         it in journal.consumedControls || it in pendingConsumedControls
     } == true
 
+    fun remoteControlConsumed(request: SessionControl.Request, receipt: RemoteControlReceipt?): Boolean =
+        consumedRemoteControl(request) ||
+            requiresUserControl(request) && receipt?.admit { ownsParkedCancellation(request, it) } == false
+
+    private fun ownsParkedCancellation(request: SessionControl.Request, owner: String): Boolean {
+        val trigger = request.cancelTrigger
+        val cancel = request.cancelActivation
+        val activation = when {
+            trigger != null -> journal.triggers[trigger.triggerId]?.activation
+            cancel != null -> resolve(cancel.activationId)
+            else -> null
+        } ?: return false
+        val current = journal.current ?: return false
+        return activation == current.id && current.ownerEpoch == owner && journal.attempts[owner]?.activation == activation &&
+            core.ownership().resourceOwner == owner && retainsWorkspace(owner)
+    }
+
     /** Classification uses the original trigger/activation, not whichever Hold is current. */
     fun requiresUserControl(request: SessionControl.Request): Boolean {
         if (consumedRemoteControl(request)) return false
@@ -196,7 +215,7 @@ internal class PhoneActivationEngine(
         return result.copy(activation = result.activation?.copy(cancelAcknowledged = request.cancelActivation?.activationId))
     }
 
-    fun command(request: SessionControl.Request): SessionState {
+    fun command(request: SessionControl.Request, presentationSource: Long? = null): SessionState {
         if (consumedRemoteControl(request)) return consumeRemoteControl(request)
         request.incarnation?.let { incoming ->
             val old = journal.incarnation
@@ -238,7 +257,8 @@ internal class PhoneActivationEngine(
             }
         }
         reconcilePresentationContext()
-        request.presentation?.let(::observePresentation)
+        if (presentationSource == null || presentationSource == lastContextRevision)
+            request.presentation?.let(::observePresentation)
         // Feature START is driven by the durable desired owner. Legacy attempt cleanup stays core-only.
         val coreRequest = if (incoming != null && request.operation == SessionControl.Operation.START)
             request.copy(operation = SessionControl.Operation.STATUS) else request
@@ -264,6 +284,13 @@ internal class PhoneActivationEngine(
         if (!c.desired || c.id in journal.canceled) return
         val actual = core.ownership()
         val contextNow = reconcilePresentationContext()
+        inputPresentation?.let {
+            if (!admitsPresentation(contextNow, it)) {
+                inputPresentation = null
+                presentation = null
+                localAttempt?.let(local::invalidatePresentation)
+            }
+        }
         if (c.attempt != null && actual.released) {
             localAttempt?.let { local.released(it) }; localAttempt = null
             save(journal.copy(current = c.copy(attempt = null, ownerEpoch = "")))
@@ -308,9 +335,11 @@ internal class PhoneActivationEngine(
         if (now != lastContext || changedSource) {
             lastContext = now; lastContextRevision = revision; presentation = null; inputPresentation = null
             localAttempt?.let(local::invalidatePresentation)
-            // A fresh source generation solicits new Receiver presentation for the SAME original D/H.
-            // This is a correlation change, never a release witness or a new backend/session owner.
-            if (changedSource) journal.current?.takeIf { it.desired && it.attempt != null }?.let { c ->
+            // Typed reattachment already publishes fresh Receiver presentation for this workspace.
+            // Only explicit wake demand should advance its wake revision.
+            if (changedSource) journal.current?.takeIf {
+                it.desired && it.attempt != null && !retainsWorkspace(it.ownerEpoch)
+            }?.let { c ->
                 save(journal.copy(current = c.copy(wakeRevision = c.wakeRevision + 1)))
                 demandPending = true
             }
@@ -322,7 +351,7 @@ internal class PhoneActivationEngine(
         val c = journal.current ?: return false
         return c.desired && c.id !in journal.canceled && report.incarnation == journal.incarnation &&
             report.revision > presentationRevision && report.activationId == c.id && report.ownerEpoch == c.ownerEpoch &&
-            report.wakeRevision <= c.wakeRevision
+            report.wakeRevision <= c.wakeRevision && admitsPresentation(context(), report)
     }
     private fun satisfies(goal: ActivationGoal, mode: ReceiverUsabilityMode) =
         mode == ReceiverUsabilityMode.PROJECTED || goal == ActivationGoal.USABLE && mode == ReceiverUsabilityMode.LOCAL_PANEL

@@ -30,6 +30,10 @@ class SessionControlTest {
                 TriggerReceipt("original-trigger", "whole-activation", TriggerDisposition.CANCELED), "whole-activation"))
         val reply = ByteArrayOutputStream().also { SessionControl.writeState(DataOutputStream(it), state) }
         assertEquals(state, SessionControl.readState(DataInputStream(reply.toByteArray().inputStream())))
+        val negotiated = ByteArrayOutputStream().also {
+            SessionControl.writeState(DataOutputStream(it), state.copy(supportsStreamAttachment = true))
+        }
+        assertArrayEquals(reply.toByteArray(), negotiated.toByteArray())
     }
 
     @Test fun typedGoalsAndPresentationModesRoundTripWithoutCollapsingLocalAndProjected() {
@@ -46,6 +50,22 @@ class SessionControlTest {
             val state = SessionState("A", SessionPhase.STREAMING, activation = ActivationReply(ActivationDirective("H", true, 4, "A", goal)))
             val bytes = ByteArrayOutputStream().also { SessionControl.writeState(DataOutputStream(it), state) }
             assertEquals(state, SessionControl.readState(DataInputStream(bytes.toByteArray().inputStream())))
+        }
+    }
+
+    @Test fun onlyNegotiatedPresentationCarriesAnAttachmentAttempt() {
+        val report = PresentationReport("activation", "owner", 4, ReceiverIncarnation("receiver", 2),
+            12, ReceiverUsabilityMode.NONE, "DISPLAY_DETACHED", attachmentAttempt = 7)
+        val request = SessionControl.Request(SessionControl.Operation.STATUS, presentation = report)
+        val legacy = request.copy(presentation = report.copy(attachmentAttempt = null))
+        fun encode(value: SessionControl.Request, negotiated: Boolean) = ByteArrayOutputStream().also {
+            SessionControl.writeRequest(DataOutputStream(it), value, negotiated)
+        }.toByteArray()
+        assertArrayEquals(encode(legacy, false), encode(request, false))
+        for (value in listOf(request, legacy)) {
+            val input = DataInputStream(encode(value, true).inputStream())
+            assertEquals(value, SessionControl.readRequest(input, attachment = true))
+            assertEquals(-1, input.read())
         }
     }
 
@@ -106,7 +126,7 @@ class SessionControlTest {
             try {
                 val reply = SessionControl.exchange(glasses.directory, glasses.pairedPeer()!!,
                     SessionControl.Request(SessionControl.Operation.START, "observed"))
-                assertEquals(SessionState("fresh", SessionPhase.STARTING), reply)
+                assertEquals(SessionState("fresh", SessionPhase.STARTING, supportsStreamAttachment = true), reply)
                 future.get(8, TimeUnit.SECONDS)
             } finally { executor.shutdownNow() }
         }
@@ -143,16 +163,117 @@ class SessionControlTest {
                 phone.remember(RememberedPeer(g, endpoint))
                 glasses.remember(RememberedPeer(p, endpoint))
                 val state = SessionState("", SessionPhase.INACTIVE)
-                for ((serverExtension, clientExtension) in listOf(host to receiver, null to receiver, host to null)) {
+                val control = SessionControl.Request(SessionControl.Operation.STATUS,
+                    presentation = PresentationReport("activation", "owner", 1, ReceiverIncarnation("receiver", 1),
+                        2, ReceiverUsabilityMode.PROJECTED, attachmentAttempt = 1))
+                for ((serverExtension, clientExtension) in listOf(host to receiver, null to receiver, host to null, null to null)) {
                     val result = executor.submit(Callable { server.accept().use { socket ->
-                        SessionControl.serve(phone.directory, socket, serverExtension) { state }
+                        SessionControl.serve(phone.directory, socket, serverExtension) { incoming ->
+                            assertEquals(control, incoming)
+                            state
+                        }
                     } })
-                    assertEquals(state, SessionControl.exchange(glasses.directory, glasses.pairedPeer()!!,
-                        SessionControl.Request(SessionControl.Operation.STATUS), clientExtension) {})
+                    assertEquals(state.copy(supportsStreamAttachment = true), SessionControl.exchange(glasses.directory, glasses.pairedPeer()!!,
+                        control, clientExtension) {})
                     result.get(8, TimeUnit.SECONDS)
                 }
                 assertEquals(listOf(report), phoneReports)
                 assertEquals(listOf(request), peerRequests)
+            }
+        } finally { executor.shutdownNow() }
+    }
+
+    @Test fun v043PhoneActivationAndAdbProfilesDoNotAdvertiseStreamAttachment() {
+        val phone = PeerStore(temporary.newFolder("phone-v043"))
+        val glasses = PeerStore(temporary.newFolder("glasses-new"))
+        val p = phone.ensureIdentity()
+        val g = glasses.ensureIdentity()
+        val state = SessionState("owner", SessionPhase.STREAMING,
+            activation = ActivationReply(ActivationDirective("activation", true, 1, "owner")))
+        val report = PresentationReport("activation", "owner", 1, ReceiverIncarnation("receiver", 1),
+            2, ReceiverUsabilityMode.PROJECTED, attachmentAttempt = 1)
+        val request = SessionControl.Request(SessionControl.Operation.STATUS, presentation = report)
+        val receiver = object : AdbSetup.Receiver {
+            override fun report(peer: String, localAddress: java.net.InetAddress): AdbSetup.Report? = null
+            override fun requested(peer: String, request: AdbSetup.Request?) { assertNull(request) }
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            ServerSocket(0).use { server ->
+                val endpoint = PeerEndpoint("127.0.0.1", server.localPort)
+                phone.remember(RememberedPeer(g, endpoint))
+                glasses.remember(RememberedPeer(p, endpoint))
+                for ((adb, expected) in listOf(receiver to AdbSetup.ALPN, null to AdbSetup.SETTINGS_ALPN)) {
+                    val result = executor.submit(Callable {
+                        server.accept().use { raw ->
+                            val socket = Tls.context(phone.directory).socketFactory
+                                .createSocket(raw, raw.inetAddress.hostAddress, raw.port, true) as javax.net.ssl.SSLSocket
+                            socket.use {
+                                it.useClientMode = false
+                                it.needClientAuth = true
+                                it.soTimeout = 4000
+                                // The installed v0.4.3 Phone offers these three profiles in this order.
+                                it.sslParameters = it.sslParameters.apply {
+                                    applicationProtocols = arrayOf(AdbSetup.ALPN, AdbSetup.SWITCH_ALPN, AdbSetup.SETTINGS_ALPN)
+                                }
+                                it.startHandshake()
+                                Tls.requireTrustedPeer(it, phone.directory)
+                                assertEquals(expected, it.applicationProtocol)
+                                val input = DataInputStream(it.inputStream)
+                                assertEquals(request.copy(presentation = report.copy(attachmentAttempt = null)),
+                                    SessionControl.readRequest(input))
+                                assertFalse(input.readBoolean())
+                                val output = DataOutputStream(it.outputStream)
+                                SessionControl.writeState(output, state)
+                                AdbSetup.writeRequest(output, null)
+                            }
+                        }
+                    })
+                    assertEquals(state, SessionControl.exchange(glasses.directory, glasses.pairedPeer()!!, request, adb) {})
+                    result.get(8, TimeUnit.SECONDS)
+                }
+            }
+        } finally { executor.shutdownNow() }
+    }
+
+    @Test fun matchedPhoneAdvertisesStreamAttachmentWhenAdbHasNoPendingData() {
+        val phone = PeerStore(temporary.newFolder("phone-idle-adb"))
+        val glasses = PeerStore(temporary.newFolder("glasses-idle-adb"))
+        val p = phone.ensureIdentity()
+        val g = glasses.ensureIdentity()
+        val status = SessionState("owner", SessionPhase.AVAILABLE)
+        val unbound = PresentationReport("activation", "owner", 1, ReceiverIncarnation("receiver", 1),
+            2, ReceiverUsabilityMode.PROJECTED)
+        val reports = AtomicInteger()
+        val requests = AtomicInteger()
+        val receiver = object : AdbSetup.Receiver {
+            override fun report(peer: String, localAddress: java.net.InetAddress): AdbSetup.Report? = null
+            override fun requested(peer: String, request: AdbSetup.Request?) {
+                assertNull(request)
+                requests.incrementAndGet()
+            }
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            ServerSocket(0).use { server ->
+                val endpoint = PeerEndpoint("127.0.0.1", server.localPort)
+                phone.remember(RememberedPeer(g, endpoint))
+                glasses.remember(RememberedPeer(p, endpoint))
+                val result = executor.submit(Callable {
+                    server.accept().use { raw ->
+                        SessionControl.serve(phone.directory, raw, AdbSetup.Phone { _, _, report ->
+                            assertNull(report)
+                            reports.incrementAndGet()
+                            null
+                        }) { incoming -> assertNull(incoming.presentation); status }
+                    }
+                })
+                assertEquals(status.copy(supportsStreamAttachment = true),
+                    SessionControl.exchange(glasses.directory, glasses.pairedPeer()!!,
+                        SessionControl.Request(SessionControl.Operation.STATUS, presentation = unbound), receiver) {})
+                result.get(8, TimeUnit.SECONDS)
+                assertEquals(1, reports.get())
+                assertEquals(1, requests.get())
             }
         } finally { executor.shutdownNow() }
     }

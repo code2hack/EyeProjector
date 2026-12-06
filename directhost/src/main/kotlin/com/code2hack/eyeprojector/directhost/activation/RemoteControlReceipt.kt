@@ -20,12 +20,22 @@ internal fun SessionControl.Request.remoteControlKey(): RemoteControlKey? {
     }
 }
 
-/** Captured before the feature FIFO. False is terminal; true is rechecked against the SAME
- * original Phone receipt if persistence needs a retry, never against a later Hold. */
-internal class RemoteControlReceipt(val request: SessionControl.Request, private val original: () -> Boolean) {
+/** Captured before the feature FIFO. A parked cancellation retry retains its original workspace. */
+internal class RemoteControlReceipt(val request: SessionControl.Request, private val original: () -> Boolean,
+    private val inactiveOwner: () -> String? = { null }) {
     private var consumed = false // Feature writer only.
-    fun admit(): Boolean {
+    private var parkedOwner: String? = null
+
+    fun admit(canCancelParkedOwner: (String) -> Boolean): Boolean {
         if (consumed) return false
-        return original().also { if (!it) consumed = true }
+        val captured = parkedOwner
+        if (captured == null && original()) return true
+        val owner = captured ?: inactiveOwner()
+        if (owner != null && canCancelParkedOwner(owner)) {
+            parkedOwner = owner
+            return true
+        }
+        consumed = true
+        return false
     }
 }
