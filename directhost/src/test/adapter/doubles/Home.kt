@@ -8,6 +8,8 @@ class ProjectedHomeView(context:Context){
     fun refresh(){}
 }
 class PhoneSessionController {
+    val bootstrap get() = host
+    fun userControl(expected: ProjectionContext) = host.userControl(expected)
     internal fun tryCommitActivationReady(ready: com.code2hack.eyeprojector.directhost.activation.ActivationReady<ProjectionContext>,
         permit: com.code2hack.eyeprojector.directhost.activation.LaunchCommitPermit): Boolean =
         error("Notification claim is outside this legacy adapter fixture; actual composition has a separate suite")

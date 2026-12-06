@@ -102,6 +102,20 @@ class ProjectedAppLaunchTest {
         assertEquals(1, adapter.closes)
     }
 
+    @Test fun attachingToTheRetainedDisplayKeepsItsForegroundTask() {
+        val adapter = Adapter().apply { foreground = "example.already-running" }
+        ProjectedAppLaunch("replacement", adapter) {}.use { launcher ->
+            launcher.initialize(47, openHome = false)
+            val retained = launcher.snapshot(observe = true)
+            assertEquals(47, retained.displayId)
+            assertEquals("example.already-running", retained.foregroundPackage)
+            assertTrue(adapter.calls.isEmpty())
+            launcher.home()
+            assertEquals(ProjectionLaunchCommands.HOME_PACKAGE, launcher.snapshot(observe = true).foregroundPackage)
+            assertEquals(listOf(47), adapter.calls.map { it.first })
+        }
+    }
+
     @Test fun stopCancelsQueuedRequestsAndLateResultCannotChangeClosedOrFreshGeneration() {
         val entered = CountDownLatch(1)
         val finish = CountDownLatch(1)

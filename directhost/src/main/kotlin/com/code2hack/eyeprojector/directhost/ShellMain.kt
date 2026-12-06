@@ -126,10 +126,17 @@ internal class Bridge(
     private val glassesCamera: Boolean = true,
     private val followPairedAddress: Boolean = false,
 ) : Closeable {
-    @Volatile private var modeOwner: IPhoneModeOwner? = null
+    private val modePublication = Any()
+    private var modeOwner: IPhoneModeOwner? = null
     fun installModeOwner(client: IPhoneModeOwner?) {
-        val original = synchronized(admission) { modeOwner = client; active.get() }
-        original?.installModeOwner(client)
+        synchronized(modePublication) {
+            modeOwner = client
+            active.get()?.takeIf(Session::recognizeUserInput)?.installModeOwner(client)
+        }
+    }
+
+    private fun publishModeSession(session: Session) = synchronized(modePublication) {
+        if (active.get() === session && session.recognizeUserInput()) session.installModeOwner(modeOwner)
     }
     private val cameraTasksPrepared = CameraTasks.prepare()
     private val running = AtomicBoolean(true)
@@ -149,12 +156,15 @@ internal class Bridge(
     private val workers = ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS, ArrayBlockingQueue(2))
     private val settings = Tls.settings(directory)
     @Volatile private var listener = listener
+    private val listenerFactory by lazy { Tls.context(directory).serverSocketFactory }
     @Volatile private var requestedHost = settings.getProperty("host")
     @Volatile private var boundHost = requestedHost
+    val workspaceToken: String = UUID.randomUUID().toString()
     private var inputTraceConfiguration: PhoneInputTraceConfig? = null
     fun installInputTraceConfiguration(config: PhoneInputTraceConfig?) { inputTraceConfiguration = config }
-    private fun createSession(socket: SSLSocket, input: DataInputStream, resumable: Boolean = false): Session =
-        Session(socket, input, directory, jar, timer, ownerEpoch, resumable, ::scheduleAttachment) { original ->
+    private fun createSession(socket: SSLSocket, input: DataInputStream, resumable: Boolean = false): Session {
+        val homeContext = if (resumable) ProjectionContext(ownerEpoch, workspaceToken) else null
+        return Session(socket, input, directory, jar, timer, ownerEpoch, homeContext, ::scheduleAttachment) { original ->
             synchronized(admission) {
                 if (running.get() && active.get() === original && original.recognizeUserInput()) status("STREAMING")
             }
@@ -162,6 +172,7 @@ internal class Bridge(
             it.installProjectionOptions(managedDisplayFactory, glassesCamera)
             it.installInputTraceConfiguration(inputTraceConfiguration)
         }
+    }
     private val refused = AtomicLong()
     private val unauthenticatedRefused = AtomicLong()
     private var boundPort = 0
@@ -200,7 +211,7 @@ internal class Bridge(
         val host = requestedHost
         if (host == boundHost) return
         val next = runCatching {
-            Tls.context(directory).serverSocketFactory.createServerSocket() as SSLServerSocket
+            listenerFactory.createServerSocket() as SSLServerSocket
         }.getOrNull() ?: return
         if (runCatching { bind(next, host, port) }.isFailure) {
             runCatching { next.close() }
@@ -217,7 +228,9 @@ internal class Bridge(
 
     fun run() {
         val port = settings.getProperty("port").toInt().also { require(it in 1024..65535) }
-        bind(listener, boundHost, port)
+        val host = requestedHost
+        bind(listener, host, port)
+        boundHost = host
         boundPort = listener.localPort
         // Session deadlines remain active; elapsed host lifetime alone does not stop this bootstrap.
         status("HOST_READY")
@@ -264,7 +277,8 @@ internal class Bridge(
                     val request = StreamAttachmentRequest.read(input)
                     val (obsolete, original) = synchronized(admission) {
                         val current = active.get()
-                        if (!running.get() || current?.resumable == false || !attachmentOrder.admit(request)) return
+                        if (!running.get() || !launchOperationsAccepted || current?.resumable == false ||
+                            !attachmentOrder.admit(request)) return
                         val previous = pendingAttachment
                         pendingAttachment = Attachment(socket, input)
                         transferred = true
@@ -277,10 +291,10 @@ internal class Bridge(
                 }
                 Wire.STREAM -> {
                     session = synchronized(admission) {
-                        if (!running.get() || active.get() != null || pendingAttachment != null) return
+                        if (!running.get() || !launchOperationsAccepted || active.get() != null || pendingAttachment != null) return
                         createSession(socket, input).also { active.set(it) }
                     }
-                    session.installModeOwner(modeOwner)
+                    publishModeSession(session)
                     status("SESSION_STARTING")
                     session.run()
                 }
@@ -310,7 +324,7 @@ internal class Bridge(
 
     private fun scheduleAttachment() = synchronized(admission) {
         val original = active.get()
-        if (!running.get() || attachmentScheduled || original?.resumable == false) return@synchronized
+        if (!running.get() || !launchOperationsAccepted || attachmentScheduled || original?.resumable == false) return@synchronized
         if (original?.attachmentCleanupFailed() != true &&
             (pendingAttachment == null || original?.readyForAttachment() == false)) return@synchronized
         attachmentScheduled = true
@@ -323,7 +337,7 @@ internal class Bridge(
         var terminal = false
         try {
             synchronized(admission) {
-                if (!running.get()) return
+                if (!running.get() || !launchOperationsAccepted) return
                 val original = active.get()
                 if (original?.attachmentCleanupFailed() == true) {
                     terminal = true
@@ -345,7 +359,7 @@ internal class Bridge(
             val current = session ?: return
             try {
                 synchronized(admission) { if (running.get() && current.recognizeUserInput()) status("SESSION_STARTING") }
-                current.installModeOwner(modeOwner)
+                publishModeSession(current)
                 current.run()
             } catch (error: Exception) {
                 current.closeAfterAttachmentError(error)
@@ -375,13 +389,11 @@ internal class Bridge(
     /** A user Stop is a control; internal/fatal close remains unconditional. */
     fun stopFromUser(): Boolean {
         val received = active.get()
-        val receipt = received?.takeIf { it.recognizeUserInput() }?.receiveUserControl()
-        if (receipt != null && received?.consumeUserControl(receipt) != true && received?.resumable != true) return false
+        val receipt = received?.stopReceipt()
+        if (receipt?.current() == false) return false
         val accepted = synchronized(admission) {
             if (!running.get()) return@synchronized false
-            val original = active.get()
-            if (original !== received) return@synchronized false
-            if (receipt != null && !original!!.consumeUserControl(receipt) && original.resumable.not()) return@synchronized false
+            if (active.get() !== received || receipt?.current() == false) return@synchronized false
             running.set(false) // Claim this original Host before another STREAM can be admitted.
             true
         }
@@ -490,10 +502,11 @@ private class Session(
     private val jar: File,
     private val timer: java.util.concurrent.ScheduledExecutorService,
     private val ownerEpoch: String,
-    val resumable: Boolean,
+    private val homeContext: ProjectionContext?,
     private val attachmentChanged: () -> Unit,
     private val firstFrame: (Session) -> Unit,
 ) : Closeable, CapturedProjection {
+    val resumable: Boolean get() = homeContext != null
     private val running = AtomicBoolean(true)
     private val release = OwnedRelease()
     private val resources = Any()
@@ -973,7 +986,8 @@ private class Session(
     private val lastPongNs = AtomicLong()
     private val lastWriteChannel = AtomicLong(-1)
     private val scid = SecureRandom().nextInt(Int.MAX_VALUE)
-    private val launches: ProjectedAppLaunch = ProjectedAppLaunch("$projectionToken:scrcpy-%08x".format(scid), PlatformProjectionLaunch(context = context), context) {
+    private val launches = ProjectedAppLaunch("$projectionToken:scrcpy-%08x".format(scid),
+        PlatformProjectionLaunch(context = homeContext ?: context), context) {
         phoneInput.invalidateForLaunch()
     }
     private fun phoneNavigation(action: Navigation, size: Geometry) {
@@ -1084,6 +1098,8 @@ private class Session(
         try {
             managedDisplay?.videoActive(false)
             legacyDisplay?.videoActive(false)
+            videoProduction = "DETACHED"
+            runCatching { recordVideoPower() }
         } catch (_: Exception) {
             workspaceFailure = true
         } finally {
@@ -1141,6 +1157,8 @@ private class Session(
                 now.inputRevision == source.inputRevision && now.mode == source.mode)
         }
     }
+    fun stopReceipt(): SessionInputReceipt? =
+        if (resumable && !recognizeUserInput()) null else receiveUserControl()
     override fun consumeUserControl(): Boolean = running.get()
     fun consumeUserControl(original: SessionInputReceipt): Boolean = original.current()
     override fun receiverUsability(): SessionUsabilitySnapshot = receiverUsability.snapshot()

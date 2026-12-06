@@ -33,12 +33,20 @@ class ProjectedHomeActivity : Activity() {
         homeContext = expected
         home.onAppSelected = selected@{ app ->
             if (homeContext != expected || launchFeedbackIntent != boundFeedbackIntent) return@selected
-            if (!sessions.userControl(expected)) return@selected
+            // The retained Home task keeps its workspace intent. Each new tap captures the
+            // current media attachment so an already queued launch cannot move to its successor.
+            val status = sessions.bootstrap.status()
+            val current = status.projectionContext
+            val belongsToWorkspace = expected.ownerEpoch == current.ownerEpoch &&
+                expected.projectionToken == status.workspaceToken
+            if (!expected.available || !current.available || (expected != current && !belongsToWorkspace) ||
+                !sessions.userControl(current)) return@selected
             val feedbackIntent = ++launchFeedbackIntent
             boundFeedbackIntent = feedbackIntent
             if (homeContext == expected) home.showStatus(getString(R.string.projected_home_opening, app.label))
-            sessions.launchApp(app.packageName, expected) { result ->
-                if (homeContext == expected && launchFeedbackIntent == feedbackIntent) home.showStatus(launchFeedback(app, result))
+            sessions.launchApp(app.packageName, current) { result ->
+                if (homeContext == expected && launchFeedbackIntent == feedbackIntent &&
+                    sessions.bootstrap.status().projectionContext == current) home.showStatus(launchFeedback(app, result))
             }
         }
     }

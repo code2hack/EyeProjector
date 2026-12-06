@@ -14,5 +14,6 @@ class PeerEndpoint(val host:String="unused",val pairingPort:Int=1234)
 class RememberedPeer(val endpoint:PeerEndpoint=PeerEndpoint(),val tlsName:String="unused")
 object Tls {
     fun context(directory:File):javax.net.ssl.SSLContext = error("Widget TLS is an explicit unused boundary")
+    fun settings(directory: File) = java.util.Properties()
     fun requireTrustedPeer(socket:javax.net.ssl.SSLSocket,directory:File)=Unit
 }

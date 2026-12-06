@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.*
 import javax.net.ssl.SSLSocket
 
 /** Constructs the actual Session without running its Android stock-capture setup. */
-private class CameraBridgeOriginal(peers: PhoneCameraTestPeers, ownerEpoch: String) : AutoCloseable {
+private class CameraBridgeOriginal(peers: PhoneCameraTestPeers, ownerEpoch: String, resumable: Boolean = false) : AutoCloseable {
     private val type = Class.forName("com.code2hack.eyeprojector.directhost.Session")
     private val timer = Executors.newSingleThreadScheduledExecutor()
     private val client: SSLSocket
@@ -22,10 +22,16 @@ private class CameraBridgeOriginal(peers: PhoneCameraTestPeers, ownerEpoch: Stri
             client = Tls.connect(peers.receiver)
             val peer = server.get(3, TimeUnit.SECONDS)
             session = type.declaredConstructors.single().apply { isAccessible = true }.newInstance(
-                peer, DataInputStream(peer.inputStream), peers.phone, File(peers.phone, "unused.jar"), timer, ownerEpoch, {} as () -> Unit)
+                peer, DataInputStream(peer.inputStream), peers.phone, File(peers.phone, "unused.jar"), timer, ownerEpoch,
+                if (resumable) ProjectionContext(ownerEpoch, "workspace") else null, {} as () -> Unit, { _: Any -> })
         } finally { accepting.shutdownNow() }
     }
     fun field(name: String): Any? = type.getDeclaredField(name).apply { isAccessible = true }.get(session)
+    fun detach() {
+        type.getDeclaredMethod("close", SessionStopReason::class.java).apply { isAccessible = true }
+            .invoke(session, SessionStopReason.CONTROL_IO)
+        type.getDeclaredMethod("finishAttachment").apply { isAccessible = true }.invoke(session)
+    }
     override fun close() {
         type.getDeclaredMethod("close", SessionStopReason::class.java).apply { isAccessible = true }.invoke(session, SessionStopReason.OWNER_CLOSE)
         client.close(); timer.shutdownNow()
@@ -35,6 +41,39 @@ private class CameraBridgeOriginal(peers: PhoneCameraTestPeers, ownerEpoch: Stri
 
 /** Actual Bridge.serve/Session ownership; only stock Android display/process resources are modeled. */
 class CameraBridgeDispatchTest {
+    @Test fun attachedStopKeepsItsInputReceiptAndDetachedStopReleasesTheWorkspace() {
+        PhoneCameraTestPeers().use { peers -> CameraBridgeOriginal(peers, "bridge-owner", resumable = true).use { fixture ->
+            val statuses = CopyOnWriteArrayList<String>()
+            val bridge = Bridge(peers.phone, File(peers.phone, "unused.jar"), listener = peers.listener,
+                reportStatus = statuses::add, ownerEpoch = "bridge-owner")
+            @Suppress("UNCHECKED_CAST")
+            val active = bridge.javaClass.getDeclaredField("active").apply { isAccessible = true }.get(bridge) as AtomicReference<Any?>
+            val admission = bridge.javaClass.getDeclaredField("admission").apply { isAccessible = true }.get(bridge)
+            active.set(fixture.session)
+            val usability = fixture.field("receiverUsability") as SessionUsability
+            val initial = ReceiverUsability("bridge-owner", ReceiverIncarnation("receiver", 1), 1, 1, ReceiverUsabilityMode.PROJECTED)
+            assertTrue(usability.publish(initial))
+            val result = CompletableFuture<Boolean>()
+            val worker = Thread { result.complete(bridge.stopFromUser()) }
+            try {
+                synchronized(admission) {
+                    worker.start()
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                    while (worker.state != Thread.State.BLOCKED && !result.isDone && System.nanoTime() < deadline) Thread.yield()
+                    assertEquals(Thread.State.BLOCKED, worker.state)
+                    assertTrue(usability.publish(initial.copy(revision = 2, inputRevision = 2)))
+                }
+                assertFalse(result.get(2, TimeUnit.SECONDS))
+                assertTrue(bridge.recognizeUserInput())
+                assertFalse(statuses.contains("HOST_STOPPING"))
+                fixture.detach()
+                assertFalse(bridge.recognizeUserInput())
+                assertTrue(bridge.stopFromUser())
+                assertTrue(statuses.contains("HOST_STOPPED"))
+            } finally { bridge.close(); worker.join(2000) }
+        } }
+    }
+
     @Test fun noOriginalSessionRejectsCameraWithoutWaitingForHello() {
         PhoneCameraTestPeers().use { peers ->
             val timer = Executors.newSingleThreadScheduledExecutor()

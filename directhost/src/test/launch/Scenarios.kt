@@ -56,7 +56,8 @@ internal class Fixture(val ownerEpoch: String = "session-owner", val child: Chil
     val timer = Executors.newSingleThreadScheduledExecutor()
     val type = Class.forName("com.code2hack.eyeprojector.directhost.Session")
     val session = type.declaredConstructors.single().apply { isAccessible = true }.newInstance(
-        peer, DataInputStream(peer.inputStream), directory, File(directory,"unused.jar"), timer, ownerEpoch, {} as () -> Unit)
+        peer, DataInputStream(peer.inputStream), directory, File(directory,"unused.jar"), timer, ownerEpoch,
+        null, {} as () -> Unit, { _: Any -> })
     val control = LocalSocket()
     val video = LocalSocket()
     init { set("control",control); set("video",video); set("server",child) }
