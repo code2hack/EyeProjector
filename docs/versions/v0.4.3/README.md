@@ -4,7 +4,7 @@ The December 5 implementation extends the existing v0.4.3 display, camera and wi
 
 | Issue | Outcome |
 | --- | --- |
-| [#172](https://github.com/code2hack/EyeProjector/issues/172) | An opaque black Rokid control panel and one saved switch to reverse both axes of head movement. |
+| [#172](https://github.com/code2hack/EyeProjector/issues/172) | An opaque black Rokid control panel and one saved switch that reverses both axes of head movement and the direction of head-motion edge scrolling. |
 | [#173](https://github.com/code2hack/EyeProjector/issues/173) | Consistent Back and Home destinations for the projected grid and local panel. Back from the panel disconnects and returns to the Rokid launcher. |
 | [#174](https://github.com/code2hack/EyeProjector/issues/174) | The Rokid reports Android sleep and wake. The Phone pauses and resumes capture, encoding and video transmission while preserving the original workspace and wake path. |
 | [#178](https://github.com/code2hack/EyeProjector/issues/178) | Only the active Phone HID profile’s Lock/Wake gesture can wake sleeping glasses from a key press. Existing Lock assignments carry forward. |
