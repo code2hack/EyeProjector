@@ -136,6 +136,8 @@ class ProjectionSession(
     internal val observationStartedMonoNs: Long get() = started
     internal fun observationUsability(): ReceiverUsability? = sourceUsability
     internal val usesStreamAttachment get() = attachmentRequest != null
+    internal fun presentationAttachmentAttempt(demand: ReceiverDemand): Long? =
+        attachmentRequest?.takeIf { it.ownerEpoch == demand.ownerEpoch && it.incarnation == demand.incarnation }?.attempt
     internal fun transportActive(): Boolean = running.get()
     internal fun projectedVideoReady(): Boolean = sourcePower.interactive && videoReadiness.ready
     private val stats = JSONObject().put("state", "CONNECTING").put("audio", "system-bluetooth")

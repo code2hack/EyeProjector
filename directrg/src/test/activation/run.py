@@ -53,7 +53,8 @@ if a.retained:
              'PairedMediaRecoveryTest','VideoStreamTimeoutTest','VideoSilenceTest','SessionAttachmentTest',
              'VideoReadinessTest','ReadinessSessionTest','ReceiverPowerTest','CameraProjectionDispatchTest']
     files=[glass/(n+'.kt') for n in names]
-    files += [protocol/n for n in ['Wire.kt','StreamAttachmentRequest.kt','SessionControl.kt','SessionState.kt']]
+    files += [protocol/n for n in ['Wire.kt','StreamAttachmentRequest.kt','SessionControl.kt','SessionState.kt',
+                                   'ActivationControl.kt']]
     files += sorted((tests/'android').rglob('*.kt'))+sorted((tests/'org/json').glob('*.kt'))
     files += [root/'directrg/src/test/native-swipe-navigation/doubles/Content.kt']
     files += [tests/'com/code2hack/eyeprojector/directrg'/(n+'.kt') for n in classes if n!='ReceiverDisconnectTest']
@@ -65,7 +66,10 @@ if a.retained:
     support=out/'unchanged-helpers.jar'
     excluded=names+['ReceiverActivity','ReceiverSessionService','ControlOutcomeLog','ControlObservation','ControlOpen','PairedSessionClientKt',
                     'Wire','WireKt','Frame','Geometry','Scrcpy','ScrcpyRecord','StreamAttachmentRequest',
-                    'SessionControl','SessionState','SessionPhase','AttemptReceipt','AttemptDisposition']
+                    'SessionControl','SessionState','SessionPhase','AttemptReceipt','AttemptDisposition',
+                    'ActivationGoal','ActivationIntent','CancelTrigger','CancelActivation','ReceiverIncarnation',
+                    'PresentationReport','TriggerDisposition','TriggerReceipt','ActivationDirective','StreamWake',
+                    'ReceiverDemand','ActivationReply']
     with zipfile.ZipFile(a.helpers_jar) as source,zipfile.ZipFile(support,'w') as target:
         for name in source.namelist():
             base=name.rsplit('/',1)[-1].split('$',1)[0].removesuffix('.class')

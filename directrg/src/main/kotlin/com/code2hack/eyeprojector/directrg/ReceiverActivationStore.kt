@@ -83,10 +83,11 @@ internal class ReceiverActivationStore(private val file: File) {
         presentation = null
         return true
     }
-    @Synchronized fun report(original: ReceiverDemand, revision: Long, mode: ReceiverUsabilityMode, detail: String) {
+    @Synchronized fun report(original: ReceiverDemand, revision: Long, mode: ReceiverUsabilityMode, detail: String,
+        attachmentAttempt: Long? = null) {
         if (demand() != original || original.activationId in state.canceled) return
         presentation = PresentationReport(original.activationId, original.ownerEpoch, original.wakeRevision,
-            original.incarnation, revision, mode, detail)
+            original.incarnation, revision, mode, detail, attachmentAttempt = attachmentAttempt)
     }
     fun pendingTriggers() = state.triggers.values.filter { it.canceled && !it.acknowledged }
     fun intent(): ActivationIntent? = state.currentTrigger?.let { state.triggers[it] }?.takeIf { !it.canceled }?.let { ActivationIntent(it.scope.trigger) }
