@@ -10,8 +10,12 @@ handling, old-source retirement, pointer pinning and ordered numbered Settings m
 The same runner covers saved local settings, both-axis head reversal with unequal X/Y gains
 in every display rotation, no movement or old smoothing when switching direction, unchanged
 settings updates, sensor restart, edge scrolling, and the startup-posture matrix. Reversing
-head motion leaves an Anchor's displayed/input coordinate fixed. These are synthetic inputs,
-not measurements of physical head movement or saved Android SharedPreferences after process restart.
+head motion leaves an Anchor's displayed/input coordinate fixed. For edge scrolling, the runner
+executes the Activity's startup preference reads, settings callback and edge tick with the real
+settings controls and decodes `PASSIVE_SCROLL` payloads at the session's writer boundary.
+It compares both signs at each fixed edge, speed, toggle, independent enable and center aim.
+Ordinary scroll payloads keep their sign. The Android main queue, widgets and preference
+storage are modeled on the host. Physical movement and app restart persistence need the device.
 The caller scenarios cover binding before resume, binding after focus, and retained raw listener/view
 replacement. Local sockets and presentation are explicit host boundaries; no device helper is launched.
 
@@ -56,6 +60,8 @@ visible leaf controls and the pointer. Physical projected visibility still needs
 
 On the real pair, separately verify the labeled **Reverse head motion** control defaults Off,
 both yaw and pitch deltas reverse from the same starting point, toggling alone keeps position,
-and the choice survives panel reopen and app process restart. Repeat with unequal sensitivities,
-head scrolling enabled/disabled at both edges, a saved Anchor, Normal and Anchor Settings, and
-ordinary touch and Phone HID Tap/Scroll. Their direct input directions must keep their mapping.
+and the choice survives panel reopen and app process restart. At each visual edge, compare
+the two switch states at the same configured speed. The page should scroll in opposite
+directions at equal speed. Disable head-motion scrolling and verify that neither edge scrolls.
+Repeat pointer checks with unequal sensitivities, a saved Anchor, Normal and Anchor Settings.
+Verify ordinary touch and Phone HID Tap/Scroll keep their direct input mappings.

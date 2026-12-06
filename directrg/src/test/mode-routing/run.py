@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 p = argparse.ArgumentParser(description=__doc__)
@@ -19,10 +20,10 @@ host = root / 'directhost/src/main/kotlin/com/code2hack/eyeprojector/directhost'
 gl = root / 'directrg/src/main/kotlin/com/code2hack/eyeprojector/directrg'
 files = [protocol / (n + '.kt') for n in [
     'Wire','PhoneInput','Touch','ReceiverUsability','CameraFeed','ActivationControl',
-    'CoordinateAnchors','CoordinateMode']]
+    'CoordinateAnchors','CoordinateMode','ReceiverControlSource']]
 files += [gl / (n + '.kt') for n in [
     'NativeFunctionInput','FunctionGestureRecognizer','InputRetirement','PointerOverlay','HeadPointerModel','HeadOrientation',
-    'LocalInputSettings','EdgeScrollMotion']]
+    'LocalInputSettings','LocalInputSettingsPanel','EdgeScrollMotion','SessionPresentation']]
 files += sorted((root / 'directrg/src/test/mode-routing/doubles').glob('*.kt'))
 files += [root / 'directrg/src/test/mode-routing/CoordinateModeRenderingTest.kt']
 files += [root / 'directrg/src/test/mode-routing/PanelFixturePixelsTest.kt',
@@ -42,6 +43,14 @@ def cut(text,pattern,origin):
     cuts.append({'origin':str(origin.relative_to(root)),'text':block,
                  'sha256':hashlib.sha256(block.encode()).hexdigest()})
     return block
+def fragment(text, pattern, origin):
+    matches = re.findall(pattern, text, re.M | re.S)
+    if len(matches) != 1:
+        raise ValueError(f'Expected exactly one fragment {pattern!r}, got {len(matches)}')
+    content = matches[0]
+    cuts.append({'origin':str(origin.relative_to(root)), 'text':content,
+                 'sha256':hashlib.sha256(content.encode()).hexdigest()})
+    return content
 owner_blocks=[cut(owner_text,r'^    (?:internal )?fun '+name+r'\(',owner_path)
               for name in ['nativeInputs','attach','attachSurface','detach']]
 owner_blocks.append(cut(owner_text,r'^    override fun close\(',owner_path))
@@ -56,9 +65,26 @@ generated=out/'NativeStartupCallers.kt'
 generated.write_text(boundary.read_text().replace('// ACTUAL_OWNER_METHODS','\n'.join(owner_blocks))
     .replace('// ACTUAL_ACTIVITY_METHODS','\n'.join(activity_blocks)))
 files += [generated,root/'directrg/src/test/mode-routing/NativeStartupTest.kt']
+edge_boundary = root / 'directrg/src/test/mode-routing/HeadScrollBoundary.kt'
+scroll_session = gl / 'ProjectionSession.kt'
+edge_activity = [cut(activity_text, rf'^    private fun {name}\(', activity_path)
+                 for name in ['localControl', 'admitLocalControl', 'updateEdgeScroll', 'newEdgeTick', 'remoteScroll']]
+edge_activity += [usable, fragment(activity_text, r'^    private fun projectedInput\(\)[^\n]*', activity_path)]
+edge_startup = [fragment(activity_text, pattern, activity_path) for pattern in [
+    r'^        val preferences = getSharedPreferences[^\n]*\n        settings = LocalInputSettings[^\n]*',
+    r'^        val settingsPanel = LocalInputSettingsPanel(?:(?!^        localButtons.addAll).)*',
+    r'^        edgeMotion.enabled = settings.headScrollEnabled$',
+]]
+edge_session = fragment(scroll_session.read_text(), r'^    fun scroll\(scroll: Scroll[^\n]*\n        input\([^\n]*', scroll_session)
+generated_edge = out / 'HeadScrollCallers.kt'
+generated_edge.write_text(edge_boundary.read_text()
+    .replace('// ACTUAL_EDGE_CALLERS', '\n'.join(edge_activity))
+    .replace('// ACTUAL_ON_CREATE_INPUT', '\n'.join(edge_startup))
+    .replace('// ACTUAL_SESSION_SCROLL', edge_session))
+files += [generated_edge, root / 'directrg/src/test/mode-routing/HeadScrollActivityTest.kt']
 files += [gl/(name+'.kt') for name in ['NativePadShellContact','ReceiverContactInput','HeldInputOwner','HeldPointerDispatcher','PadGestureRecognizer']]
 provenance=[]
-for path in [owner_path,activity_path,boundary,parser]:
+for path in [owner_path,activity_path,boundary,parser,edge_boundary,scroll_session]:
     destination=out/'callers'/path.relative_to(root)
     destination.parent.mkdir(parents=True,exist_ok=True);destination.write_bytes(path.read_bytes())
     provenance.append({'path':str(path.relative_to(root)),'snapshot':str(destination.relative_to(out)),
@@ -97,10 +123,11 @@ commands = {
     'run': [java, '-Xmx256m', '-cp', str(jar) + os.pathsep + cp, 'org.junit.runner.JUnitCore',
             'com.code2hack.eyeprojector.directrg.CoordinateModeRenderingTest',
             'com.code2hack.eyeprojector.directrg.PanelFixturePixelsTest',
+            'com.code2hack.eyeprojector.directrg.HeadScrollActivityTest',
             'com.code2hack.eyeprojector.directrg.NativeStartupTest'] +
            ['com.code2hack.eyeprojector.directrg.' + n for n in pointer_tests],
 }
-result = {'scope': 'Actual native Function, raw adapter, held input, settings and overlay/model (direction, axes, startup posture, edge scrolling, Anchor) plus verbatim Owner/Activity startup/lifecycle methods. OS socket/acquisition, presentation and Canvas are host boundaries; no whole Activity/Session or Android/device/optical claim.',
+result = {'scope': 'Actual native Function, raw adapter, held input, settings and overlay/model plus verbatim Owner/Activity startup, lifecycle and scroll callers. Head edge tests decode the payload at the transport writer boundary. OS, Android main queue/widgets, preferences storage, sensor position, Canvas and transport are host boundaries; no Android/device claim.',
           'inputs': inputs, 'callerProvenance': provenance, 'cuts': cuts, 'runnerSha256': sha(Path(__file__)),
           'dependencies': [{'path': str(f), 'sha256': sha(f)} for f in jars],
           'commands': commands, 'compileExit': None, 'runExit': None}

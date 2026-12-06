@@ -1,5 +1,9 @@
 package android.os
-object SystemClock { fun uptimeMillis()=1000L;fun elapsedRealtimeNanos()=1_000_000_000L }
+object SystemClock {
+    var nowMs = 1000L
+    fun uptimeMillis() = nowMs
+    fun elapsedRealtimeNanos() = nowMs * 1_000_000
+}
 object Build { object VERSION { const val SDK_INT=35 } }
 class Looper { companion object { private val main=Looper();fun myLooper()=main;fun getMainLooper()=main } }
 interface IBinder

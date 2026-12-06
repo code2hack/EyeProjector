@@ -69,19 +69,20 @@ class PointerAxesTest {
         assertTrue(afterRestart.x < 240f); assertTrue(afterRestart.y < 320f)
     }
 
-    @Test fun reversedHeadScrollingUsesResultingEdgeAndKeepsIndependentEnableAndSpeed() {
+    @Test fun reversingBothPointerAndEdgeScrollKeepsScrollDirectionForTheSamePitch() {
         for (reversed in listOf(false, true)) for (pitch in listOf(-45.0, 45.0)) {
             val model = pointer(2.0, 2.0).apply { reverseHeadMotion(reversed, 1_000_000) }
             for (ms in 21L..1001L step 20) move(model, ms, 0.0, pitch)
             val point = model.position
             val bounds = PointerBounds(0f, 0f, 480f, 640f)
             val edge = EdgeScrollMotion()
-            val expected = (if (pitch < 0) 1 else -1) * (if (reversed) -1 else 1)
-            assertEquals(expected, edge.direction(point, bounds, model.expiresAtNs, 1_001_000_000))
-            assertEquals(0, edge.step(point, bounds, model.expiresAtNs, 1_001_000_000, 530))
-            assertEquals(expected * 26, edge.step(point, bounds, model.expiresAtNs, 1_051_000_000, 530))
+            val expectedScroll = if (pitch < 0) 1 else -1
+            val expectedEdge = if (reversed) -expectedScroll else expectedScroll
+            assertEquals(expectedEdge, edge.direction(point, bounds, model.expiresAtNs, 1_001_000_000))
+            assertEquals(0, edge.step(point, bounds, model.expiresAtNs, 1_001_000_000, 530, reversed))
+            assertEquals(expectedScroll * 26, edge.step(point, bounds, model.expiresAtNs, 1_051_000_000, 530, reversed))
             edge.enabled = false
-            assertEquals(0, edge.direction(point, bounds, model.expiresAtNs, 1_051_000_000))
+            assertEquals(0, edge.step(point, bounds, model.expiresAtNs, 1_101_000_000, 530, reversed))
         }
     }
 
@@ -203,6 +204,17 @@ class PointerAxesTest {
             assertEquals(0, motion.step(point, bounds, Long.MAX_VALUE, 5_001_000_000, 250))
             assertEquals(if (y < 0) -12 else 12, motion.step(point, bounds, Long.MAX_VALUE, 5_051_000_000, 250))
         }
+    }
+
+    @Test fun flippingAnActiveEdgeStartsANewIntervalWithoutPendingFraction() {
+        val bounds = PointerBounds(0f, 0f, 480f, 640f)
+        val point = PointerPosition(240f, 640f, true)
+        val motion = EdgeScrollMotion()
+        assertEquals(0, motion.step(point, bounds, Long.MAX_VALUE, 1_000_000, 530))
+        assertEquals(26, motion.step(point, bounds, Long.MAX_VALUE, 51_000_000, 530))
+        assertEquals(0, motion.step(point, bounds, Long.MAX_VALUE, 101_000_000, 530, reversed = true))
+        assertEquals(-26, motion.step(point, bounds, Long.MAX_VALUE, 151_000_000, 530, reversed = true))
+        assertEquals(-27, motion.step(point, bounds, Long.MAX_VALUE, 201_000_000, 530, reversed = true))
     }
 
     @Test fun disablingHeadScrollPreservesPointerAndPadScroll() {
