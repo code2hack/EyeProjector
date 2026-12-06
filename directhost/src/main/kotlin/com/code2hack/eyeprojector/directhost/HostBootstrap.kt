@@ -8,6 +8,7 @@ import java.io.Closeable
 import com.code2hack.eyeprojector.protocol.ScaleState
 import com.code2hack.eyeprojector.protocol.PhoneHidEdge
 import com.code2hack.eyeprojector.protocol.PhoneHidPhase
+import com.code2hack.eyeprojector.protocol.Tls
 import com.code2hack.eyeprojector.directhost.input.PhoneHidRoute
 import com.code2hack.eyeprojector.directhost.activation.snapshot.PhoneHidSnapshotSource
 import com.code2hack.eyeprojector.directhost.activation.snapshot.NativeSnapshotReadLane
@@ -557,6 +558,14 @@ class HostBootstrap private constructor(private val context: Context) {
         val service = remote
         if (service != null) {
             if (pending == Action.STOP || forget.awaitingTeardown()) { pending = Action.STOP; performPending(); return }
+            if (current.sessionEpoch.isNotEmpty() && current.backend in setOf("STARTING", "READY", "SESSION_STARTING", "STREAMING")) {
+                // Discovery writes this file atomically. Use the paired LAN route selected by
+                // discovery without rebuilding the backend or changing the workspace epoch.
+                runCatching {
+                    val host = Tls.settings(File(context.filesDir, "session")).getProperty("host")
+                    if (!host.isNullOrEmpty()) service.updateProjectionAddress(current.sessionEpoch, host)
+                }
+            }
             val source = contextPublisher.capture()
             runCatching { readStatus(service.status(), source) }.onFailure { remote = null; publish("UNKNOWN", "SERVICE_UNREACHABLE") }
         } else if (!connecting && setup() == Setup.AVAILABLE) {

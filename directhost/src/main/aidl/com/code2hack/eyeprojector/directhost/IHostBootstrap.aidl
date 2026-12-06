@@ -19,5 +19,6 @@ interface IHostBootstrap {
     oneway void phoneHidStampedEdge(long routeId, in byte[] typedEdge, String expectedOwnerEpoch, String expectedProjectionToken, String regionId, long word) = 11;
     void setModeOwner(@nullable IPhoneModeOwner owner) = 13;
     int userControl(int kind, String expectedOwnerEpoch, String expectedProjectionToken) = 14;
+    oneway void updateProjectionAddress(String expectedOwnerEpoch, String host) = 15;
     void destroy() = 16777114;
 }

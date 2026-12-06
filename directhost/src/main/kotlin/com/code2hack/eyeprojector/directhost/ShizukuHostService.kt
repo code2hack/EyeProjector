@@ -114,9 +114,15 @@ class ShizukuHostService internal constructor(
         val managedDisplayFactory: (((String, Int?, Int?) -> Unit) -> ManagedProjectionDisplay)? =
             if (options.managed) ({ observe -> ManagedProjectionDisplay.create(observe, options.glassesCamera) }) else null
         return Bridge(session, jar, reportStatus = report, ownerEpoch = ownerEpoch,
-            managedDisplayFactory = managedDisplayFactory, glassesCamera = options.glassesCamera).also {
+            managedDisplayFactory = managedDisplayFactory, glassesCamera = options.glassesCamera,
+            followPairedAddress = files.pairedPeer != null).also {
                 it.installInputTraceConfiguration(PhoneInputTraceConfig.fromEndpoint(endpoint))
             }
+    }
+
+    override fun updateProjectionAddress(expectedOwnerEpoch: String, host: String) {
+        val route = panelRoutes.current() ?: return
+        if (route.owner.epoch == expectedOwnerEpoch) route.target.updateAddress(host)
     }
 
     @Synchronized override fun stop(): String {
