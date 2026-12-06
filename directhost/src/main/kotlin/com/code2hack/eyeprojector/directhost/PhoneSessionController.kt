@@ -406,7 +406,7 @@ class PhoneSessionController private constructor(context: Context) {
             stopped.forEach { id ->
                 try { activation.cancel(id, initialOfferOrigin?.takeIf { it.first == id }?.second) } catch (error: Exception) { synchronized(pendingStops) { pendingStops.add(id) }; throw error }
             }
-            val consumed = control?.let { remoteControlConsumed(it, receipt) } == true
+            val consumed = control?.let { activation.remoteControlConsumed(it, receipt) } == true
             // Retire fast authority only for an accepted original, never a consumed control tail.
             control?.takeUnless { consumed }?.let { request ->
                 val cancelId = request.cancelActivation?.activationId?.let(activation::resolve)
@@ -648,13 +648,7 @@ class PhoneSessionController private constructor(context: Context) {
      * No HID edge is submitted; the receipt retains the original session. */
     private fun captureRemoteControl(request: SessionControl.Request): RemoteControlReceipt {
         val original = bootstrap.modeOwner.captureOriginal()
-        return RemoteControlReceipt(request, original::consumeUserControl)
-    }
-
-    /** Runs on the feature writer after its original state reconciliation, before command effects. */
-    private fun remoteControlConsumed(request: SessionControl.Request, receipt: RemoteControlReceipt?): Boolean {
-        return activation.consumedRemoteControl(request) ||
-            activation.requiresUserControl(request) && receipt?.admit() == false
+        return RemoteControlReceipt(request, original::consumeUserControl, original::inactiveOwner)
     }
 
     private fun command(request: SessionControl.Request): SessionState {

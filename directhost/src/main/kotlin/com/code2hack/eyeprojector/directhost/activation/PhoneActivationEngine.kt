@@ -142,6 +142,23 @@ internal class PhoneActivationEngine(
         it in journal.consumedControls || it in pendingConsumedControls
     } == true
 
+    fun remoteControlConsumed(request: SessionControl.Request, receipt: RemoteControlReceipt?): Boolean =
+        consumedRemoteControl(request) ||
+            requiresUserControl(request) && receipt?.admit { ownsParkedCancellation(request, it) } == false
+
+    private fun ownsParkedCancellation(request: SessionControl.Request, owner: String): Boolean {
+        val trigger = request.cancelTrigger
+        val cancel = request.cancelActivation
+        val activation = when {
+            trigger != null -> journal.triggers[trigger.triggerId]?.activation
+            cancel != null -> resolve(cancel.activationId)
+            else -> null
+        } ?: return false
+        val current = journal.current ?: return false
+        return activation == current.id && current.ownerEpoch == owner && journal.attempts[owner]?.activation == activation &&
+            core.ownership().resourceOwner == owner && retainsWorkspace(owner)
+    }
+
     /** Classification uses the original trigger/activation, not whichever Hold is current. */
     fun requiresUserControl(request: SessionControl.Request): Boolean {
         if (consumedRemoteControl(request)) return false
