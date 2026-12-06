@@ -47,6 +47,33 @@ class PhoneTouchDispatcherTest {
         host.touch(event(Touch.Phase.DOWN, id = 2000)); host.scroll(Scroll(Tap(5, 6, geometry), 160))
         assertEquals(3, writes[writes.size - 2][1].toInt()); assertEquals(3, writes.last()[0].toInt())
     }
+
+    @Test fun failedCancelKeepsTheOriginalTargetUntilAnAcceptedTerminal() {
+        var terminalAccepted = false
+        val effects = mutableListOf<Touch>()
+        val host = PhoneTouchDispatcher { error("Expected the captured motion target") }
+        host.bindMotionTarget(object : PhoneTouchDispatcher.MotionTarget {
+            override fun geometry(next: Geometry) {}
+            override fun touch(event: Touch): Boolean {
+                if (event.phase == Touch.Phase.CANCEL && !terminalAccepted) return false
+                effects.add(event)
+                return true
+            }
+            override fun tap(event: Tap) = error("Expected cancellation to take precedence")
+            override fun scroll(event: Scroll) = error("No scroll expected")
+        })
+        host.geometry(geometry)
+        val original = event(Touch.Phase.DOWN)
+        assertTrue(host.touch(original))
+        assertFalse(host.cancel())
+        assertTrue(host.holding)
+        assertEquals(PhoneTouchDispatcher.Retirement.UNCONFIRMED, host.retireForAttachment())
+        assertFalse(host.touch(event(Touch.Phase.DOWN, id = 2)))
+        terminalAccepted = true
+        assertEquals(PhoneTouchDispatcher.Retirement.CANCELED, host.retireForAttachment())
+        assertEquals(PhoneTouchDispatcher.Retirement.NO_CONTACT, host.retireForAttachment())
+        assertEquals(listOf(original, original.copy(phase = Touch.Phase.CANCEL)), effects)
+    }
     @Test fun closeWaitsForStartedDownAndDoesNotOutputToLostResource() {
         val started = CountDownLatch(1); val release = CountDownLatch(1)
         val writes = Collections.synchronizedList(mutableListOf<Int>())

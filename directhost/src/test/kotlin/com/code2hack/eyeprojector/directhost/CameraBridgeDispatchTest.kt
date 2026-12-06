@@ -27,6 +27,12 @@ private class CameraBridgeOriginal(peers: PhoneCameraTestPeers, ownerEpoch: Stri
         } finally { accepting.shutdownNow() }
     }
     fun field(name: String): Any? = type.getDeclaredField(name).apply { isAccessible = true }.get(session)
+    fun setField(name: String, value: Any) = type.getDeclaredField(name).apply { isAccessible = true }.set(session, value)
+    val input get() = field("inputControls") as PhoneTouchDispatcher
+    fun retentionFailed() = type.getDeclaredMethod("terminalAttachment").apply { isAccessible = true }.invoke(session) as Boolean
+    fun readyToTransfer() = type.getDeclaredMethod("readyForAttachment").apply { isAccessible = true }.invoke(session) as Boolean
+    fun transferDisplay(to: CameraBridgeOriginal) =
+        type.getDeclaredMethod("transferDisplayTo", type).apply { isAccessible = true }.invoke(session, to.session)
     fun detach() {
         type.getDeclaredMethod("close", SessionStopReason::class.java).apply { isAccessible = true }
             .invoke(session, SessionStopReason.CONTROL_IO)
@@ -41,6 +47,92 @@ private class CameraBridgeOriginal(peers: PhoneCameraTestPeers, ownerEpoch: Stri
 
 /** Actual Bridge.serve/Session ownership; only stock Android display/process resources are modeled. */
 class CameraBridgeDispatchTest {
+    class CapturePosition(val x: Int, val y: Int, val width: Int, val height: Int)
+    class CaptureMapper { fun map(point: CapturePosition) = point }
+    private val size = Geometry(480, 640)
+    private fun contact(phase: Touch.Phase) = Touch(phase, 1, Tap(20, 40, size))
+
+    @Test fun managedHeldContactCancelsBeforeReplacementAndRejectsLateOriginalInput() {
+        verifyHeldContactReplacement(legacy = false)
+    }
+
+    @Test fun legacyHeldContactCancelsBeforeReplacementAndRejectsLateOriginalInput() {
+        verifyHeldContactReplacement(legacy = true)
+    }
+
+    private fun verifyHeldContactReplacement(legacy: Boolean) {
+        PhoneCameraTestPeers().use { peers ->
+            CameraBridgeOriginal(peers, "bridge-owner", resumable = true).use { original ->
+                val events = CopyOnWriteArrayList<String>()
+                val legacyDisplay = if (legacy) {
+                    val loader = object : ClassLoader() {
+                        override fun loadClass(name: String): Class<*> =
+                            if (name == "com.genymobile.scrcpy.model.Position") CapturePosition::class.java else super.loadClass(name)
+                    }
+                    val capture = LegacyProjectionDisplay::class.java.getDeclaredConstructor(ClassLoader::class.java)
+                        .apply { isAccessible = true }.newInstance(loader)
+                    LegacyProjectionDisplay::class.java.getDeclaredField("mapper").apply { isAccessible = true }
+                        .set(capture, CaptureMapper())
+                    LegacyProjectionDisplay::class.java.getDeclaredField("targetGeometry").apply { isAccessible = true }
+                        .set(capture, size)
+                    original.setField("legacyDisplay", capture)
+                    // This is the original stock child's normal EOF/exit observation.
+                    original.setField("server", object : Process() {
+                        override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+                        override fun getInputStream(): InputStream = ByteArrayInputStream(byteArrayOf())
+                        override fun getErrorStream(): InputStream = ByteArrayInputStream(byteArrayOf())
+                        override fun waitFor(): Int = 0
+                        override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = true
+                        override fun exitValue(): Int = 0
+                        override fun destroy() = error("Expected graceful EOF")
+                    })
+                    capture
+                } else null
+                val originalTarget = legacyDisplay?.input { events.add("old:" + it[1]) }
+                    ?: motionTarget { events.add("old:" + it.phase.action); true }
+                original.input.bindMotionTarget(originalTarget)
+                original.input.geometry(size)
+                assertTrue(original.input.touch(contact(Touch.Phase.DOWN)))
+                val lateTimer = Runnable { assertFalse(original.input.touch(contact(Touch.Phase.MOVE))) }
+                original.detach()
+                assertFalse(original.retentionFailed())
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                while (!original.readyToTransfer() && System.nanoTime() < deadline) Thread.yield()
+                assertTrue(original.readyToTransfer())
+                assertEquals(listOf("old:0", "old:3"), events)
+                CameraBridgeOriginal(peers, "bridge-owner", resumable = true).use { successor ->
+                    original.transferDisplay(successor)
+                    if (legacyDisplay != null) assertSame(legacyDisplay, successor.field("legacyDisplay"))
+                    successor.input.bindMotionTarget(motionTarget { events.add("new:" + it.phase.action); true })
+                    successor.input.geometry(size)
+                    assertTrue(successor.input.touch(contact(Touch.Phase.DOWN)))
+                    lateTimer.run()
+                    assertFalse(original.input.touch(contact(Touch.Phase.UP)))
+                    assertTrue(successor.input.touch(contact(Touch.Phase.UP)))
+                    assertEquals(listOf("old:0", "old:3", "new:0", "new:1"), events)
+                }
+            }
+        }
+    }
+
+    @Test fun rejectedOriginalTerminalMakesWorkspaceIneligibleForTransfer() {
+        PhoneCameraTestPeers().use { peers -> CameraBridgeOriginal(peers, "bridge-owner", resumable = true).use { original ->
+            original.input.bindMotionTarget(motionTarget { it.phase != Touch.Phase.CANCEL })
+            original.input.geometry(size)
+            assertTrue(original.input.touch(contact(Touch.Phase.DOWN)))
+            original.detach()
+            assertTrue(original.retentionFailed())
+            assertFalse(original.readyToTransfer())
+        } }
+    }
+
+    private fun motionTarget(touch: (Touch) -> Boolean) = object : PhoneTouchDispatcher.MotionTarget {
+        override fun geometry(next: Geometry) {}
+        override fun touch(event: Touch) = touch.invoke(event)
+        override fun tap(event: Tap) = error("No tap expected")
+        override fun scroll(event: Scroll) = error("No scroll expected")
+    }
+
     @Test fun attachedStopKeepsItsInputReceiptAndDetachedStopReleasesTheWorkspace() {
         PhoneCameraTestPeers().use { peers -> CameraBridgeOriginal(peers, "bridge-owner", resumable = true).use { fixture ->
             val statuses = CopyOnWriteArrayList<String>()
