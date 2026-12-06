@@ -17,6 +17,37 @@ import java.util.concurrent.LinkedBlockingQueue
 
 /** Real client executor/cancellation with modeled network admission; TLS is tested in protocol. */
 class PairedSessionClientTest {
+    @Test fun mediaLossFencesQueuedOwnerRepliesAndReobservesSameWorkspace() = controlLogs { logs ->
+        val delivery = LinkedBlockingQueue<() -> Unit>()
+        val reported = mutableListOf<SessionState>()
+        val entered = CountDownLatch(1)
+        val canceled = CountDownLatch(1)
+        val directory = java.nio.file.Files.createTempDirectory("paired-media-generation-").toFile()
+        val client = PairedSessionClient(directory, reported::add, {}, { request, opened ->
+            if (request.operation == SessionControl.Operation.RENDERED) {
+                opened(object : Socket() { override fun close() { canceled.countDown() } })
+                entered.countDown()
+                check(canceled.await(2, TimeUnit.SECONDS))
+            }
+            SessionState("same-workspace", SessionPhase.STREAMING,
+                receipt = AttemptReceipt(request.startEpoch, "same-workspace", AttemptDisposition.OBSERVED))
+        }, { delivery.put(it) }, ReceiverActivationStore(directory.resolve("feature")))
+        try {
+            client.command(SessionControl.Operation.STATUS, "")
+            val oldStatus = delivery.poll(2, TimeUnit.SECONDS) ?: error("Original status did not arrive")
+            client.command(SessionControl.Operation.RENDERED, "same-workspace")
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            client.mediaLost()
+            oldStatus()
+            assertTrue(reported.isEmpty())
+            client.command(SessionControl.Operation.STATUS, "")
+            val freshStatus = delivery.poll(2, TimeUnit.SECONDS) ?: error("Fresh status did not arrive")
+            freshStatus()
+            assertEquals(listOf("same-workspace"), reported.map { it.epoch })
+            assertTrue(logs.any { it.contains("op=RENDERED") && it.contains("eligibility=STALE") })
+        } finally { canceled.countDown(); closeObserved(client, logs); directory.deleteRecursively() }
+    }
+
     @Test fun periodicPollBeforeQueuedDirectStopDoesNotRetireItsOriginalSource() = controlLogs { logs ->
         val directory = java.nio.file.Files.createTempDirectory("direct-periodic-stop-").toFile()
         val feature = ReceiverActivationStore(directory.resolve("feature")); feature.startIncarnation()
