@@ -44,6 +44,9 @@ class PointerOverlay(context: Context, attrs: AttributeSet?=null) : View(context
     internal fun sensitivity(xGain: Double, yGain: Double) {
         model.sensitivity(xGain,yGain,SystemClock.elapsedRealtimeNanos());publish();requestFrame()
     }
+    internal fun reverseHeadMotion(enabled: Boolean) {
+        model.reverseHeadMotion(enabled,SystemClock.elapsedRealtimeNanos());publish();requestFrame()
+    }
     val sourceRegistered get() = source.registered
     val sourceDescription get() = source.description
     internal var acceptedSamples=0L

@@ -110,10 +110,11 @@ class ShizukuHostService internal constructor(
         attribution = JSONObject().put("apkSha256", sha256(apk)).put("apk", apk.path)
             .put("sessionDirectory", session.path).put("sessionOwnerUid", Process.myUid())
         val endpoint = java.util.Properties().apply { files.endpoint.inputStream().use { load(it) } }
+        val options = ProjectionStartOptions.fromEndpoint(endpoint)
         val managedDisplayFactory: (((String, Int?, Int?) -> Unit) -> ManagedProjectionDisplay)? =
-            if (endpoint.getProperty("camera.source") == "glasses") ({ observe -> ManagedProjectionDisplay.create(observe) }) else null
+            if (options.managed) ({ observe -> ManagedProjectionDisplay.create(observe, options.glassesCamera) }) else null
         return Bridge(session, jar, reportStatus = report, ownerEpoch = ownerEpoch,
-            managedDisplayFactory = managedDisplayFactory).also {
+            managedDisplayFactory = managedDisplayFactory, glassesCamera = options.glassesCamera).also {
                 it.installInputTraceConfiguration(PhoneInputTraceConfig.fromEndpoint(endpoint))
             }
     }

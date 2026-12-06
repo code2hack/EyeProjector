@@ -53,6 +53,8 @@ class HeadPointerModel(val settings: Settings = Settings()) {
         private set
     var sensitivityY = 2.0
         private set
+    var headMotionReversed = false
+        private set
     val position get() = PointerPosition((bounds.left+x*bounds.width).toFloat(),
         (bounds.top+y*bounds.height).toFloat(),running && fresh && bounds.width>0 && bounds.height>0)
     val settling get() = position.available && (abs(targetX-x)*bounds.width > .05 || abs(targetY-y)*bounds.height > .05)
@@ -92,7 +94,9 @@ class HeadPointerModel(val settings: Settings = Settings()) {
     }
 
     private fun aim(q: HeadOrientation) {
-        val (yawStep,pitchStep)=q.motion(rotation)
+        val (rawYawStep,rawPitchStep)=q.motion(rotation)
+        val direction=if (headMotionReversed) -1 else 1
+        val yawStep=rawYawStep*direction;val pitchStep=rawPitchStep*direction
         val nextYaw=yaw+yawStep;val nextPitch=pitch+pitchStep
         fun delta(next: Double, previous: Double) = (next-previous+540.0)%360.0-180.0
         fun axis(next: Double, previous: Double, quiet: Double, current: Double,
@@ -125,6 +129,14 @@ class HeadPointerModel(val settings: Settings = Settings()) {
         if (xGain!=sensitivityX) { targetX=x;quietYaw=yaw;frameTimeXNs=nowNs }
         if (yGain!=sensitivityY) { targetY=y;quietPitch=pitch;frameTimeYNs=nowNs }
         sensitivityX=xGain;sensitivityY=yGain
+    }
+
+    /** Reverse future head deltas, keeping the displayed point and discarding old filtered travel. */
+    fun reverseHeadMotion(enabled: Boolean, nowNs: Long) {
+        if (enabled==headMotionReversed) return
+        targetX=x;targetY=y;quietYaw=yaw;quietPitch=pitch
+        frameTimeXNs=nowNs;frameTimeYNs=nowNs
+        headMotionReversed=enabled
     }
 
     /** Advance on RG display frames, independent of the remote video cadence. */

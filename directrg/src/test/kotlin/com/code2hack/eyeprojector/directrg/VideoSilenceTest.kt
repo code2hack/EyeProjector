@@ -64,6 +64,9 @@ class VideoSilenceTest {
                 socket.soTimeout=150
                 assertThrows(java.net.SocketTimeoutException::class.java){input.readByte()}
                 socket.soTimeout=5000;Wire.writeWelcome(output)
+                val power = Wire.readFrame(input)
+                assertEquals(Wire.RECEIVER_POWER, power.channel)
+                assertTrue(ReceiverPower.from(power.payload).interactive)
                 val first=Wire.readFrame(input)
                 assertEquals(Wire.RECEIVER_USABILITY,first.channel)
                 assertEquals(ReceiverUsabilityMode.NONE,ReceiverUsability.from(first.payload).mode)
@@ -127,6 +130,7 @@ class VideoSilenceTest {
                                 }
                             }
                             Wire.NAVIGATE -> { Navigate.from(frame.payload); controls.countDown() }
+                            Wire.RECEIVER_POWER -> assertTrue(ReceiverPower.from(frame.payload).interactive)
                             else -> error("Unexpected control")
                         }
                     }

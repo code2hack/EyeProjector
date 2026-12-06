@@ -112,6 +112,145 @@ class SessionControlTest {
         }
     }
 
+    @Test fun adbSetupIsBidirectionalBeforeProjectionAndOptionalForOlderPeers() {
+        val phone = PeerStore(temporary.newFolder("phone-adb"))
+        val glasses = PeerStore(temporary.newFolder("rokid-adb"))
+        val p = phone.ensureIdentity()
+        val g = glasses.ensureIdentity()
+        val request = AdbSetup.Request(java.util.UUID.randomUUID(), true)
+        val report = AdbSetup.Report(request.id, java.net.InetAddress.getLoopbackAddress(), 38745,
+            AdbSetup.WirelessState.ENABLED, 39297, AdbSetup.PairingPage.REQUESTED)
+        val peerRequests = mutableListOf<AdbSetup.Request?>()
+        val phoneReports = mutableListOf<AdbSetup.Report?>()
+        val receiver = object : AdbSetup.Receiver {
+            override fun report(peer: String, localAddress: java.net.InetAddress): AdbSetup.Report {
+                assertEquals(phone.identityId(), peer)
+                assertTrue(localAddress.isLoopbackAddress)
+                return report
+            }
+            override fun requested(peer: String, request: AdbSetup.Request?) { peerRequests.add(request) }
+        }
+        val host = AdbSetup.Phone { peer, address, value ->
+            assertEquals(glasses.identityId(), peer)
+            assertTrue(address.isLoopbackAddress)
+            phoneReports.add(value)
+            request
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            ServerSocket(0).use { server ->
+                val endpoint = PeerEndpoint("127.0.0.1", server.localPort)
+                phone.remember(RememberedPeer(g, endpoint))
+                glasses.remember(RememberedPeer(p, endpoint))
+                val state = SessionState("", SessionPhase.INACTIVE)
+                for ((serverExtension, clientExtension) in listOf(host to receiver, null to receiver, host to null)) {
+                    val result = executor.submit(Callable { server.accept().use { socket ->
+                        SessionControl.serve(phone.directory, socket, serverExtension) { state }
+                    } })
+                    assertEquals(state, SessionControl.exchange(glasses.directory, glasses.pairedPeer()!!,
+                        SessionControl.Request(SessionControl.Operation.STATUS), clientExtension) {})
+                    result.get(8, TimeUnit.SECONDS)
+                }
+                assertEquals(listOf(report), phoneReports)
+                assertEquals(listOf(request), peerRequests)
+            }
+        } finally { executor.shutdownNow() }
+    }
+
+    @Test fun switchOnlyPeerGetsItsOriginalWireFormatWithoutPairingFields() {
+        val id = java.util.UUID.randomUUID()
+        val addr = java.net.InetAddress.getByName("127.0.0.1")
+        val report = AdbSetup.Report(id, addr, 43210, AdbSetup.WirelessState.ENABLED,
+            39876, AdbSetup.PairingPage.REQUESTED)
+        val stream = java.io.ByteArrayOutputStream()
+        DataOutputStream(stream).use {
+            AdbSetup.writeReport(it, report, pairing = false)
+            AdbSetup.writeRequest(it, AdbSetup.Request(id, true), pairing = false)
+        }
+        val original = java.io.ByteArrayOutputStream()
+        DataOutputStream(original).use {
+            it.writeBoolean(true); it.writeLong(id.mostSignificantBits); it.writeLong(id.leastSignificantBits)
+            it.writeByte(4); it.write(addr.address); it.writeShort(43210); it.writeByte(0)
+            it.writeBoolean(true); it.writeLong(id.mostSignificantBits); it.writeLong(id.leastSignificantBits)
+        }
+        assertArrayEquals(original.toByteArray(), stream.toByteArray())
+        DataInputStream(original.toByteArray().inputStream()).use {
+            assertEquals(report.copy(pairingPort = 0, pairingPage = AdbSetup.PairingPage.UNSUPPORTED),
+                AdbSetup.readReport(it, pairing = false))
+            assertEquals(AdbSetup.Request(id, false), AdbSetup.readRequest(it, pairing = false))
+            assertEquals(-1, it.read())
+        }
+    }
+
+    @Test fun oldSettingsPeersCompleteProjectionWithoutStartingAdbSetup() {
+        val phone = PeerStore(temporary.newFolder("phone-settings"))
+        val glasses = PeerStore(temporary.newFolder("glasses-settings"))
+        val p = phone.ensureIdentity()
+        val g = glasses.ensureIdentity()
+        val request = SessionControl.Request(SessionControl.Operation.STATUS)
+        val state = SessionState("active", SessionPhase.STREAMING)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            ServerSocket(0).use { server ->
+                val endpoint = PeerEndpoint("127.0.0.1", server.localPort)
+                phone.remember(RememberedPeer(g, endpoint))
+                glasses.remember(RememberedPeer(p, endpoint))
+                fun oldTls(raw: java.net.Socket, local: PeerStore, client: Boolean): javax.net.ssl.SSLSocket {
+                    val ssl = Tls.context(local.directory).socketFactory.createSocket(raw,
+                        local.pairedPeer()!!.tlsName, raw.port, true) as javax.net.ssl.SSLSocket
+                    ssl.useClientMode = client
+                    if (!client) ssl.needClientAuth = true
+                    ssl.soTimeout = 4000
+                    ssl.sslParameters = ssl.sslParameters.apply { applicationProtocols = arrayOf("eyeprojector-adb-setup/1") }
+                    ssl.startHandshake()
+                    Tls.requireTrustedPeer(ssl, local.directory)
+                    assertEquals("eyeprojector-adb-setup/1", ssl.applicationProtocol)
+                    return ssl
+                }
+
+                val newPhone = executor.submit(Callable {
+                    server.accept().use { raw ->
+                        SessionControl.serve(phone.directory, raw, AdbSetup.Phone { _, _, _ ->
+                            error("Legacy glasses cannot handle direct setup")
+                        }) { state }
+                    }
+                })
+                oldTls(java.net.Socket(endpoint.host, endpoint.pairingPort), glasses, true).use { ssl ->
+                    val output = DataOutputStream(ssl.outputStream)
+                    val input = DataInputStream(ssl.inputStream)
+                    SessionControl.writeRequest(output, request)
+                    // Version 1 report with an outstanding Settings session.
+                    output.writeBoolean(true)
+                    output.writeLong(1); output.writeLong(2)
+                    output.writeShort(31000); output.writeShort(32000); output.writeByte(2)
+                    output.flush()
+                    assertEquals(state, SessionControl.readState(input))
+                    assertFalse(input.readBoolean())
+                }
+                newPhone.get(8, TimeUnit.SECONDS)
+
+                val oldPhone = executor.submit(Callable {
+                    oldTls(server.accept(), phone, false).use { ssl ->
+                        val output = DataOutputStream(ssl.outputStream)
+                        val input = DataInputStream(ssl.inputStream)
+                        assertEquals(request, SessionControl.readRequest(input))
+                        assertFalse(input.readBoolean())
+                        SessionControl.writeState(output, state)
+                        output.writeBoolean(true)
+                        output.writeLong(1); output.writeLong(2); output.writeBoolean(true)
+                        output.flush()
+                    }
+                })
+                val newGlasses = object : AdbSetup.Receiver {
+                    override fun report(peer: String, localAddress: java.net.InetAddress) = error("Legacy setup")
+                    override fun requested(peer: String, request: AdbSetup.Request?) = error("Legacy setup")
+                }
+                assertEquals(state, SessionControl.exchange(glasses.directory, glasses.pairedPeer()!!, request, newGlasses) {})
+                oldPhone.get(8, TimeUnit.SECONDS)
+            }
+        } finally { executor.shutdownNow() }
+    }
+
     @Test fun unpairedIdentityNeverReachesSessionCommandHandler() {
         val phone = PeerStore(temporary.newFolder("phone"))
         val glasses = PeerStore(temporary.newFolder("glasses"))

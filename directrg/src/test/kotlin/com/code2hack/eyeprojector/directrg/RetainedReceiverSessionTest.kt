@@ -7,6 +7,8 @@ import com.code2hack.eyeprojector.protocol.*
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.DataInputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
@@ -52,15 +54,7 @@ class RetainedReceiverSessionTest {
         init {
             EGL14.failCurrent = false; EGL14.failSwap = false; EGL14.failQuery = false; EGL14.error = 0
             EGL14.swaps.clear()
-            MediaCodec.created = codec
-            val pts = LinkedBlockingQueue<Long>()
-            var renderedPts = 0L
-            codec.queuedInput = { value, flags -> if (flags == 0) pts.add(value) }
-            codec.output = { info -> pts.poll()?.let { renderedPts = it; info.presentationTimeUs = it; 0 } ?: -1 }
-            codec.releasedOutput = { render -> if (render) {
-                codec.configuredSurface!!.texture!!.frame(renderedPts)
-                codec.frameListener!!.onFrameRendered(codec, renderedPts, 0)
-            } }
+            installRenderingCodec(codec)
             owner = ReceiverSessionOwner(temporary.newFolder().resolve("session"), null,
                 { queue.add(it) }, {}, resources::add, { _, event -> background.add(event) },
                 { presented, failed -> try { RetainedVideoOutput(presented, failed).also { output = it } }
@@ -77,6 +71,17 @@ class RetainedReceiverSessionTest {
             owner.attach(view, first)
             observation(SessionState("retained-phone-owner", SessionPhase.AVAILABLE))
             assertNotNull("owner failed setup: ${owner.snapshot()}", owner.session)
+        }
+        fun installRenderingCodec(codec: MediaCodec) {
+            MediaCodec.created = codec
+            val pts = LinkedBlockingQueue<Long>()
+            var renderedPts = 0L
+            codec.queuedInput = { value, flags -> if (flags == 0) pts.add(value) }
+            codec.output = { info -> pts.poll()?.let { renderedPts = it; info.presentationTimeUs = it; 0 } ?: -1 }
+            codec.releasedOutput = { render -> if (render) {
+                codec.configuredSurface!!.texture!!.frame(renderedPts)
+                codec.frameListener!!.onFrameRendered(codec, renderedPts, 0)
+            } }
         }
         fun pumpUntil(message: String, condition: () -> Boolean) {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
@@ -101,6 +106,136 @@ class RetainedReceiverSessionTest {
     }
     private fun outputFrames(bytes: ByteArrayOutputStream)=DataInputStream(bytes.toByteArray().inputStream()).use { input ->
         buildList{while(input.available()>0)add(Wire.readFrame(input))}
+    }
+
+    private fun assertResumedPresentation(f: Fixture, original: ProjectionSession, fresh: MediaCodec, stamp: Long,
+        lateWindow: (() -> Unit)? = null) {
+        f.installRenderingCodec(fresh)
+        original.receive(Frame(Wire.GEOMETRY, stamp - 1, size.bytes()))
+        original.receive(Frame(Wire.VIDEO, Scrcpy.CONFIG, byteArrayOf(7)))
+        original.receive(Frame(Wire.VIDEO, Scrcpy.KEY_FRAME, byteArrayOf(8)))
+        assertNull("Buffered pre-wake geometry cannot allocate a decoder", fresh.configuredSurface)
+        assertFalse(original.projectedVideoReady())
+        original.receive(Frame(Wire.GEOMETRY, stamp, size.bytes()))
+        f.pump()
+        assertNotNull(fresh.configuredSurface)
+        original.receive(Frame(Wire.VIDEO, Scrcpy.CONFIG, byteArrayOf(9)))
+        f.pump()
+        assertEquals(ReceiverUsabilityMode.NONE, mode(original).mode)
+        assertFalse(original.tap(Tap(20, 30, size)))
+        if (lateWindow != null) fresh.releasedOutput = { show ->
+            if (show) fresh.frameListener!!.onFrameRendered(fresh, 10, 0)
+        }
+        original.receive(Frame(Wire.VIDEO, Scrcpy.KEY_FRAME or 10, byteArrayOf(10)))
+        if (lateWindow != null) {
+            f.pumpUntil("fresh decoder ready while its window draw is delayed") {
+                original.projectedVideoReady() && f.owner.snapshot().state == "DISPLAY_DETACHED"
+            }
+            lateWindow()
+            assertEquals(ReceiverUsabilityMode.NONE, mode(original).mode)
+            assertFalse(original.tap(Tap(20, 30, size)))
+            fresh.configuredSurface!!.texture!!.frame(10)
+        }
+        f.pumpUntil("fresh same-size decoder and window both present") {
+            mode(original).mode == ReceiverUsabilityMode.PROJECTED
+        }
+        assertTrue(original.tap(Tap(20, 30, size)))
+        assertSame(original, f.owner.session)
+        assertSame(f.output.surface, fresh.configuredSurface)
+        assertEquals(listOf(true), f.resources)
+    }
+
+    @Test fun sleepWhileAwaitingFirstFrameDiscardsLateDecoderAndWindowCallbacks() {
+        for (arrivesAfterWake in listOf(false, true)) Fixture(directFeature = true).use { f ->
+            val original = f.owner.session!!
+            f.owner.presentation(f.view, true, false)
+            f.pump()
+            val windowQueued = CountDownLatch(1)
+            val rendered = checkNotNull(f.codec.frameListener)
+            f.codec.releasedOutput = { show -> if (show) {
+                f.codec.configuredSurface!!.texture!!.frame(1)
+                f.output.currentPhoneTextureLatch() // Flush the actual GL task into the owner queue.
+                windowQueued.countDown()
+            } }
+            f.frame(1)
+            assertTrue(windowQueued.await(2, TimeUnit.SECONDS))
+            val presented = checkNotNull(f.queue.poll(2, TimeUnit.SECONDS))
+            assertFalse(original.projectedVideoReady())
+            f.owner.powerChanged(false)
+            if (arrivesAfterWake) f.owner.powerChanged(true)
+            rendered.onFrameRendered(f.codec, 1, 0)
+            f.pump()
+            if (!arrivesAfterWake) presented()
+            assertFalse(original.projectedVideoReady())
+            assertEquals(ReceiverUsabilityMode.NONE, mode(original).mode)
+            if (!arrivesAfterWake) f.owner.powerChanged(true)
+            assertEquals(ReceiverUsabilityMode.NONE, mode(original).mode)
+            assertFalse(original.tap(Tap(20, 30, size)))
+            assertResumedPresentation(f, original, MediaCodec(), stamp = 2,
+                lateWindow = presented.takeIf { arrivesAfterWake })
+            assertEquals(1, f.codec.releases.get())
+        }
+    }
+
+    @Test fun sleepDuringDecoderReplacementDisqualifiesTheOriginalGeometryBeforeConstruction() {
+        Fixture(directFeature = true).use { f ->
+            val original = f.owner.session!!
+            f.owner.presentation(f.view, true, false)
+            f.streaming()
+            f.pump()
+            val releaseEntered = CountDownLatch(1)
+            val releaseAllowed = CountDownLatch(1)
+            val worker = Executors.newSingleThreadExecutor()
+            f.codec.at = { if (it == "release") {
+                releaseEntered.countDown()
+                check(releaseAllowed.await(3, TimeUnit.SECONDS))
+            } }
+            val next = MediaCodec()
+            f.installRenderingCodec(next)
+            val replace = worker.submit { original.receive(Frame(Wire.GEOMETRY, payload = size.bytes())) }
+            try {
+                assertTrue(releaseEntered.await(2, TimeUnit.SECONDS))
+                f.owner.powerChanged(false)
+                f.owner.powerChanged(true)
+                f.codec.frameListener!!.onFrameRendered(f.codec, 0, 0)
+                assertFalse(original.projectedVideoReady())
+                assertEquals(ReceiverUsabilityMode.NONE, mode(original).mode)
+                releaseAllowed.countDown()
+                replace.get(3, TimeUnit.SECONDS)
+                assertNull(next.configuredSurface)
+                assertResumedPresentation(f, original, next, stamp = 2)
+            } finally { releaseAllowed.countDown(); worker.shutdownNow() }
+        }
+    }
+
+    @Test fun oldStreamingStateAlreadyPostedToOwnerCannotReportTheResumedDecoder() {
+        Fixture(directFeature = true).use { f ->
+            val original = f.owner.session!!
+            f.owner.presentation(f.view, true, false)
+            f.pump()
+            f.codec.releasedOutput = { show -> if (show) f.codec.frameListener!!.onFrameRendered(f.codec, 1, 0) }
+            f.frame(1)
+            val oldState = checkNotNull(f.queue.poll(2, TimeUnit.SECONDS))
+            assertTrue(original.projectedVideoReady())
+            f.owner.powerChanged(false)
+            f.owner.powerChanged(true)
+            val fresh = MediaCodec()
+            f.installRenderingCodec(fresh)
+            original.receive(Frame(Wire.GEOMETRY, 2, size.bytes()))
+            f.pump()
+            assertEquals("WAITING_FOR_VIDEO", f.owner.snapshot().state)
+            fresh.releasedOutput = { show -> if (show) fresh.frameListener!!.onFrameRendered(fresh, 10, 0) }
+            original.receive(Frame(Wire.VIDEO, Scrcpy.CONFIG, byteArrayOf(9)))
+            original.receive(Frame(Wire.VIDEO, Scrcpy.KEY_FRAME or 10, byteArrayOf(10)))
+            val freshState = checkNotNull(f.queue.poll(2, TimeUnit.SECONDS))
+            assertTrue(original.projectedVideoReady())
+            oldState()
+            assertEquals("WAITING_FOR_VIDEO", f.owner.snapshot().state)
+            freshState()
+            assertEquals("DISPLAY_DETACHED", f.owner.snapshot().state)
+            fresh.configuredSurface!!.texture!!.frame(10)
+            f.pumpUntil("fresh owner state and fresh frame agree") { mode(original).mode == ReceiverUsabilityMode.PROJECTED }
+        }
     }
 
     @Test fun directAndDemandOwnersWriteModeThenTapThroughActualSessionWriter() {

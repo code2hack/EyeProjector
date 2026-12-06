@@ -6,12 +6,19 @@ import android.os.PowerManager
 import com.code2hack.eyeprojector.protocol.*
 
 /** Candidate public stock adapter. Submission/power acquisition is never a presentation acknowledgment. */
-internal class ReceiverWake(private val context: Context, private val feature: ReceiverActivationStore) {
+internal class ReceiverWake(private val context: Context, private val feature: ReceiverActivationStore,
+                            private val pairingPageRequested: () -> Boolean) {
     private var held: PowerManager.WakeLock? = null
     private var current: ReceiverDemand? = null
     private var retryable = false
     private var fulfilled: ReceiverDemand? = null
     var outcome = "STANDBY"; private set
+    /** Actual sleep retires the previous wake's retries. Only a later demand may wake again. */
+    fun sleepObserved() {
+        current = feature.demand(); fulfilled = current; retryable = false
+        release()
+        outcome = "SLEEP_OBSERVED"
+    }
     fun request(directive: ActivationDirective) {
         if (!feature.permits(directive)) return
         val key = feature.demand() ?: return
@@ -34,6 +41,12 @@ internal class ReceiverWake(private val context: Context, private val feature: R
             if (!context.getSystemService(PowerManager::class.java).isInteractive) lock.acquire()
             outcome = "SCREEN_WAKE_SUBMITTED"
             if (feature.demand() != demand || !feature.permits(directive)) return
+            // Keep the system pairing page in front while the Phone is accepting the code.
+            if (pairingPageRequested()) {
+                outcome = "PAIRING_SETTINGS_ACTIVE"
+                retryable = true
+                return
+            }
             context.startActivity(intent(context, demand))
             outcome = "ACTIVITY_LAUNCH_SUBMITTED"; retryable = false
         } catch (_: Exception) { outcome = "WAKE_OR_ACTIVITY_UNAVAILABLE_RETRYING"; retryable = true }

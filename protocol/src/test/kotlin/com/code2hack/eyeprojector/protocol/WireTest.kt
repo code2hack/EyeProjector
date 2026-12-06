@@ -57,7 +57,7 @@ class WireTest {
     }
 
     @Test fun revisionFourteenAgreesOnVideoScaleAndControlWithoutAnyAudioHeader() {
-        assertEquals(15, Wire.VERSION)
+        assertEquals(16, Wire.VERSION)
         val request = input { Wire.writeRequest(this, Wire.STREAM) }
         assertEquals(Wire.STREAM, Wire.readRequest(request)); assertEquals(-1, request.read())
         val size = Geometry(480, 640)
@@ -98,11 +98,11 @@ class WireTest {
         assertThrows(IllegalArgumentException::class.java) { StreamWake.encode(wake.copy(desired = false)) }
         assertThrows(IllegalArgumentException::class.java) { StreamWake.decode(encoded + 0.toByte()) }
         assertThrows(IllegalArgumentException::class.java) { StreamWake.encode(wake.copy(ownerEpoch = "")) }
-        assertEquals(15, Wire.VERSION)
+        assertEquals(16, Wire.VERSION)
     }
 
     @Test fun incompatibleVersionsAndVideoCodecsAreRejected() {
-        for (revision in listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 999)) {
+        for (revision in listOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 999)) {
             assertThrows(Exception::class.java) { Wire.readRequest(input {
                 writeInt(Wire.MAGIC); writeInt(revision); writeByte(Wire.STREAM)
             }) }

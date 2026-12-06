@@ -37,6 +37,7 @@ class PhoneHidV04Test {
         var modes = 0
         var onMode: (() -> Unit)? = null
         var onCaptured: ((PhoneHidEdge) -> Unit)? = null
+        var onCanceled: (() -> Unit)? = null
         var ownerEpoch = 1
         var sourceActive = true
         var intercept: (PhoneHidAction, HeadPointerState) -> Boolean = { _, _ -> false }
@@ -69,7 +70,10 @@ class PhoneHidV04Test {
                     .also { onCaptured?.invoke(down) }
             }
             override fun submit(route: PhoneHidRoute, edge: PhoneHidEdge) = route.submit(edge)
-            override fun cancel(route: PhoneHidRoute, eventTimeMs: Long) = route.cancel(eventTimeMs)
+            override fun cancel(route: PhoneHidRoute, eventTimeMs: Long) {
+                route.cancel(eventTimeMs)
+                onCanceled?.invoke()
+            }
         }, { work, complete -> work(); complete() }, { now }, schedule = schedule)
         val device = PhoneHidDeviceIdentity("actual descriptor", 1, 2)
         fun binding(code: Int = 20) = PhoneHidBinding(PhoneHidButton(device, code, code + 10), "Device", "Key $code")
@@ -467,18 +471,69 @@ class PhoneHidV04Test {
         assertNotNull(f.store.error); assertEquals(0, f.outputs())
     }
 
-    @Test fun wakeConsumedScrollHasNoRepeatsOrReleaseReplayAfterReadiness() {
-        val f = Fixture(); f.assign(PhoneHidAction.SCROLL_DOWN)
+    @Test fun sleepingScrollHasNoWakeOrReplayAndFreshInputWorksAfterLockWake() {
+        val f = Fixture(); f.assign(PhoneHidAction.SCROLL_DOWN); f.assign(PhoneHidAction.LOCK, key = 21)
         var ready = false; var requests = 0
         f.controller.activation = object : PhoneHidActivation {
             override fun needsWake() = !ready
-            override fun request(cause: ActivationCause) { requests++ }
+            override fun request(cause: ActivationCause) { requests++; ready = true }
         }
-        val wake = f.down(); ready = true
+        val scroll = f.down()
+        val wake = f.down(21)
+        assertEquals(0, requests)
+        f.up(wake)
+        f.controller.accept(scroll.copy(repeatCount = 5, eventTimeMs = 1200))
         f.controller.accept(wake.copy(repeatCount = 5, eventTimeMs = 1200))
-        f.up(wake); f.advance(2000)
+        f.up(scroll); f.up(wake); f.advance(2000)
         assertEquals(1, requests); assertEquals(0, f.outputs())
         f.up(f.down()); assertEquals(1, f.scrolls.size)
+        f.clicks(1, 21)
+        assertEquals(listOf(ReceiverInputKind.LOCK), f.receiver.map { it.kind })
+        assertEquals(1, requests)
+    }
+
+    @Test fun ambiguousWakeTimerWaitsOnlyForLongerClickCountAndRetiresAtBoundaries() {
+        val f = Fixture()
+        var wakes = 0
+        f.controller.activation = object : PhoneHidActivation {
+            override fun needsWake() = true
+            override fun request(cause: ActivationCause) { wakes++ }
+        }
+        f.assign(PhoneHidAction.LOCK); f.assign(PhoneHidAction.HOME, PhoneHidGesture.clicks(2))
+        f.clicks(2); assertEquals(0, wakes)
+        f.clicks(1); f.advance(f.now + 499); assertEquals(0, wakes)
+        f.advance(f.now + 1); assertEquals(1, wakes)
+        for (retire in listOf({ f.controller.cancelInput() }, { f.controller.deviceRemoved(7) },
+            { f.controller.connection(false) })) {
+            f.clicks(1)
+            val staleTimer = f.jobs.last().action
+            retire()
+            f.advance(f.now + 500); staleTimer()
+            assertEquals(1, wakes)
+        }
+        assertEquals(0, f.outputs())
+    }
+
+    @Test fun matchingUpDuringOldRouteCancellationCannotOutrunStop() {
+        for (stop in listOf(false, true)) {
+            val f = Fixture(); f.assign(PhoneHidAction.LOCK)
+            var ready = true; var requests = 0
+            f.controller.activation = object : PhoneHidActivation {
+                override fun needsWake() = !ready
+                override fun request(cause: ActivationCause) { requests++ }
+            }
+            val original = f.down()
+            ready = false; f.advance(1100)
+            f.onCanceled = {
+                assertTrue(f.controller.accept(original.copy(phase = PhoneHidPhase.UP, downTimeMs = 1100, eventTimeMs = 1120, pressId = 1100)))
+                assertEquals(0, requests)
+                if (stop) f.controller.cancelInput()
+            }
+            val wake = f.down()
+            f.up(original); f.up(wake)
+            assertEquals(if (stop) 0 else 1, requests)
+            assertEquals(0, f.outputs())
+        }
     }
 
 

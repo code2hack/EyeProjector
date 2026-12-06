@@ -75,7 +75,8 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var root: FrameLayout
     private lateinit var screen: ProjectorSurface
     private lateinit var pointer: PointerOverlay
-    private lateinit var connectionView: ScrollView
+    private lateinit var connectionView: FrameLayout
+    private lateinit var connectionScroll: ScrollView
     private lateinit var pairingPanel: PairingPanel
     private lateinit var connectButton: Button
     private val presentation = SessionPresentation()
@@ -131,6 +132,16 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         }
     }
     private val sessionView = object : ReceiverSessionOwner.View {
+        override fun openWirelessDebugging(): Boolean {
+            if (!usable() || isFinishing) return false
+            // Android Settings opens the Wireless debugging subpage for this tile's preferences.
+            val settings = "com.android.settings"
+            val tile = ComponentName(settings, "$settings.development.qstile.DevelopmentTiles\$WirelessDebugging")
+            startActivity(Intent(android.service.quicksettings.TileService.ACTION_QS_TILE_PREFERENCES)
+                .setPackage(settings).putExtra(Intent.EXTRA_COMPONENT_NAME, tile)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return true
+        }
         override fun state(snapshot: ReceiverSessionOwner.Snapshot) { if (resumed) showSnapshot(snapshot) }
         override fun input(source: ProjectionSession, event: com.code2hack.eyeprojector.protocol.ReceiverInput) {
             if (session === source && usable()) completedInput.accept(event)
@@ -278,6 +289,9 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
             { x, y -> remoteTap(x + screen.left, y + screen.top) },
             { x, y, pixels -> remoteScroll(x + screen.left, y + screen.top, pixels) },
         ).apply {
+            // Video stays below the Activity window so the local panel and cursor cover it.
+            setZOrderOnTop(false)
+            setZOrderMediaOverlay(false)
             contentDescription = "Projected Phone application and Phone keyboard"
             holder.addCallback(this@ReceiverActivity)
         }
@@ -301,13 +315,14 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         localButtons.add(pairingPanel.forgetButton)
         val settingsPanel = LocalInputSettingsPanel(this, settings, changed = {
             pointer.sensitivity(settings.pointerXGain, settings.pointerYGain)
+            pointer.reverseHeadMotion(settings.reverseHeadMotion)
             edgeMotion.enabled = settings.headScrollEnabled
             updateEdgeScroll()
             showStatus(connectionStatus)
         }, userAction = { action -> localControl(ReceiverControlSource.LOCAL_UI, action) })
         localButtons.addAll(settingsPanel.buttons)
         edgeMotion.enabled = settings.headScrollEnabled
-        connectionView = ScrollView(this).apply {
+        connectionScroll = ScrollView(this).apply {
             isFillViewport = true; setBackgroundColor(Color.BLACK)
             addView(LinearLayout(this@ReceiverActivity).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setBackgroundColor(Color.BLACK)
@@ -318,9 +333,16 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
                 addView(mainControls)
             })
         }
+        // A fixed opaque layer covers the entire viewport, independently of content scrolling/fading.
+        // Keep the live SurfaceView and decoder intact beneath it for return to projection.
+        connectionView = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(connectionScroll, FrameLayout.LayoutParams(-1, -1))
+        }
         root.addView(connectionView, FrameLayout.LayoutParams(-1, -1))
         pointer = PointerOverlay(this).apply {
             sensitivity(settings.pointerXGain, settings.pointerYGain)
+            reverseHeadMotion(settings.reverseHeadMotion)
             onPositionChanged = {
                 if (!position.available) cancelPointerWork()
                 else if (::heldInput.isInitialized) heldInput.move(SystemClock.uptimeMillis())
@@ -434,22 +456,24 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         original.source?.navigate(Navigation.BACK)
     }
 
-    private fun resize() {
-        if (root.width <= 0 || root.height <= 0) return
-        val retirement = cancelInputOperation(cancelFunction = false, reason = "resize")?.second ?: return
+    private fun resize(): Long? {
+        if (root.width <= 0 || root.height <= 0) return null
+        val canceled = cancelInputOperation(cancelFunction = false, reason = "resize") ?: return null
+        val retirement = canceled.second
         val geometry = currentGeometry
         val fit = geometry?.let { Fit.inside(root.width, root.height, it) }
         if (fit != null) {
             File(filesDir, "display.json").writeText(JSONObject().put("drawableWidth", root.width).put("drawableHeight", root.height)
                 .put("rotation", display?.rotation).put("videoWidth", geometry.width).put("videoHeight", geometry.height)
                 .put("fitLeft", fit.left).put("fitTop", fit.top).put("fitWidth", fit.width).put("fitHeight", fit.height).toString())
-            if (retirement.superseded()) return
+            if (retirement.superseded()) return null
             val old = screen.layoutParams
             if (old.width != fit.width || old.height != fit.height) screen.layoutParams = FrameLayout.LayoutParams(fit.width, fit.height, Gravity.CENTER)
         }
-        if (retirement.superseded()) return
+        if (retirement.superseded()) return null
         updatePointerBounds()
         if (!retirement.superseded()) publishHeadPointer()
+        return canceled.first.takeUnless { retirement.superseded() }
     }
 
     private fun updatePointerBounds() {
@@ -538,7 +562,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         if (retirement.superseded()) return
         connectionView.visibility = View.VISIBLE
         if (retirement.superseded()) return
-        connectionView.scrollTo(0, 0)
+        connectionScroll.scrollTo(0, 0)
         if (!retirement.superseded()) resize()
     }
     private data class NavigationContext(
@@ -572,7 +596,14 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         if (projectionContext) {
             if (!projectedInput()) return
             original.source?.navigate(Navigation.CONTEXTUAL_HOME)
-        } else exitToLauncherAdmitted()
+        } else {
+            val source = original.source ?: return
+            presentation.requestProjected()
+            connectionView.visibility = View.GONE
+            // Resize retires queued input. Submit Home only after that retirement and publication.
+            val projectedRevision = resize()
+            if (currentNavigation(original.copy(panel = false), projectedRevision)) source.navigate(Navigation.HOME)
+        }
     }
     private fun sleepGlasses() {
         localControl(ReceiverControlSource.LOCAL_UI) { sleepGlassesAdmitted() }
@@ -592,10 +623,8 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         val original = navigationContext()
         val canceledRevision = cancelInputRevision()
         if (!currentNavigation(original, canceledRevision)) return
-        if (presentation.panelVisible) {
-            if (presentation.back()) { connectionView.visibility = View.GONE; resize() }
-            else { finishProjection() }
-        } else remoteBack(original, canceledRevision)
+        if (presentation.panelVisible) exitToLauncherAdmitted()
+        else remoteBack(original, canceledRevision)
     }
     private fun finishProjection() {
         val activation = visibleActivation
@@ -809,7 +838,8 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
             val now = SystemClock.elapsedRealtimeNanos()
             val bounds = pointer.visibleBounds
             if (edgeMotion.direction(point, bounds, pointer.expiresAtNs, now) == 0) { edgeMotion.stop(); return }
-            val pixels = edgeMotion.step(point, bounds, pointer.expiresAtNs, now, settings.scrollSpeed)
+            val pixels = edgeMotion.step(point, bounds, pointer.expiresAtNs, now, settings.scrollSpeed,
+                reversed = settings.reverseHeadMotion)
             if (pixels != 0) remoteScroll(point.x, (bounds.top + bounds.bottom) / 2, pixels, headMotion = true)
             if (edgeTick !== this) return
             root.removeCallbacks(this)

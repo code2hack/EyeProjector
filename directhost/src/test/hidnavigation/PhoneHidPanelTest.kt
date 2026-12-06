@@ -22,7 +22,7 @@ class PhoneHidPanelTest {
         val rows = panel.children.filterIsInstance<Button>().filter { it.text?.contains(':') == true }
         assertEquals(listOf("Tap: Unassigned for this device", "Scroll down: Unassigned for this device",
             "Scroll up: Unassigned for this device", "Back: Unassigned for this device",
-            "Home: Unassigned for this device", "Lock: Unassigned for this device",
+            "Home: Unassigned for this device", "Lock/Wake: Unassigned for this device",
             "Mode: Remote: Original Mode · Short press"), rows.map { it.text.toString() })
         panel.open()
         roles.forEachIndexed { index, role ->

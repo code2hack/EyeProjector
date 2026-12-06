@@ -13,6 +13,7 @@ import android.view.accessibility.AccessibilityManager
 import com.code2hack.eyeprojector.directhost.PhoneSessionController
 import com.code2hack.eyeprojector.directhost.activation.*
 import com.code2hack.eyeprojector.directhost.activation.snapshot.*
+import com.code2hack.eyeprojector.directhost.input.PhoneHidOriginal
 import com.code2hack.eyeprojector.directhost.input.PhoneHidRoute
 import com.code2hack.eyeprojector.protocol.PhoneHidEdge
 import java.io.Closeable
@@ -32,8 +33,10 @@ internal class PhoneHidRuntime private constructor(context: Context) {
     private var settingUp = false
     private var reconcileQueued = false
     private var replaceSnapshot = false
-    // An admitted setup obligation survives the raw DOWN/UP frame. It grants no target action.
-    private var pendingSetup: HidInputAuthority? = null
+    // An accepted attachment or completed Lock/Wake may await the native reader under its original H.
+    // Ordinary input feedback and snapshot observations cannot create this obligation.
+    private class PendingSetup(val authority: HidInputAuthority, val route: PhoneHidOriginal?)
+    private var pendingSetup: PendingSetup? = null
     private val preferences = app.getSharedPreferences("phone_hid_bindings", Context.MODE_PRIVATE)
     private val profiles = PhoneHidProfiles(
         { preferences.getString("profiles", null) }, { preferences.getString("bindings", null) },
@@ -76,25 +79,24 @@ internal class PhoneHidRuntime private constructor(context: Context) {
         },
         { operation, complete -> writer.execute { try { operation() } finally { main.post { complete() } } } },
         SystemClock::uptimeMillis,
-        ::publish,
+        ::publishInput,
         object : PhoneHidActivation {
             override fun needsWake() = true // Production uses the typed capture below, never this compatibility port.
-            override fun capture(): PhoneHidCapture {
-                val captured = snapshot.capture(sessions.captureHidAuthority())
-                if (captured.disposition == PhoneHidDisposition.UNKNOWN) {
-                    if (captured.wake?.setupReason == HidSetupReason.RETIRED) replaceSnapshot = true
-                    scheduleSnapshot()
-                }
-                return captured
-            }
+            override fun capture() = snapshot.capture(sessions.captureHidAuthority())
+            override fun capture(origin: PhoneHidOrigin): PhoneHidCapture? =
+                sessions.qualifyPinnedHidAuthority(origin.authority)?.let { snapshot.capture(it).copy(origin = origin) }
             override fun request(cause: ActivationCause) { request(cause, capture()) }
             override fun request(cause: ActivationCause, capture: PhoneHidCapture) {
                 // An attachment already qualified as usable joins that captured owner without latest-H effects.
                 if (capture.disposition == PhoneHidDisposition.USABLE) return
                 val wake = capture.wake ?: return
-                val h = sessions.requestHidActivation(wake) ?: return
+                val route = capture.origin?.route
+                val h = sessions.requestHidActivation(wake, originalRoute = route) ?: return
                 if (capture.disposition == PhoneHidDisposition.UNKNOWN) {
-                    pendingSetup = wake.authority.copy(handle = h)
+                    if (wake.setupReason == HidSetupReason.RETIRED) replaceSnapshot = true
+                    // Idle receipt has no session route. Its newly admitted H owns later setup.
+                    pendingSetup = PendingSetup(wake.authority.copy(handle = h),
+                        route?.takeIf { it.context.available })
                     scheduleSnapshot()
                 }
             }
@@ -114,7 +116,16 @@ internal class PhoneHidRuntime private constructor(context: Context) {
         nativeConnected = connected
         updateConnection()
     }, ::publish, { sessions.userControl() }, ::recognizeInput,
-        { sessions.bootstrap.modeOwner.captureOriginal() }, ::selectPinProfile)
+        ::capturePinnedOrigin, ::selectPinProfile)
+
+    private fun capturePinnedOrigin(): PhoneHidOrigin {
+        val authority = sessions.captureHidAuthority()
+        val route = sessions.bootstrap.modeOwner.captureOriginal()
+        return PhoneHidOrigin(route, authority) {
+            sessions.isHidAuthorityCurrent(authority) &&
+                (!route.context.available || !authority.context.available || route.context == authority.context)
+        }
+    }
 
     /** Selection is lifecycle/user intent. Key ingress only tests this exact identity. */
     fun acceptsAndroid(identity: PhoneHidDeviceIdentity): Boolean = androidControlsActive &&
@@ -161,6 +172,7 @@ internal class PhoneHidRuntime private constructor(context: Context) {
         reconcileSelectedProfile()
         val available = nativeConnected || (accessibilityConnected && !pin.ownsRoute)
         if (controller.connected != available) controller.connection(available)
+        scheduleSnapshot()
     }
 
     init {
@@ -179,7 +191,7 @@ internal class PhoneHidRuntime private constructor(context: Context) {
 
     /** Runs between ingress callbacks on main; setup and JNI loading never occupy key ingress. */
     private fun reconcileSnapshot() {
-        pendingSetup?.let { if (!sessions.isHidAuthorityCurrent(it)) pendingSetup = null }
+        pendingSetup?.let { if (!setupCurrent(it)) pendingSetup = null }
         // Service attachment owns key ingress, not an already accepted H-scoped wake obligation.
         if (!controller.connected && pendingSetup == null) {
             snapshot.clear()?.let(sessions::retireHidRegion)
@@ -214,7 +226,7 @@ internal class PhoneHidRuntime private constructor(context: Context) {
 
     private fun resolvePendingSetup() {
         val pending = pendingSetup ?: return
-        if (!sessions.isHidAuthorityCurrent(pending)) { pendingSetup = null; return }
+        if (!setupCurrent(pending)) { pendingSetup = null; return }
         val resolved = snapshot.capture(sessions.captureHidAuthority())
         if (resolved.disposition == PhoneHidDisposition.UNKNOWN) {
             if (resolved.wake?.setupReason == HidSetupReason.RETIRED) {
@@ -225,9 +237,13 @@ internal class PhoneHidRuntime private constructor(context: Context) {
         }
         // Validation above binds this new setup observation to the accepted original H, never H2.
         pendingSetup = null
-        if (resolved.disposition == PhoneHidDisposition.NONE) resolved.wake?.let { sessions.requestHidActivation(it, pending) }
+        if (resolved.disposition == PhoneHidDisposition.NONE)
+            resolved.wake?.let { sessions.requestHidActivation(it, pending.authority, pending.route) }
         // USABLE fulfills setup only. The original raw press is never replayed as a target action.
     }
+
+    private fun setupCurrent(pending: PendingSetup): Boolean =
+        pending.route?.discarded != true && sessions.isHidAuthorityCurrent(pending.authority)
 
     fun observe(observer: () -> Unit): Closeable {
         observers.add(observer)
@@ -258,6 +274,10 @@ internal class PhoneHidRuntime private constructor(context: Context) {
     fun refresh() { serviceEnabled = readEnabled(); pin.refresh(); publish() }
     private fun publish() {
         scheduleSnapshot()
+        publishInput()
+    }
+
+    private fun publishInput() {
         observers.toList().forEach { try { it() } catch (_: Exception) { /* UI observers do not own input. */ } }
     }
 

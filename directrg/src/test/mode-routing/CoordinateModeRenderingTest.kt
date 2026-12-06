@@ -55,6 +55,11 @@ class CoordinateModeRenderingTest {
         assertEquals(PointerPosition(220f,280f,true),pointer.position)
         assertEquals(pointer.position,pointer.inputSnapshot());assertEquals(pointer.position,pointer.inputPosition())
         assertEquals(Long.MAX_VALUE,pointer.expiresAtNs);assertTrue(pointer.anchorMode)
+        pointer.reverseHeadMotion(true)
+        assertEquals(PointerPosition(220f,280f,true),pointer.position)
+        assertEquals(pointer.position,pointer.inputSnapshot());assertEquals(pointer.position,pointer.inputPosition())
+        pointer.reverseHeadMotion(false)
+        assertEquals(PointerPosition(220f,280f,true),pointer.position)
         pointer.coordinateState(state,Geometry(480,640),false);assertFalse(pointer.anchorMode)
     }
     @Test fun settingsDrawAllPositionsInCreationOrderAndNormalClearsThem() {

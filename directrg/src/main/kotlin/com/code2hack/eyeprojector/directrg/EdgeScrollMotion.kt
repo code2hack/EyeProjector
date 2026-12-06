@@ -5,7 +5,7 @@ package com.code2hack.eyeprojector.directrg
 /** Motion in native viewport pixels. Fractional rounding is bounded below one pixel, never a backlog. */
 internal class EdgeScrollMotion {
     private var lastNs = 0L
-    private var direction = 0
+    private var scrollDirection = 0
     private var fraction = 0L
     var enabled = true
         set(value) { field=value; if (!value) stop() }
@@ -17,13 +17,16 @@ internal class EdgeScrollMotion {
         else -> 0
     }
 
-    fun stop() { lastNs = 0; direction = 0; fraction = 0 }
+    fun stop() { lastNs = 0; scrollDirection = 0; fraction = 0 }
 
-    fun step(point: PointerPosition, bounds: PointerBounds, expiresAtNs: Long, nowNs: Long, speed: Int): Int {
+    fun step(point: PointerPosition, bounds: PointerBounds, expiresAtNs: Long, nowNs: Long, speed: Int,
+             reversed: Boolean = false): Int {
         require(speed in 10..1200 && speed%10==0)
-        val next = direction(point,bounds,expiresAtNs,nowNs)
+        val edge = direction(point,bounds,expiresAtNs,nowNs)
+        val next = if (reversed) -edge else edge
         if (next == 0) { stop(); return 0 }
-        if (next != direction) { stop(); direction=next; lastNs=nowNs; return 0 }
+        // A new sign starts a new interval and discards the old direction's fractional motion.
+        if (next != scrollDirection) { stop(); scrollDirection=next; lastNs=nowNs; return 0 }
         val elapsed = (nowNs-lastNs).coerceIn(0,50_000_000)
         lastNs=nowNs
         val distance = next*speed*elapsed+fraction

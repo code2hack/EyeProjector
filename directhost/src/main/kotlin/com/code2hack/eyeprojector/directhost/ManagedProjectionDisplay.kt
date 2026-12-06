@@ -191,6 +191,35 @@ internal class ManagedProjectionDisplay private constructor(
     // Every epoch, including a partially configured or failed original, remains owned here.
     private val originalEncoders = ArrayList<ManagedProjectionEncoder>()
     private var activeEncoder: ManagedProjectionEncoder? = null
+    private var encoderGeometry: Geometry? = null
+    private var encoderAttached = false
+
+    /** Detach capture and retire the actual codec, retaining the original VDM/app display. */
+    fun videoActive(active: Boolean) = synchronized(displayOperations) {
+        if (closeRequested.get()) return@synchronized
+        val display = originalDisplay ?: throw Failure("DISPLAY_NOT_CREATED")
+        if (!active) {
+            if (encoderAttached) {
+                display.surface = null
+                encoderAttached = false
+            }
+            activeEncoder?.let { encoder ->
+                encoder.close()
+                originalEncoders.remove(encoder)
+                activeEncoder = null
+            }
+            report("VIDEO_PAUSED")
+        } else if (!encoderAttached) {
+            val encoder = activeEncoder ?: ManagedProjectionEncoder().also {
+                originalEncoders.add(it)
+                it.prepare(checkNotNull(encoderGeometry))
+                activeEncoder = it
+            }
+            encoderAttached = true // Retain a possibly attached producer if the call throws.
+            display.surface = encoder.inputSurface
+            report("VIDEO_ACTIVE")
+        }
+    }
     private var originalDisplayManager: DisplayManager? = null
     private var originalDisplayListener: DisplayManager.DisplayListener? = null
     private var originalEventThread: HandlerThread? = null
@@ -405,7 +434,7 @@ internal class ManagedProjectionDisplay private constructor(
         runCatching { status(category, capturedDisplayId, capturedDeviceId) }
     }
 
-    private fun initialize() {
+    private fun initialize(glassesCamera: Boolean) {
         var stage = "SHELL_UID_REQUIRED"
         try {
             if (Process.myUid() != 2000) throw Failure(stage)
@@ -432,8 +461,12 @@ internal class ManagedProjectionDisplay private constructor(
             if (physicalDensityDpi <= 0) throw Failure("PHYSICAL_DENSITY_UNAVAILABLE")
             stage = "WINDOW_MANAGER_UNAVAILABLE"
             windowManagerType = Class.forName("android.view.IWindowManager")
-            originalWindowManager = Class.forName("android.view.WindowManagerGlobal")
-                .getMethod("getWindowManagerService").invoke(null) ?: throw Failure(stage)
+            // The shell user-service does not have zygote's application shared memory.
+            // Query WindowManager's binder without initializing the app-side window singleton.
+            val windowBinder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java)
+                .invoke(null, Context.WINDOW_SERVICE) as? IBinder ?: throw Failure(stage)
+            originalWindowManager = Class.forName("android.view.IWindowManager\$Stub")
+                .getMethod("asInterface", IBinder::class.java).invoke(null, windowBinder) ?: throw Failure(stage)
 
             stage = "ASSOCIATION_QUERY_FAILED"
             val cdm = context.getSystemService(CompanionDeviceManager::class.java)
@@ -456,18 +489,23 @@ internal class ManagedProjectionDisplay private constructor(
             stage = "VDM_API_UNAVAILABLE"
             val paramsType = Class.forName("android.companion.virtual.VirtualDeviceParams")
             val builderType = Class.forName("android.companion.virtual.VirtualDeviceParams\$Builder")
-            val cameraPolicy = paramsType.getField("POLICY_TYPE_CAMERA").getInt(null)
-            val customPolicy = paramsType.getField("DEVICE_POLICY_CUSTOM").getInt(null)
             val builder = builderType.getConstructor().newInstance()
             builderType.getMethod("setName", String::class.java).invoke(builder, "EyeProjector projection")
             builderType.getMethod("setLockState", Int::class.javaPrimitiveType).invoke(builder,
                 paramsType.getField("LOCK_STATE_ALWAYS_UNLOCKED").getInt(null))
-            builderType.getMethod("setDevicePolicy", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
-                .invoke(builder, cameraPolicy, customPolicy)
+            val cameraPolicy = if (glassesCamera) {
+                stage = "CAMERA_POLICY_UNAVAILABLE"
+                paramsType.getField("POLICY_TYPE_CAMERA").getInt(null)
+            } else null
+            val customPolicy = if (cameraPolicy != null) {
+                paramsType.getField("DEVICE_POLICY_CUSTOM").getInt(null).also { custom ->
+                    builderType.getMethod("setDevicePolicy", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                        .invoke(builder, cameraPolicy, custom)
+                }
+            } else null
             val params = builderType.getMethod("build").invoke(builder)
             // Android may strip the policy when the virtual-camera feature flag is disabled.
-            stage = "CAMERA_POLICY_UNAVAILABLE"
-            if (paramsType.getMethod("getDevicePolicy", Int::class.javaPrimitiveType)
+            if (cameraPolicy != null && paramsType.getMethod("getDevicePolicy", Int::class.javaPrimitiveType)
                     .invoke(params, cameraPolicy) != customPolicy) throw Failure(stage)
 
             stage = "VIRTUAL_DEVICE_CREATE_FAILED"
@@ -494,9 +532,11 @@ internal class ManagedProjectionDisplay private constructor(
             }
             originalDevice = device
             capturedDeviceId = device.javaClass.getMethod("getDeviceId").invoke(device) as Int
-            stage = "CAMERA_POLICY_UNAVAILABLE"
-            if (managerType.getMethod("getDevicePolicy", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
-                    .invoke(manager, deviceId, cameraPolicy) != customPolicy) throw Failure(stage)
+            if (cameraPolicy != null) {
+                stage = "CAMERA_POLICY_UNAVAILABLE"
+                if (managerType.getMethod("getDevicePolicy", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                        .invoke(manager, deviceId, cameraPolicy) != customPolicy) throw Failure(stage)
+            }
             report("VIRTUAL_DEVICE_CREATED")
 
             stage = "DISPLAY_ENCODER_CREATE_FAILED"
@@ -507,6 +547,7 @@ internal class ManagedProjectionDisplay private constructor(
             activeEncoder = encoder
             encoder.prepare(Geometry(physicalDimension(LayoutScale.BASELINE.width),
                 physicalDimension(LayoutScale.BASELINE.height)))
+            encoderGeometry = encoder.inputGeometry
 
             stage = "VIRTUAL_DISPLAY_CREATE_FAILED"
             val trusted = DisplayManager::class.java.getField("VIRTUAL_DISPLAY_FLAG_TRUSTED").getInt(null)
@@ -533,9 +574,6 @@ internal class ManagedProjectionDisplay private constructor(
             }
             originalDisplayListener = listener
             displayManager.registerDisplayListener(listener, handler)
-            stage = "DISPLAY_ENCODER_ATTACH_FAILED"
-            display.surface = encoder.inputSurface
-            report("DISPLAY_ENCODER_ATTACHED")
             stage = "DISPLAY_INFO_UNAVAILABLE"
             observeSource()
             report("VIRTUAL_DISPLAY_CREATED")
@@ -615,11 +653,11 @@ internal class ManagedProjectionDisplay private constructor(
     companion object {
         private const val SHELL_PACKAGE = "com.android.shell"
 
-        fun create(status: (String, Int?, Int?) -> Unit = { _, _, _ -> }): ManagedProjectionDisplay {
+        fun create(status: (String, Int?, Int?) -> Unit, glassesCamera: Boolean): ManagedProjectionDisplay {
             val original = ManagedProjectionDisplay(status)
             original.report("VIRTUAL_DISPLAY_CREATING")
             try {
-                original.initialize()
+                original.initialize(glassesCamera)
                 return original
             } catch (error: Throwable) {
                 val failure = error as? Failure ?: Failure("VIRTUAL_DISPLAY_CREATE_FAILED", unwrap(error))

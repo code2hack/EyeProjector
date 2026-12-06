@@ -475,10 +475,15 @@ class ProjectionInstrumentation : Instrumentation() {
             } else if (operation == "unauthenticated") {
                 require(unauthenticated()); report.put("unauthenticatedRefused", true).put("mediaWelcomeReceived", false)
             } else {
-                require(operation in listOf("stream", "static-content", "scale", "coordinate-mode", "connected-panel", "pause", "reconnect", "local-stop", "host-stop", "surface-diagnostic", "input-observation", "audio-focus", "audio-volume"))
+                require(operation in listOf("stream", "static-content", "scale", "coordinate-mode", "connected-panel", "panel-appearance", "pause", "reconnect", "local-stop", "host-stop", "surface-diagnostic", "input-observation", "audio-focus", "audio-volume"))
                 val seconds = args.getString("seconds")?.toInt() ?: 10
                 require(seconds in 1..660)
                 val waitForFixture = args.getString("waitForGo") == "true"
+                val panelReturn = args.getString("panelReturn", "back")
+                if (operation == "panel-appearance") {
+                    require(panelReturn in listOf("back", "home"))
+                    require(panelReturn == "back" || waitForFixture) { "Home requires the synchronized Phone fixture setup" }
+                }
                 val fixtureSetup = if (waitForFixture) startFixtureSetup(id) else null
                 if (waitForFixture && operation in listOf("input-observation", "static-content")) {
                     try {
@@ -506,8 +511,10 @@ class ProjectionInstrumentation : Instrumentation() {
                     report.put("initiator", "Phone Start; no Glasses Connect invocation")
                     setupStage("WAIT_PHONE_START", activity)
                 } else clickConnect(activity)
-                if (waitForFixture) waitFixtureGeometry(fixtureSetup!!) else waitStreaming()
-                if (operation == "connected-panel") report.put("connectedPanel", ConnectedPanelChecks.run(this, activity as ReceiverActivity))
+                if (fixtureSetup != null) waitFixtureGeometry(fixtureSetup) else waitStreaming()
+                if (operation == "connected-panel" && !waitForFixture) {
+                    report.put("connectedPanel", ConnectedPanelChecks.run(this, activity as ReceiverActivity))
+                }
                 report.put("connected", status())
                 if (operation == "reconnect") {
                     setupStage("RECONNECT_FINISH_OWNED_ACTIVITY", activity)
@@ -532,7 +539,11 @@ class ProjectionInstrumentation : Instrumentation() {
                     report.put("fixtureSetupBeforeMeasurement", true)
                     waitStreaming(fixtureSetup)
                 }
-                if (operation == "coordinate-mode") {
+                if (operation == "panel-appearance") {
+                    val detail = JSONObject().also { report.put("panelAppearance", it) }
+                    ControlPanelAppearanceChecks.run(this, activity as ReceiverActivity, id, detail,
+                        if (panelReturn == "home") checkNotNull(fixtureSetup).setupDeadlineElapsedMs else null, ::status)
+                } else if (operation == "coordinate-mode") {
                     report.put("first", status())
                     captureFixtureTeardown(activity, report.getJSONObject("first"), fixtureSetup, operation)
                     val detail = JSONObject().also { report.put("coordinateMode", it) }
@@ -589,11 +600,19 @@ class ProjectionInstrumentation : Instrumentation() {
                     if (operation == "static-content") {
                         require(last.getString("state") == "STREAMING")
                         report.put("staticScope", "Session survives after initial render; packet silence does not establish producer health. Verify the separate source fixture record.")
+                    } else if (operation == "connected-panel" && !waitForFixture) {
+                        require(last.getString("state") == "STREAMING")
+                        require(last.getLong("startedMonoNs") == first.getLong("startedMonoNs"))
+                        report.put("connectedPanelVideoScope", "Same session remains streaming after panel Home. A static grid can retain the same frame.")
                     } else {
                         require(last.getLong("rendered") > first.getLong("rendered")) { "No actual video progress" }
                         require(last.getLong("changingPackets") > first.getLong("changingPackets")) { "No changing encoded video" }
                     }
                     report.put("observedStreamingMs", SystemClock.elapsedRealtime() - start).put("last", last).put("samples", samples)
+                    if (operation == "connected-panel" && waitForFixture) {
+                        // Measure moving fixture frames before panel Home brings the icon grid forward.
+                        report.put("connectedPanel", ConnectedPanelChecks.run(this, activity as ReceiverActivity))
+                    }
                     if (operation == "audio-volume") {
                         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
                         Thread.sleep(1000)

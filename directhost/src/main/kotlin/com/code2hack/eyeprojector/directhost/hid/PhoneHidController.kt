@@ -5,6 +5,7 @@ import com.code2hack.eyeprojector.directhost.activation.ActivationCause
 import com.code2hack.eyeprojector.directhost.activation.PhoneHidActivation
 import com.code2hack.eyeprojector.directhost.activation.PhoneHidCapture
 import com.code2hack.eyeprojector.directhost.activation.PhoneHidDisposition
+import com.code2hack.eyeprojector.directhost.activation.PhoneHidOrigin
 import com.code2hack.eyeprojector.protocol.PhoneHidAction
 import com.code2hack.eyeprojector.protocol.PhoneHidEdge
 import com.code2hack.eyeprojector.protocol.PhoneHidPhase
@@ -43,14 +44,19 @@ internal class PhoneHidController(
         val downTimeMs: Long, val eventTimeMs: Long, val repeatCount: Int = 0,
         val pressId: Long = downTimeMs,
         val discarded: Boolean = false,
-        val original: com.code2hack.eyeprojector.directhost.input.PhoneHidOriginal? = null,
+        val origin: PhoneHidOrigin? = null,
     )
     private data class Raw(val attachment: Int, val key: Int, val scan: Int, val down: Long, val pressId: Long = down)
     private data class RawKey(val attachment: Int, val key: Int, val scan: Int)
     private data class Decision(val down: Long, val pressId: Long, val handled: Boolean)
     private data class Key(val attachment: Int, val button: PhoneHidButton)
     private class Capture(val event: Event, val action: PhoneHidAction, val bindings: PhoneHidBindings)
-    private class WakeAdmission(val event: Event) { var canceled = false }
+    private class UnavailablePress(val key: Key) {
+        var admitting = true
+        var terminal: Event? = null
+    }
+    private class WakeGesture(val activation: PhoneHidActivation, val qualification: PhoneHidCapture,
+        val lock: PhoneHidGesture, val candidates: Set<PhoneHidGesture>)
     private class Press(val event: Event, val action: PhoneHidAction, val admission: Long,
         val candidates: Map<PhoneHidAction, PhoneHidGesture>) {
         var route: PhoneHidRoute? = null
@@ -72,7 +78,7 @@ internal class PhoneHidController(
             learningPresses.clear()
             if (!original.action.learnsSingleOnly || gesture == PhoneHidGesture.SINGLE) {
                 selected = null
-                val control = original.event.original
+                val control = original.event.origin?.route
                 if (control == null || control.consumeUserControl()) save {
                     if (control == null || control.consumeUserControl())
                         original.bindings.assign(original.action, original.event.binding.copy(gesture = gesture))
@@ -83,8 +89,8 @@ internal class PhoneHidController(
     private var nextAdmission = 0L
     private val constructing = mutableSetOf<Press>()
     private val retired = mutableSetOf<Raw>()
-    private val waking = mutableSetOf<Raw>()
-    private val wakeAdmissions = mutableSetOf<WakeAdmission>()
+    private val unavailablePresses = mutableMapOf<Raw, UnavailablePress>()
+    private val wakeGestures = mutableMapOf<Key, PhoneHidGestureRecognizer<WakeGesture>>()
     private val observedDowns = mutableSetOf<Raw>()
     // Keep the last decision per physical button and every still-open passed gesture.
     // Map publication, page changes and cancellation cannot adopt a DOWN sent to the foreground.
@@ -170,11 +176,12 @@ internal class PhoneHidController(
         return true
     }
 
-    /** The original wake disposition survives readiness, missing metadata and overlapping presses. */
-    fun consumeWake(device: Int, key: Int, scan: Int, down: Long, phase: PhoneHidPhase, pressId: Long = down): Boolean {
+    /** Retire an unavailable press when ingress can no longer qualify its original device. */
+    fun consumeUnavailablePress(device: Int, key: Int, scan: Int, down: Long, phase: PhoneHidPhase, pressId: Long = down): Boolean {
         val raw = Raw(device, key, scan, down, pressId)
-        if (raw !in waking) return false
-        if (phase != PhoneHidPhase.DOWN) { waking.remove(raw); retired.add(raw) }
+        val press = unavailablePresses.remove(raw) ?: return false
+        wakeGestures[press.key]?.cancel(raw)
+        if (phase != PhoneHidPhase.UP) retired.add(raw)
         return true
     }
 
@@ -184,8 +191,8 @@ internal class PhoneHidController(
         requestActivation(ActivationCause.HID_ATTACHMENT, source, source.capture())
     }
 
-    private fun requestActivation(cause: ActivationCause, source: PhoneHidActivation = activation, admission: PhoneHidCapture? = null) {
-        try { if (admission == null) source.request(cause) else source.request(cause, admission) } catch (_: Exception) { /* A handled press never falls back to target input. */ }
+    private fun requestActivation(cause: ActivationCause, source: PhoneHidActivation, admission: PhoneHidCapture) {
+        try { source.request(cause, admission) } catch (_: Exception) { /* A handled press never falls back to target input. */ }
     }
 
     /** A match means return false at ingress, before rebuilding possibly changed device facts. */
@@ -198,7 +205,7 @@ internal class PhoneHidController(
 
     fun consumeUnavailable(device: Int, key: Int, scan: Int, down: Long, phase: PhoneHidPhase, repeatCount: Int = 0): Boolean {
         val raw = Raw(device, key, scan, down)
-        if (consumeWake(device, key, scan, down, phase)) return true
+        if (consumeUnavailablePress(device, key, scan, down, phase)) return true
         if (consumePassed(device, key, scan, down, phase)) return false
         val oldCapture = learningPresses[raw]
         val press = presses.remove(raw) ?: constructing.firstOrNull { raw(it.event) == raw }
@@ -219,7 +226,9 @@ internal class PhoneHidController(
     fun consumeChanged(device: Int, key: Int, scan: Int, down: Long, phase: PhoneHidPhase,
                        identity: PhoneHidDeviceIdentity): Boolean {
         val raw = Raw(device, key, scan, down)
-        if (consumeWake(device, key, scan, down, phase)) return true
+        unavailablePresses[raw]?.let {
+            return it.key.button.device != identity && consumeUnavailablePress(device, key, scan, down, phase)
+        }
         val old = learningPresses[raw]?.event ?: presses[raw]?.event
             ?: constructing.firstOrNull { raw(it.event) == raw }?.event ?: return false
         if (old.binding.button.device == identity) return false
@@ -227,9 +236,9 @@ internal class PhoneHidController(
     }
 
     fun deviceRemoved(device: Int) {
-        wakeAdmissions.filter { it.event.attachmentId == device }.forEach { it.canceled = true }
-        val wake = waking.filter { it.attachment == device }
-        waking.removeAll(wake.toSet()); retired.addAll(wake)
+        wakeGestures.keys.filter { it.attachment == device }.forEach(::retireWake)
+        val unavailable = unavailablePresses.keys.filter { it.attachment == device }
+        unavailable.forEach { retired.add(it); unavailablePresses.remove(it) }
         capture?.takeIf { it.event.attachmentId == device }?.let {
             retired.add(raw(it.event)); capture = null; learning.cancel()
         }
@@ -247,11 +256,19 @@ internal class PhoneHidController(
 
     fun accept(event: Event): Boolean {
         val raw = raw(event)
-        if (replacingProfile || event.discarded || !recognizeInput())
+        if (replacingProfile || event.discarded || event.origin?.current() == false || !recognizeInput())
             return discardRaw(raw.attachment, raw.key, raw.scan, raw.down, event.phase, raw.pressId)
         if (consumeRetired(raw.attachment, raw.key, raw.scan, raw.down, event.phase, raw.pressId)) return true
-        if (consumeWake(raw.attachment, raw.key, raw.scan, raw.down, event.phase, raw.pressId)) return true
         if (consumePassed(raw.attachment, raw.key, raw.scan, raw.down, event.phase, raw.pressId)) return false
+        unavailablePresses[raw]?.let { press ->
+            if (press.key.button != event.binding.button)
+                return consumeUnavailablePress(raw.attachment, raw.key, raw.scan, raw.down, event.phase, raw.pressId)
+            if (event.phase != PhoneHidPhase.DOWN && press.terminal == null) {
+                press.terminal = event
+                if (!press.admitting) finishUnavailable(raw, press, event)
+            }
+            return true
+        }
         val captured = learningPresses[raw]
         if (captured != null) {
             if (event.phase != PhoneHidPhase.DOWN) {
@@ -276,12 +293,11 @@ internal class PhoneHidController(
         if (event.repeatCount != 0) return decision(raw) == true
         val key = Key(event.attachmentId, event.binding.button)
         decision(raw)?.let { return it }
-        wakeAdmissions.filter { sameButton(it.event, event) }.forEach { it.canceled = true }
+        if (superseded(raw)) return false
         val activation = this.activation // Capture the original local port before cancellation/feedback reentry.
         val target = selected.takeIf { pageVisible }
-        if (target != null && !(event.original?.consumeUserControl() ?: userControl()))
+        if (target != null && !(event.origin?.route?.consumeUserControl() ?: userControl()))
             return discardRaw(raw.attachment,raw.key,raw.scan,raw.down,event.phase,raw.pressId)
-        val qualification = activation.capture() // Exactly once, after learning admission and before feedback/binding lookup.
         if (target != null) {
             remember(raw, true)
             val previous = capture
@@ -295,33 +311,24 @@ internal class PhoneHidController(
             capture = next
             learningPresses[raw] = next
             learning.down(raw, Pair(event.attachmentId, event.binding.button), next, event.eventTimeMs)
-            if (qualification.disposition != PhoneHidDisposition.USABLE) requestActivation(ActivationCause.HID_PRESS, activation, qualification)
             received(event)
             publish()
             return true
         }
+        val assignments = bindings.assignments(event.binding.button)
+        // Pinned input already owns its Binder-receipt authority. Android captures on this same lane.
+        val qualification = if (event.origin == null) {
+            activation.capture()
+        } else {
+            activation.capture(event.origin)
+                ?: return discardRaw(raw.attachment, raw.key, raw.scan, raw.down, event.phase, raw.pressId)
+        }
         if (qualification.disposition != PhoneHidDisposition.USABLE) {
-            remember(raw, true)
-            waking.add(raw) // Before request/feedback, either of which may reenter with release or Stop.
-            val wake = WakeAdmission(event).also(wakeAdmissions::add)
-            val previous = (presses.values + constructing + releasedGestures.values)
-                .filter { sameButton(it.event, event) }.distinct()
-            previous.forEach { old ->
-                presses.remove(raw(old.event)); retired.add(raw(old.event)); old.canceled = true
-                if (admissions[key] === old) admissions.remove(key)
-                if (tapAdmission === old) tapAdmission = null
-                releasedGestures.entries.removeAll { it.value === old }
-            }
-            try {
-                previous.forEach(::cancel)
-                // A cancel callback can end this key, Stop, or admit a newer same-key DOWN.
-                // UP alone does not cancel the already-observed wake request; Stop/replacement does.
-                if (!wake.canceled) requestActivation(ActivationCause.HID_PRESS, activation, qualification)
-            } finally { wakeAdmissions.remove(wake) }
+            admitUnavailable(event, raw, key, assignments, activation, qualification)
             received(event); publish()
             return true
         }
-        val assignments = bindings.assignments(event.binding.button)
+        retireWake(key)
         // A stable envelope identifies the press; the merger resolves the complete candidate map.
         val assignment = assignments.entries.minByOrNull { it.key.ordinal }?.let { it.key to it.value }
         val action = assignment?.first
@@ -348,7 +355,7 @@ internal class PhoneHidController(
             retired.add(raw)
             return true
         }
-        val route = try { routes.capture(edge(press, event), qualification, event.original) } catch (_: Exception) { null }
+        val route = try { routes.capture(edge(press, event), qualification, event.origin?.route) } catch (_: Exception) { null }
         press.route = route
         constructing.remove(press)
         if (route != null) {
@@ -357,6 +364,63 @@ internal class PhoneHidController(
         }
         if (admissions[key] === press) admissions.remove(key)
         return true // Bound ownership is independent of projection availability/admission.
+    }
+
+    private fun admitUnavailable(event: Event, raw: Raw, key: Key, assignments: Map<PhoneHidAction, PhoneHidBinding>,
+                                 activation: PhoneHidActivation, qualification: PhoneHidCapture) {
+        remember(raw, true)
+        retireUnavailablePresses(key)
+        val press = UnavailablePress(key)
+        unavailablePresses[raw] = press
+        val previous = (presses.values + constructing + releasedGestures.values)
+            .filter { sameButton(it.event, event) }.distinct()
+        previous.forEach { old ->
+            presses.remove(raw(old.event)); retired.add(raw(old.event)); old.canceled = true
+            if (admissions[key] === old) admissions.remove(key)
+            if (tapAdmission === old) tapAdmission = null
+            releasedGestures.entries.removeAll { it.value === old }
+        }
+        // Cancellation can reenter with UP, Stop, or a newer DOWN. Resolve a buffered UP only
+        // after the old route is retired and the unavailable press still owns this key.
+        previous.forEach(::cancel)
+        if (unavailablePresses[raw] !== press) return
+        val lock = assignments[PhoneHidAction.LOCK]?.gesture
+        if (lock != null) {
+            val recognizer = wakeGestures.getOrPut(key) {
+                PhoneHidGestureRecognizer<WakeGesture>(now,
+                    { recognizeInput() && it.qualification.origin?.current() != false }, schedule, { gesture, original ->
+                    if (gesture == original.lock)
+                        requestActivation(ActivationCause.HID_PRESS, original.activation, original.qualification)
+                }, matches = { it.candidates })
+            }
+            recognizer.down(raw, key, WakeGesture(activation, qualification, lock,
+                assignments.values.map { it.gesture }.toSet()), event.eventTimeMs)
+        } else wakeGestures.remove(key)?.cancel()
+        press.admitting = false
+        if (unavailablePresses[raw] === press) press.terminal?.let { finishUnavailable(raw, press, it) }
+    }
+
+    private fun finishUnavailable(raw: Raw, press: UnavailablePress, terminal: Event) {
+        unavailablePresses.remove(raw)
+        retired.add(raw)
+        val recognizer = wakeGestures[press.key] ?: return
+        if (terminal.phase == PhoneHidPhase.UP) recognizer.up(raw, terminal.eventTimeMs)
+        else recognizer.cancel(raw)
+    }
+
+    private fun retireUnavailablePresses(key: Key) {
+        if (unavailablePresses.isEmpty()) return
+        val old = unavailablePresses.filterValues { it.key == key }.keys
+        old.forEach {
+            unavailablePresses.remove(it)
+            retired.add(it)
+            wakeGestures[key]?.cancel(it)
+        }
+    }
+
+    private fun retireWake(key: Key) {
+        retireUnavailablePresses(key)
+        wakeGestures.remove(key)?.cancel()
     }
 
     fun cancelInput() {
@@ -368,6 +432,7 @@ internal class PhoneHidController(
         val raw = Raw(device,key,scan,down,pressId)
         remember(raw,true)
         retired.add(raw)
+        consumeUnavailablePress(device, key, scan, down, phase, pressId)
         learningPresses.remove(raw)?.let { learning.cancel(raw); capture=null }
         val old=presses.remove(raw)
         if(old!=null) {
@@ -385,8 +450,8 @@ internal class PhoneHidController(
     fun presentationLost() { retireInput(preserveCapture = true).forEach(::cancel) }
 
     private fun retireInput(preserveCapture: Boolean = false): List<Press> {
-        wakeAdmissions.forEach { it.canceled = true }
-        retired.addAll(waking); waking.clear()
+        retired.addAll(unavailablePresses.keys); unavailablePresses.clear()
+        wakeGestures.values.forEach { it.cancel() }; wakeGestures.clear()
         if (!preserveCapture) {
             learningPresses.keys.forEach(retired::add)
             learningPresses.clear()
@@ -433,8 +498,13 @@ internal class PhoneHidController(
     }
     private fun decision(raw: Raw): Boolean? = lastDowns[RawKey(raw.attachment, raw.key, raw.scan)]
         ?.takeIf { it.down == raw.down && it.pressId == raw.pressId }?.handled
+    private fun superseded(raw: Raw): Boolean {
+        val latest = lastDowns[RawKey(raw.attachment, raw.key, raw.scan)] ?: return false
+        return raw.down < latest.down || raw.down == latest.down && raw.pressId < latest.pressId
+    }
     private fun remember(raw: Raw, handled: Boolean) {
-        lastDowns[RawKey(raw.attachment, raw.key, raw.scan)] = Decision(raw.down, raw.pressId, handled)
+        if (!superseded(raw))
+            lastDowns[RawKey(raw.attachment, raw.key, raw.scan)] = Decision(raw.down, raw.pressId, handled)
         if (!handled) passed.add(raw)
     }
     private fun raw(event: Event) = Raw(event.attachmentId, event.binding.button.keyCode, event.binding.button.scanCode, event.downTimeMs, event.pressId)

@@ -7,6 +7,9 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Binder
@@ -43,6 +46,7 @@ class ReceiverSessionService : Service() {
         }
     }
     private val binder = LocalBinder()
+    private lateinit var adbSetup: RokidAdbSetup
     private lateinit var owner: ReceiverSessionOwner
     private lateinit var cameras: ReceiverCameraOwner
     private lateinit var wakeLock: PowerManager.WakeLock
@@ -56,10 +60,27 @@ class ReceiverSessionService : Service() {
     private var bindingPresent = false
     private var pendingUnpairedStop = false
     private var destroying = false
+    private var powerReceiverRegistered = false
+    private var lastInteractive: Boolean? = null
+    private fun interactiveState() = getSystemService(PowerManager::class.java).isInteractive
+    private fun reconcilePower() {
+        val actual = interactiveState()
+        if (actual == lastInteractive) return
+        lastInteractive = actual
+        if (!actual) wake.sleepObserved()
+        owner.powerChanged(actual)
+    }
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (destroying) return
+            reconcilePower()
+        }
+    }
     @Volatile private var cameraForeground = false
     private val pairingChanged: () -> Unit = { main.post { updateResources(); updateNotification() } }
     private val reconcile = object : Runnable {
         override fun run() {
+            reconcilePower()
             owner.retryCancellation(); wake.retryPending(); reconcileTasks()
             main.postDelayed(this, 1000)
         }
@@ -76,7 +97,8 @@ class ReceiverSessionService : Service() {
         wifiLock = lock
         feature = ReceiverActivationStore(File(filesDir, "receiver-activation.properties"))
         tasks = ReceiverTaskRegistry(feature.state.tasks.values)
-        wake = ReceiverWake(this, feature)
+        adbSetup = RokidAdbSetup(applicationContext) { owner.openWirelessDebugging() }
+        wake = ReceiverWake(this, feature) { adbSetup.pairingPageRequested }
         pairingOwner = ReceiverPairingOwner.get(this)
         pairingOwner.observe(pairingChanged); pairingOwner.start()
         val originalService = WeakReference(this)
@@ -85,11 +107,23 @@ class ReceiverSessionService : Service() {
             val source = originalService.get() ?: error("Original foreground service unavailable")
             source.promoteCameraForeground()
         }, { originalMain.post { originalService.get()?.cameraResourcesChanged() } })
-        owner = ReceiverSessionOwner(File(filesDir, "session"), applicationContext,
+        val directory = File(filesDir, "session")
+        owner = ReceiverSessionOwner(directory, applicationContext,
             { action -> originalMain.post { action() } }, { originalService.get()?.updateNotification() },
             { active -> originalService.get()?.resources(active) },
             { source, input -> originalService.get()?.authenticatedControl(source, input) },
-            feature = feature, wake = wake::request, cameraOwner = cameras)
+            feature = feature, wake = wake::request, cameraOwner = cameras,
+            clientFactory = { state, unavailable ->
+                PairedSessionClient(directory, state, unavailable, { request, opened ->
+                    pairedControl(directory, request, opened, adbSetup)
+                }, { action -> originalMain.post { action() } }, feature)
+            }, interactiveState = ::interactiveState)
+        @Suppress("UnspecifiedRegisterReceiverFlag")
+        registerReceiver(powerReceiver, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON)
+        })
+        powerReceiverRegistered = true
+        reconcilePower()
         startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         updateResources(); owner.start(); main.post(reconcile)
     }
@@ -213,6 +247,8 @@ class ReceiverSessionService : Service() {
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
     }
     override fun onDestroy() {
+        if (powerReceiverRegistered) { unregisterReceiver(powerReceiver); powerReceiverRegistered = false }
+        adbSetup.close()
         destroying = true
         main.removeCallbacks(reconcile)
         val physical = ::cameras.isInitialized && (cameras.hasResources() ||

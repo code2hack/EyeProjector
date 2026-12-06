@@ -6,9 +6,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- A provisioning authority can grant this development permission for the Wireless debugging switch. -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <application android:theme="@android:style/Theme.Material.NoActionBar" android:label="EyeProjector" android:allowBackup="false" android:dataExtractionRules="@xml/no_backup" android:icon="@android:drawable/ic_media_play" android:usesCleartextTraffic="false">
         <service android:name=".ReceiverSessionService" android:exported="false" android:foregroundServiceType="connectedDevice|camera" android:stopWithTask="false" />
+        <receiver android:name=".AdbSetupIdentityReceiver" android:exported="true" android:permission="android.permission.DUMP" />
         <activity android:name=".ReceiverActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

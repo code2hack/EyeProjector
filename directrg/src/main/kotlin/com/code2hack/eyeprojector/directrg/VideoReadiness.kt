@@ -3,15 +3,23 @@ package com.code2hack.eyeprojector.directrg
 /** Readiness belongs to one decoder epoch, separately from releasing its predecessor. */
 internal class VideoReadiness {
     private sealed interface Phase
+    private sealed interface Waiting : Phase { val startedNs: Long }
     private data object Idle : Phase
+    private data object Suspended : Phase
+    private class WaitingForGeometry(override val startedNs: Long) : Waiting
     private class Replacing(val epoch: Any) : Phase
-    private class Awaiting(val epoch: Any, val startedNs: Long) : Phase
+    private class Awaiting(val epoch: Any, override val startedNs: Long) : Waiting
     private class Ready(val epoch: Any) : Phase
     private data object Closed : Phase
 
     internal class Expiry internal constructor(internal val awaiting: Any)
 
     private var phase: Phase = Idle
+    @Synchronized fun power(awake: Boolean, nowNs: Long) {
+        if (phase === Closed) return
+        if (!awake) phase = Suspended
+        else if (phase === Suspended) phase = WaitingForGeometry(nowNs)
+    }
 
     @get:Synchronized
     val ready: Boolean get() = phase is Ready
@@ -22,7 +30,7 @@ internal class VideoReadiness {
     }
 
     @Synchronized fun beginReplacement(): Any? {
-        if (phase === Closed) return null
+        if (phase === Closed || phase === Suspended) return null
         return Any().also { phase = Replacing(it) }
     }
 
@@ -48,7 +56,7 @@ internal class VideoReadiness {
     }
 
     @Synchronized fun expiry(nowNs: Long): Expiry? {
-        val wait = phase as? Awaiting ?: return null
+        val wait = phase as? Waiting ?: return null
         return if (nowNs - wait.startedNs > 5_000_000_000L) Expiry(wait) else null
     }
 

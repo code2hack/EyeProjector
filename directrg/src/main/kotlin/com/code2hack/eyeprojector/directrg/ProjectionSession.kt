@@ -34,6 +34,8 @@ class ProjectionSession(
     private val tlsContextFactory: (File) -> SSLContext = Tls::context,
     private val onMode: (ProjectionSession, CoordinateModeResult) -> Unit = { _, _ -> },
     private val onWake: (ProjectionSession, ActivationDirective) -> Unit = { _, _ -> },
+    private val interactiveState: () -> Boolean = { true },
+    private val deliverState: (() -> Unit) -> Unit = { it() },
 ) : Closeable {
     private val running = AtomicBoolean(true)
     // TLS initialization stays on the connection worker. Camera roles retain this projection's
@@ -54,6 +56,12 @@ class ProjectionSession(
             synchronized(this) { heldTouchFrames++ }
         })
     private val outputLock = Any()
+    private val powerConnection = java.util.UUID.randomUUID().toString()
+    private var powerRevision = 0L
+    @Volatile private var sourcePower = ReceiverPower(powerConnection, powerRevision, interactiveState())
+    private var minimumGeometryRevision = 0L // inputLock; a resumed decoder needs geometry from this wake.
+    private val powerGate = Any()
+    private val pendingPower = java.util.ArrayDeque<ReceiverPower>()
     @Volatile private var controlReady = false
     @Volatile private var sourceUsability: ReceiverUsability? = null
     private var serializedUsability: ReceiverUsability? = null
@@ -100,7 +108,8 @@ class ProjectionSession(
     @Volatile private var presentationActive = true
     // Once explicit source ownership exists, an old legacy positive callback cannot
     // override a newer NONE. Legacy-only sessions retain their existing boolean behavior.
-    private val presentationUsable get() = sourceUsability?.let { it.mode != ReceiverUsabilityMode.NONE } ?: presentationActive
+    private val presentationUsable get() = sourcePower.interactive &&
+        (sourceUsability?.let { it.mode != ReceiverUsabilityMode.NONE } ?: presentationActive)
     private val readyForTouch get() = presentationUsable && videoReadiness.ready
 
     /** Rendering visibility is independent of authenticated transport and offscreen decoding. */
@@ -124,6 +133,7 @@ class ProjectionSession(
     /** Read-only diagnostic provenance; neither accessor publishes or allocates a revision. */
     internal val observationStartedMonoNs: Long get() = started
     internal fun observationUsability(): ReceiverUsability? = sourceUsability
+    internal fun projectedVideoReady(): Boolean = sourcePower.interactive && videoReadiness.ready
     private val stats = JSONObject().put("state", "CONNECTING").put("audio", "system-bluetooth")
     private var packets = 0L
     private var changes = 0L
@@ -151,6 +161,7 @@ class ProjectionSession(
                 .put("packetReadToCallbackP95Ms", p95(renderDelayMs)).put("networkRoundTripP95Ms", p95(roundTripMs))
                 .put("latencyScope", "Receiver packet-read to decoder Surface callback receipt; network echo RTT; window presentation and optical/input timing are separate")
                 .put("presentationActive", presentationUsable)
+                .put("androidInteractive", sourcePower.interactive)
                 .put("maxEncodedPacketBytes", Wire.MAX_PAYLOAD).put("maxInflightFrames", 16)
             stats.put("videoLateDrops", droppedVideo)
                 .put("videoTiming", "Video PTS relative to first frame receipt in each decoder stream; Receiver monotonic clock")
@@ -171,18 +182,20 @@ class ProjectionSession(
     private fun state(value: String, epoch: Any? = null) {
         val gate = if (Thread.holdsLock(closeLock)) stateGate else null
         states.enqueue(gate) {
-            if (!running.get() && value in listOf("CONNECTING", "WAITING_FOR_VIDEO", "STREAMING")) return@enqueue
-            if (epoch != null && when (value) {
-                "WAITING_FOR_VIDEO" -> !videoReadiness.awaiting(epoch)
-                "STREAMING" -> !videoReadiness.ready(epoch)
-                else -> false
-            }) return@enqueue
-            // Serialized publication closes the check/callback gap: an older render either
-            // finishes before the next WAITING/terminal notification, or is discarded here.
+            if (!stateCurrent(value, epoch)) return@enqueue
             record(value)
-            onState(this, value)
+            // The retained owner receives state on its main thread. The original decoder can
+            // be asleep or replaced while this callback waits in that queue.
+            deliverState { if (stateCurrent(value, epoch)) onState(this, value) }
         }
         drainStates()
+    }
+
+    private fun stateCurrent(value: String, epoch: Any?): Boolean = when (value) {
+        "CONNECTING" -> running.get()
+        "WAITING_FOR_VIDEO" -> running.get() && (epoch == null || videoReadiness.awaiting(epoch))
+        "STREAMING" -> running.get() && (epoch == null || videoReadiness.ready(epoch))
+        else -> true
     }
 
     private fun drainStates() {
@@ -211,10 +224,64 @@ class ProjectionSession(
         }
     }
     private fun writeUsabilityLocked(fact: ReceiverUsability?) {
+        writePowerLocked()
         if (controlReady && fact != null && fact != serializedUsability) {
             writeFrameLocked(Frame(Wire.RECEIVER_USABILITY, Wire.STREAM_WAKE_CAPABILITY, fact.bytes()))
             serializedUsability = fact
         }
+    }
+    /** Service-owned Android observation; serialized on this original connection before other controls. */
+    fun power(interactive: Boolean) {
+        val retirement = synchronized(inputLock) {
+            if (!running.get()) return
+            val changed = sourcePower.interactive != interactive
+            applyPower(interactive)
+            if (changed && !interactive) synchronized(lifecycleLock) {
+                val original = decoder.takeIf { decoderEpoch != null }
+                decoderEpoch = null
+                original?.also { it.stopDecoding() }
+            } else null
+        }
+        retirement?.let(::releaseSleepingDecoder)
+        scaleControls.submit(System.nanoTime() / 1_000_000, { running.get() }, "receiver-power", preserveTiming = false) {
+            synchronized(outputLock) { writePowerLocked() }
+        }
+    }
+
+    private fun releaseSleepingDecoder(original: SurfaceDecoder) {
+        Thread({
+            // Replace and Stop share this lock. The old Surface producer retires before a
+            // fresh decoder attaches, and Stop still owns it if it reaches the slot first.
+            val error = synchronized(closeLock) {
+                val owned = synchronized(lifecycleLock) {
+                    if (decoder !== original) false else { decoder = null; true }
+                }
+                if (owned) try { original.close(); null } catch (error: Exception) { error }
+                else null
+            }
+            if (error != null) {
+                failure(error)
+                closeWithState("DECODE_FAILED")
+            }
+        }, "eyeprojector-sleep-decoder").start()
+    }
+    private fun writePowerLocked() {
+        if (!controlReady) return
+        val pending = synchronized(powerGate) { pendingPower.toList().also { pendingPower.clear() } }
+        for (fact in pending) {
+            writeFrameLocked(Frame(Wire.RECEIVER_POWER, payload = fact.bytes()))
+        }
+    }
+    /** Called with inputLock by both the service observation and the stream's initial sample. */
+    private fun applyPower(interactive: Boolean) {
+        val wasInteractive = sourcePower.interactive
+        synchronized(powerGate) {
+            sourcePower = ReceiverPower(powerConnection, ++powerRevision, interactive)
+            pendingPower.add(sourcePower)
+        }
+        videoReadiness.power(interactive, System.nanoTime())
+        if (!interactive) presentation(false)
+        else if (!wasInteractive) minimumGeometryRevision = sourcePower.revision
     }
     private fun writeFrameLocked(frame: Frame) {
         check(running.get())
@@ -259,7 +326,15 @@ class ProjectionSession(
                 // negotiated, static content or network delay is not a framing failure.
                 // Stop still closes this exact socket; existing startup/write lifetimes remain.
                 peer.soTimeout = 0
-                controlReady = true
+                // Resample after authentication: broadcasts may have been missed during connection setup.
+                synchronized(inputLock) {
+                    synchronized(powerGate) { pendingPower.clear() }
+                    applyPower(interactiveState())
+                }
+                synchronized(outputLock) {
+                    controlReady = true
+                    writePowerLocked()
+                }
                 val initialEpoch = videoReadiness.awaitInitialFrame(System.nanoTime())
                 synchronized(this) {
                     stats.put("tls", peer.session.protocol).put("peerAddress", peer.inetAddress.hostAddress)
@@ -309,10 +384,17 @@ class ProjectionSession(
             Wire.GEOMETRY -> {
                 val data = DataInputStream(frame.payload.inputStream())
                 val size = Geometry(data.readInt(), data.readInt())
-                replaceDecoder(size)
+                replaceDecoder(size, frame.stamp)
             }
             Wire.VIDEO -> {
                 require(frame.stamp >= 0)
+                val target = synchronized(inputLock) {
+                    if (!sourcePower.interactive) return
+                    val epoch = decoderEpoch
+                    if (minimumGeometryRevision > 0 && (epoch == null ||
+                            !videoReadiness.awaiting(epoch) && !videoReadiness.ready(epoch))) return
+                    decoder ?: error("Missing geometry")
+                }
                 val packet = ScrcpyRecord.Packet(frame.stamp, frame.payload)
                 if (!packet.config) synchronized(this) {
                     packets++
@@ -320,7 +402,11 @@ class ProjectionSession(
                     if (lastHash?.contentEquals(hash) != true) changes++
                     lastHash = hash
                 }
-                (decoder ?: error("Missing geometry")).enqueue(packet, System.nanoTime())
+                try { target.enqueue(packet, System.nanoTime()) }
+                catch (error: Exception) {
+                    // Sleep can interrupt a read already admitted to the original decoder.
+                    if (decoder === target && decoderEpoch != null && running.get()) throw error
+                }
             }
             Wire.PONG -> synchronized(this) {
                 val delay = (System.nanoTime() - frame.stamp) / 1e6
@@ -344,7 +430,7 @@ class ProjectionSession(
         }
     }
 
-    internal fun replaceDecoder(size: Geometry) {
+    internal fun replaceDecoder(size: Geometry, powerRevision: Long = 0) {
         var gate: StatePublisher.Gate? = null
         try {
             synchronized(closeLock) {
@@ -354,7 +440,7 @@ class ProjectionSession(
                 }
                 try {
                     val epoch = synchronized(inputLock) {
-                        if (!running.get()) return
+                        if (!running.get() || !sourcePower.interactive || powerRevision < minimumGeometryRevision) return
                         val next = videoReadiness.beginReplacement() ?: return
                         cancelPendingInput()
                         next
@@ -372,18 +458,22 @@ class ProjectionSession(
                     synchronized(this) { stats.put("width", size.width).put("height", size.height) }
                     if (!running.get() || !videoReadiness.awaiting(epoch)) return
                     val next = SurfaceDecoder(surface, size, { delay ->
-                        synchronized(this) {
-                            rendered++; delay?.let(renderDelayMs::addLast)
-                            if (renderDelayMs.size > 256) renderDelayMs.removeFirst()
+                        val first = videoReadiness.rendered(epoch)
+                        if (first || videoReadiness.ready(epoch)) {
+                            synchronized(this) {
+                                rendered++; delay?.let(renderDelayMs::addLast)
+                                if (renderDelayMs.size > 256) renderDelayMs.removeFirst()
+                            }
+                            if (first && running.get()) state("STREAMING", epoch)
                         }
-                        if (running.get() && videoReadiness.rendered(epoch)) state("STREAMING", epoch)
                     }, { name -> synchronized(this) { stats.put("decoder", name) } },
                         { format -> if (decoderEpoch === epoch) synchronized(this) { stats.put("decoderFormat", format) } }, { error ->
                             if (videoReadiness.claimFailure(epoch)) { failure(error); closeWithState("DECODE_FAILED") }
                         },
                         dropped = { synchronized(this) { droppedVideo++ } })
                     val installed = synchronized(lifecycleLock) {
-                        if (running.get() && decoderEpoch === epoch) { decoder = next; true } else false
+                        if (running.get() && decoderEpoch === epoch &&
+                            (videoReadiness.awaiting(epoch) || videoReadiness.ready(epoch))) { decoder = next; true } else false
                     }
                     if (!installed) next.close()
                 } finally { if (gate != null) stateGate = null }
@@ -404,7 +494,8 @@ class ProjectionSession(
 
     /** Native Mode shares the same ordered writer as Tap/contact/navigation. */
     fun cycleMode(): Boolean = controls.submit(SystemClock.uptimeMillis(),
-        { running.get() && (sourceUsability?.let { it.mode == ReceiverUsabilityMode.PROJECTED } ?: presentationActive) },"mode",preserveTiming=false) {
+        { running.get() && sourcePower.interactive &&
+            (sourceUsability?.let { it.mode == ReceiverUsabilityMode.PROJECTED } ?: presentationActive) },"mode",preserveTiming=false) {
         send(Frame(Wire.MODE_CYCLE))
     }
 

@@ -23,38 +23,76 @@ object SessionControl {
         }
     }
 
-    fun exchange(directory: File, peer: RememberedPeer, request: Request, opened: (Socket) -> Unit = {}): SessionState {
+    fun exchange(directory: File, peer: RememberedPeer, request: Request, opened: (Socket) -> Unit = {}): SessionState =
+        exchange(directory, peer, request, null, opened)
+
+    fun exchange(directory: File, peer: RememberedPeer, request: Request, adb: AdbSetup.Receiver?,
+                 opened: (Socket) -> Unit): SessionState {
         Socket().use { raw ->
             opened(raw)
             raw.connect(InetSocketAddress(peer.endpoint.host, peer.endpoint.pairingPort), 3000)
             val socket = Tls.context(directory).socketFactory.createSocket(raw, peer.tlsName, peer.endpoint.pairingPort, true) as SSLSocket
             socket.use {
-                configure(it)
+                configure(it, adb != null)
                 it.sslParameters = it.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
                 it.startHandshake()
                 Tls.requireTrustedPeer(it, directory)
-                writeRequest(DataOutputStream(it.outputStream), request)
-                return readState(DataInputStream(it.inputStream))
+                val protocol = if (adb != null) socket.applicationProtocol else null
+                val input = DataInputStream(it.inputStream)
+                val output = DataOutputStream(it.outputStream)
+                writeRequest(output, request)
+                when (protocol) {
+                    AdbSetup.ALPN, AdbSetup.SWITCH_ALPN -> AdbSetup.writeReport(output,
+                        adb!!.report(peer.identityId, socket.localAddress), pairing = protocol == AdbSetup.ALPN)
+                    AdbSetup.SETTINGS_ALPN -> AdbSetup.writeReport(output, null)
+                }
+                val state = readState(input)
+                when (protocol) {
+                    AdbSetup.ALPN, AdbSetup.SWITCH_ALPN -> adb!!.requested(peer.identityId,
+                        AdbSetup.readRequest(input, pairing = protocol == AdbSetup.ALPN))
+                    AdbSetup.SETTINGS_ALPN -> AdbSetup.discardSettingsRequest(input)
+                }
+                return state
             }
         }
     }
 
-    /** The Phone's pairing listener is unused by code entry; paired commands are admitted through mTLS. */
-    fun serve(directory: File, raw: Socket, handle: (Request) -> SessionState) {
+    fun serve(directory: File, raw: Socket, handle: (Request) -> SessionState) = serve(directory, raw, null, handle)
+
+    /** Old peers negotiate no ALPN and continue using the original control framing. */
+    fun serve(directory: File, raw: Socket, adb: AdbSetup.Phone?, handle: (Request) -> SessionState) {
         val socket = Tls.context(directory).socketFactory.createSocket(raw, raw.inetAddress.hostAddress, raw.port, true) as SSLSocket
         socket.use {
             it.useClientMode = false
             it.needClientAuth = true
-            configure(it)
+            configure(it, adb != null)
             it.startHandshake()
             Tls.requireTrustedPeer(it, directory)
-            writeState(DataOutputStream(it.outputStream), handle(readRequest(DataInputStream(it.inputStream))))
+            val protocol = if (adb != null) socket.applicationProtocol else null
+            val input = DataInputStream(it.inputStream)
+            val output = DataOutputStream(it.outputStream)
+            val request = readRequest(input)
+            if (protocol == AdbSetup.SETTINGS_ALPN) AdbSetup.discardSettingsReport(input)
+            val pairing = protocol == AdbSetup.ALPN
+            val supportsSwitch = pairing || protocol == AdbSetup.SWITCH_ALPN
+            val report = if (supportsSwitch) AdbSetup.readReport(input, pairing) else null
+            val state = handle(request)
+            writeState(output, state)
+            if (supportsSwitch) {
+                val certificate = socket.session.peerCertificates.first() as java.security.cert.X509Certificate
+                AdbSetup.writeRequest(output, adb!!.exchange(PeerStore.fingerprint(certificate), raw.inetAddress, report), pairing)
+            } else if (protocol == AdbSetup.SETTINGS_ALPN) {
+                AdbSetup.writeRequest(output, null)
+            }
         }
     }
 
-    private fun configure(socket: SSLSocket) {
+    private fun configure(socket: SSLSocket, adb: Boolean) {
         socket.soTimeout = 4000; socket.tcpNoDelay = true
         socket.enabledProtocols = socket.supportedProtocols.filter { it in listOf("TLSv1.3", "TLSv1.2") }.toTypedArray()
+        if (adb) socket.sslParameters = socket.sslParameters.apply {
+            applicationProtocols = arrayOf(AdbSetup.ALPN, AdbSetup.SWITCH_ALPN, AdbSetup.SETTINGS_ALPN)
+        }
     }
 
     internal fun writeRequest(output: DataOutputStream, request: Request) {

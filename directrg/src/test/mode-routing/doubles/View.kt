@@ -13,3 +13,4 @@ open class View(context:Context,attrs:AttributeSet?=null) {
 }
 
 class Surface
+object Gravity { const val CENTER = 17 }
