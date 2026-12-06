@@ -35,6 +35,7 @@ class HostBootstrap private constructor(private val context: Context) {
     data class Status(val setup: Setup, val backend: String, val detail: String? = null, val sessionEpoch: String = "", val rejectedEpoch: String? = null,
         val projectionToken: String = "", val workspaceToken: String = "") {
         val projectionContext: ProjectionContext get() = ProjectionContext(sessionEpoch, projectionToken)
+        internal fun retainsWorkspace(ownerEpoch: String) = ownerEpoch == sessionEpoch && workspaceToken.isNotEmpty()
     }
     private enum class Action { START, STOP }
     private val main = Handler(Looper.getMainLooper())

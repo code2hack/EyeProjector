@@ -159,11 +159,12 @@ internal class Bridge(
     private val listenerFactory by lazy { Tls.context(directory).serverSocketFactory }
     @Volatile private var requestedHost = settings.getProperty("host")
     @Volatile private var boundHost = requestedHost
-    val workspaceToken: String = UUID.randomUUID().toString()
+    private val retainedWorkspaceToken: String = UUID.randomUUID().toString()
+    val workspaceToken: String get() = if (active.get()?.resumable == true) retainedWorkspaceToken else ""
     private var inputTraceConfiguration: PhoneInputTraceConfig? = null
     fun installInputTraceConfiguration(config: PhoneInputTraceConfig?) { inputTraceConfiguration = config }
     private fun createSession(socket: SSLSocket, input: DataInputStream, resumable: Boolean = false): Session {
-        val homeContext = if (resumable) ProjectionContext(ownerEpoch, workspaceToken) else null
+        val homeContext = if (resumable) ProjectionContext(ownerEpoch, retainedWorkspaceToken) else null
         return Session(socket, input, directory, jar, timer, ownerEpoch, homeContext, ::scheduleAttachment) { original ->
             synchronized(admission) {
                 if (running.get() && active.get() === original && original.recognizeUserInput()) status("STREAMING")

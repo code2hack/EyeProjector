@@ -362,11 +362,14 @@ class PhoneSessionController private constructor(context: Context) {
     private fun scheduleDrain() {
         if (drainQueued.compareAndSet(false, true)) featureLane.execute { drainQueued.set(false); drain() }
     }
-    private fun drain(control: SessionControl.Request? = null, receipt: RemoteControlReceipt? = null): SessionState? {
+    private fun drain(originalControl: SessionControl.Request? = null, receipt: RemoteControlReceipt? = null,
+        presentationSource: Long? = null): SessionState? {
         val revision = synchronized(fastLock) {
             turnProducerVersion = contextAuthority.version
             localRevision.get()
         }
+        val control = if (presentationSource != null && presentationSource != turnProducerVersion)
+            originalControl?.copy(presentation = null) else originalControl
         try {
             if (!::controller.isInitialized) {
                 val attempts = SessionAttemptStore(File(featureFiles, "session-attempts.properties"))
@@ -377,7 +380,8 @@ class PhoneSessionController private constructor(context: Context) {
                 val journal = ActivationStore(File(featureFiles, "activation.properties"))
                 activation = PhoneActivationEngine(controller, journal::read, journal::write,
                     { if (store.pairedPeer() == null) "PAIRING_REQUIRED" else bootstrap.status().setup.takeIf { it != HostBootstrap.Setup.AVAILABLE }?.name },
-                    { bootstrap.status().projectionContext }, contextRevision = { synchronized(fastLock) { contextAuthority.version } })
+                    { bootstrap.status().projectionContext }, contextRevision = { synchronized(fastLock) { contextAuthority.version } },
+                    retainsWorkspace = { bootstrap.status().retainsWorkspace(it) })
                 synchronized(fastLock) {
                     // Capture only the journal owner observed BEFORE any feature effects. An initial
                     // offered ticket can be stopped before its alias is written; never bind it to a later H.
@@ -419,7 +423,7 @@ class PhoneSessionController private constructor(context: Context) {
             }
             val reply = control?.let { request ->
                 if (consumed) activation.consumeRemoteControl(receipt?.request ?: request)
-                else activation.command(request)
+                else activation.command(request, presentationSource)
             }
             synchronized(fastLock) { pendingRequest.getAndSet(null) }?.let(::applyLocalRequest)
             pendingForget.getAndSet(null)?.let { done ->
@@ -653,12 +657,13 @@ class PhoneSessionController private constructor(context: Context) {
     }
 
     private fun command(request: SessionControl.Request): SessionState {
+        val presentationSource = request.presentation?.let { synchronized(fastLock) { contextAuthority.version } }
         val key = request.remoteControlKey()
         // Capture before putIfAbsent/FIFO waits. Duplicates retain the first request's receipt.
         val arrived = key?.let { captureRemoteControl(request) }
         val original = if (key != null && arrived != null) remoteControls.putIfAbsent(key, arrived) ?: arrived else null
         return featureLane.submit<SessionState> {
-            val result = drain(request, original) ?: state().copy(detail = "ACTIVATION_STORAGE_PENDING")
+            val result = drain(request, original, presentationSource) ?: state().copy(detail = "ACTIVATION_STORAGE_PENDING")
             if (key != null && original != null && ::activation.isInitialized && activation.remoteControlRecorded(request))
                 remoteControls.remove(key, original)
             result
