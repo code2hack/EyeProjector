@@ -14,9 +14,11 @@ internal class PhoneTouchDispatcher(
         fun tap(event: Tap): Boolean
         fun scroll(event: Scroll): Boolean
     }
+    enum class Retirement { NO_CONTACT, CANCELED, UNCONFIRMED }
     private var closed = false
     private var geometry: Geometry? = null
     private var held: Touch? = null
+    private var canceling = false
     private var motionTarget: MotionTarget? = null
     val holding: Boolean get() = synchronized(lock) { held != null }
 
@@ -41,13 +43,13 @@ internal class PhoneTouchDispatcher(
 
     fun touch(event: Touch): Boolean = synchronized(outputLock) {
         val cancellation = synchronized(lock) {
-            if (closed) return false
+            if (closed || canceling) return false
             if (event.phase == Touch.Phase.CANCEL && held == null) return true
             if ((event.phase == Touch.Phase.DOWN || event.phase == Touch.Phase.MOVE) &&
                 event.target.geometry != geometry) return false
             if (event.phase == Touch.Phase.DOWN) prepareCancellation() else null
         }
-        cancellation?.invoke()
+        if (cancellation?.invoke() == false) return false
         val old: Touch?
         val target: MotionTarget?
         synchronized(lock) {
@@ -84,7 +86,7 @@ internal class PhoneTouchDispatcher(
             if (closed || size != geometry) return false
             prepareCancellation()
         }
-        cancellation?.invoke()
+        if (cancellation?.invoke() == false) return false
         val target = synchronized(lock) {
             if (closed || held != null || size != geometry) return false
             motionTarget
@@ -92,18 +94,43 @@ internal class PhoneTouchDispatcher(
         effect(target)
     }
 
-    /** Called under the state lock; detaches and captures only the original contact/target. */
+    /** Keep the original contact until its captured target accepts the terminal. */
     private fun prepareCancellation(): (() -> Boolean)? {
         val old = held ?: return null
-        held = null
+        if (canceling) return { false }
+        canceling = true
         val target = motionTarget
         val event = old.copy(phase = Touch.Phase.CANCEL)
-        return { target?.touch(event) ?: run { write(Scrcpy.touch(event)); true } }
+        return {
+            var accepted = false
+            try {
+                accepted = target?.touch(event) ?: run { write(Scrcpy.touch(event)); true }
+                accepted
+            } finally {
+                synchronized(lock) {
+                    if (accepted && held === old) held = null
+                    canceling = false
+                }
+            }
+        }
     }
 
     fun cancel(): Boolean = synchronized(outputLock) {
         val effect = synchronized(lock) { prepareCancellation() }
         effect?.invoke() ?: true
+    }
+
+    /** Seal this attachment's input and submit exactly its original terminal before handoff. */
+    fun retireForAttachment(): Retirement = synchronized(outputLock) {
+        val terminal = synchronized(lock) {
+            closed = true
+            prepareCancellation()
+        }
+        when (terminal?.invoke()) {
+            null -> Retirement.NO_CONTACT
+            true -> Retirement.CANCELED
+            false -> Retirement.UNCONFIRMED
+        }
     }
 
     fun close() = synchronized(outputLock) {

@@ -541,6 +541,8 @@ private class Session(
     @Volatile private var managedMediaCloseObserved = false
     @Volatile private var managedTransportRetired = false
     @Volatile private var heldInputRetired = false
+    @Volatile private var inputRetirementFailed = false
+    @Volatile private var heldContactRetirement = PhoneTouchDispatcher.Retirement.UNCONFIRMED
     @Volatile private var superseded = false
     @Volatile private var workspaceFailure = false
     @Volatile private var cameraRetirementFailed = false
@@ -1065,9 +1067,9 @@ private class Session(
         }
     }
 
-    fun attachmentCleanupFailed(): Boolean = managedTransportRetired && cameraRetirementFailed
-    fun readyForAttachment(): Boolean = managedTransportRetired && managedMediaCloseObserved && heldInputRetired
-    fun terminalAttachment(): Boolean = workspaceFailure || cameraRetirementFailed ||
+    fun attachmentCleanupFailed(): Boolean = managedTransportRetired && (cameraRetirementFailed || inputRetirementFailed)
+    fun readyForAttachment(): Boolean = managedTransportRetired && managedMediaCloseObserved && heldInputRetired && !inputRetirementFailed
+    fun terminalAttachment(): Boolean = workspaceFailure || attachmentCleanupFailed() ||
         (!superseded && stopReason == SessionStopReason.CONTROL_END)
 
     fun transferDisplayTo(successor: Session) {
@@ -1655,19 +1657,31 @@ private class Session(
                 HeldInputRelease.beforeTransportClose {
                     try {
                         try { phoneInput.sourceLost() }
-                        finally { try { inputControls.close() } finally { panelPower.close() } }
+                        finally {
+                            try {
+                                if (resumable) heldContactRetirement = inputControls.retireForAttachment()
+                                else inputControls.close()
+                            } finally { panelPower.close() }
+                        }
                     } finally {
                         originalObservation?.close()
                         heldInputRetired = true
                         if (resumable) attachmentChanged()
                     }
                 }
+                if (resumable && heldContactRetirement == PhoneTouchDispatcher.Retirement.UNCONFIRMED)
+                    inputRetirementFailed = true
             }
 
             phase("controlCloseMs") { runCatching { control?.close() } }
             phase("childReleaseMs") { server?.let { process ->
                 childRelease = OwnedChildRelease.release(process)
             } }
+            // Stock has no touch reply. A queued CANCEL only qualifies if the original
+            // control process drains the stream to EOF and exits without a signal.
+            if (resumable && legacyDisplay != null && heldContactRetirement == PhoneTouchDispatcher.Retirement.CANCELED &&
+                (childRelease?.steps?.firstOrNull()?.returned != true || runCatching { server?.exitValue() }.getOrNull() != 0))
+                inputRetirementFailed = true
         }
         val data = JSONObject().put("audio", "system-bluetooth").put("state", "SESSION_STOPPED").put("frames", frames.get()).put("touches", touches.get())
             .put("heldTouchFrames", heldTouchFrames.get()).put("rejectedHeldTouchFrames", rejectedHeldTouchFrames.get())
@@ -1677,6 +1691,8 @@ private class Session(
             .put("closePhases", phases).put("lastPingMonoNs", lastPingNs.get()).put("lastPongMonoNs", lastPongNs.get())
             .put("peerInputShutdownReturned", peerInputShutdownReturned ?: JSONObject.NULL)
             .put("peerCloseReturned", peerCloseReturned ?: JSONObject.NULL)
+            .put("heldContactRetirement", heldContactRetirement.name.takeIf { resumable } ?: JSONObject.NULL)
+            .put("inputRetirementFailed", inputRetirementFailed)
             .put("panelPower", panelPowerJson(panelPower.state()))
             .put("lastWriteChannel", lastWriteChannel.get()).put("writeStartedMonoNs", writes.active.get()?.startedMonoNs ?: 0L)
             .put("firstClose", firstCloseRequest.get()?.let(::closeObservation) ?: JSONObject.NULL)
