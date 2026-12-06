@@ -26,7 +26,8 @@ class RetainedReceiverSessionTest {
         override fun state(snapshot: ReceiverSessionOwner.Snapshot) { states.add(snapshot) }
         override fun input(source: ProjectionSession, event: ReceiverInput) { inputs.add(event) }
     }
-    internal inner class Fixture(withFeature: Boolean = false, directFeature: Boolean = false) : AutoCloseable {
+    internal inner class Fixture(withFeature: Boolean = false, directFeature: Boolean = false,
+        wrapOutput: (RetainedVideoOutput) -> ReceiverVideoOutput = { it }) : AutoCloseable {
         val feature = if (withFeature || directFeature) ReceiverActivationStore(temporary.newFolder().resolve("feature.properties")).also {
             it.startIncarnation()
             if (withFeature) {
@@ -57,7 +58,7 @@ class RetainedReceiverSessionTest {
             installRenderingCodec(codec)
             owner = ReceiverSessionOwner(temporary.newFolder().resolve("session"), null,
                 { queue.add(it) }, {}, resources::add, { _, event -> background.add(event) },
-                { presented, failed -> try { RetainedVideoOutput(presented, failed).also { output = it } }
+                { presented, failed -> try { wrapOutput(RetainedVideoOutput(presented, failed).also { output = it }) }
                     catch (error: Exception) { throw AssertionError("renderer construction", error) } },
                 startSession = { session ->
                     session.javaClass.getDeclaredField("output").apply { isAccessible = true }.set(session, DataOutputStream(bytes))
@@ -791,47 +792,65 @@ class RetainedReceiverSessionTest {
     }
 
     @Test fun delayedAdmittedGeometryAndWindowFromOldSessionCannotInvalidateRenderedReplacement() {
-        Fixture(directFeature = true).use { f ->
-            f.owner.presentation(f.view, true, false)
-            f.streaming()
-            f.pump()
-            val original = checkNotNull(f.owner.session)
-            val oldVideo = f.output
-            oldVideo.redraw()
-            oldVideo.currentPhoneTextureLatch() // The original GL callback is queued.
-            val oldWindow = checkNotNull(f.queue.poll(2, TimeUnit.SECONDS))
+        var firstOutput = true
+        var pendingClose: RetainedVideoOutput? = null
+        try {
+            Fixture(directFeature = true, wrapOutput = { output ->
+                if (!firstOutput) output else {
+                    firstOutput = false
+                    object : ReceiverVideoOutput by output {
+                        // Model an original camera borrower which delays the native output close.
+                        override fun close() { pendingClose = output }
+                    }
+                }
+            }).use { f ->
+                assertLateGeometryDoesNotRetirePresentedReplacement(f) { pendingClose }
+            }
+        } finally { pendingClose?.close() }
+    }
 
-            val geometry = ProjectionSession::class.java.getDeclaredField("onGeometry").apply { isAccessible = true }
-            @Suppress("UNCHECKED_CAST")
-            val callback = geometry.get(original) as (ProjectionSession, Geometry) -> Unit
-            val admitted = LinkedBlockingQueue<() -> Unit>()
-            geometry.set(original, { source: ProjectionSession, size: Geometry ->
-                // Pause after the real decoder admits this callback, before the receiver-wide effects.
-                admitted.add { callback(source, size) }
-                Unit
-            })
-            f.installRenderingCodec(MediaCodec())
-            original.receive(Frame(Wire.GEOMETRY, payload = Geometry(640, 480).bytes()))
-            val oldGeometry = checkNotNull(admitted.poll(2, TimeUnit.SECONDS))
+    private fun assertLateGeometryDoesNotRetirePresentedReplacement(f: Fixture, pendingClose: () -> RetainedVideoOutput?) {
+        f.owner.presentation(f.view, true, false)
+        f.streaming()
+        f.pump()
+        val original = checkNotNull(f.owner.session)
+        val oldVideo = f.output
+        oldVideo.redraw()
+        oldVideo.currentPhoneTextureLatch() // The original GL callback is queued.
+        val oldWindow = checkNotNull(f.queue.poll(2, TimeUnit.SECONDS))
 
-            val replacementCodec = MediaCodec()
-            f.installRenderingCodec(replacementCodec)
-            f.observation(SessionState("replacement-phone-owner", SessionPhase.AVAILABLE))
-            val replacement = checkNotNull(f.owner.session)
-            f.streaming()
-            assertNotSame(original, replacement)
-            assertSame(f.output.surface, replacementCodec.configuredSurface)
-            assertEquals(ReceiverUsabilityMode.PROJECTED, mode(replacement).mode)
+        val geometry = ProjectionSession::class.java.getDeclaredField("onGeometry").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val callback = geometry.get(original) as (ProjectionSession, Geometry) -> Unit
+        val admitted = LinkedBlockingQueue<() -> Unit>()
+        geometry.set(original, { source: ProjectionSession, size: Geometry ->
+            // Pause after the real decoder admits this callback, before the receiver-wide effects.
+            admitted.add { callback(source, size) }
+            Unit
+        })
+        f.installRenderingCodec(MediaCodec())
+        original.receive(Frame(Wire.GEOMETRY, payload = Geometry(640, 480).bytes()))
+        val oldGeometry = checkNotNull(admitted.poll(2, TimeUnit.SECONDS))
 
-            oldGeometry()
-            oldWindow()
-            f.pump()
-            assertSame(replacement, f.owner.session)
-            assertEquals("STREAMING", f.owner.snapshot().state)
-            assertEquals(size, f.owner.snapshot().geometry)
-            assertEquals(ReceiverUsabilityMode.PROJECTED, mode(replacement).mode)
-            assertTrue(replacement.navigate(Navigation.HOME))
-        }
+        val replacementCodec = MediaCodec()
+        f.installRenderingCodec(replacementCodec)
+        f.observation(SessionState("replacement-phone-owner", SessionPhase.AVAILABLE))
+        val replacement = checkNotNull(f.owner.session)
+        f.streaming()
+        assertNotSame(original, replacement)
+        assertSame(oldVideo, pendingClose())
+        assertFalse(oldVideo.surface.texture!!.released)
+        assertSame(f.output.surface, replacementCodec.configuredSurface)
+        assertEquals(ReceiverUsabilityMode.PROJECTED, mode(replacement).mode)
+
+        oldGeometry()
+        oldWindow()
+        f.pump()
+        assertSame(replacement, f.owner.session)
+        assertEquals("STREAMING", f.owner.snapshot().state)
+        assertEquals(size, f.owner.snapshot().geometry)
+        assertEquals(ReceiverUsabilityMode.PROJECTED, mode(replacement).mode)
+        assertTrue(replacement.navigate(Navigation.HOME))
     }
 
     @Test fun actualEglContextFailureReleasesLocksAndThreadEvenWhenCleanupFails() {
