@@ -75,8 +75,12 @@ class VideoStreamTimeoutTest {
         fun offer(data: ByteArray) { data.forEach { incoming.add(it.toInt() and 0xff) } }
         fun request(): Int = Wire.readRequest(DataInputStream(written.toByteArray().inputStream()))
         fun attachment(): StreamAttachmentRequest = attachmentInput().use(StreamAttachmentRequest::read)
-        fun frames(): List<Frame> = attachmentInput().use { input ->
-            StreamAttachmentRequest.read(input)
+        fun frames(): List<Frame> = DataInputStream(written.toByteArray().inputStream()).use { input ->
+            when (Wire.readRequest(input)) {
+                Wire.ATTACH_STREAM -> StreamAttachmentRequest.read(input)
+                Wire.STREAM -> Unit
+                else -> error("Expected media request")
+            }
             buildList {
                 while (input.available() > 0) {
                     try { add(Wire.readFrame(input)) }

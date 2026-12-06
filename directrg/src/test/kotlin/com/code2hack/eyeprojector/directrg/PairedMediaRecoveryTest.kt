@@ -23,6 +23,28 @@ import org.junit.rules.TemporaryFolder
 class PairedMediaRecoveryTest {
     @get:Rule val temporary = TemporaryFolder()
 
+    @Test fun mediaOperationFollowsNegotiatedSupportForEachCurrentPeer() {
+        Fixture(initialSupport = false, initialPhase = SessionPhase.AVAILABLE).use { f ->
+            val legacy = f.media(1, Wire.STREAM)
+            assertNotNull(f.owner.snapshot().peer?.activation?.directive)
+            assertTrue(f.power(legacy).interactive)
+
+            f.supportsStreamAttachment = true
+            f.phase = SessionPhase.STREAMING
+            f.epoch = "matched-phone"
+            val matched = f.attachment(2)
+            assertEquals("matched-phone", matched.attachment().ownerEpoch)
+            assertEquals(1L, matched.attachment().attempt)
+            assertTrue(f.power(matched).interactive)
+
+            f.supportsStreamAttachment = false
+            f.phase = SessionPhase.AVAILABLE
+            f.epoch = "other-legacy-phone"
+            assertTrue(f.power(f.media(3, Wire.STREAM)).interactive)
+            assertEquals("other-legacy-phone", f.owner.snapshot().epoch)
+        }
+    }
+
     @Test fun brokenMediaRejoinsStaleStreamingWhileAsleepAfterADeclinedAttempt() {
         Fixture().use { f ->
             val first = f.attachment(1)
@@ -61,6 +83,10 @@ class PairedMediaRecoveryTest {
             assertNotSame(original, next)
             assertNull(next.geometry)
             assertFalse(original.navigate(Navigation.HOME))
+            assertEquals("The same demand must stay asleep across reattachment", 1, f.wakes.get())
+            f.frame(replacement, Frame(Wire.RECEIVER_WAKE, payload =
+                StreamWake.encode(ActivationDirective("H", true, 2, "retained"))))
+            f.await("a genuine new Lock/Wake revision still requests wake") { f.wakes.get() == 2 }
 
             f.installCodec()
             val configs = f.configs.get()
@@ -182,7 +208,10 @@ class PairedMediaRecoveryTest {
         }
     }
 
-    private inner class Fixture : AutoCloseable {
+    private inner class Fixture(
+        initialSupport: Boolean = true,
+        initialPhase: SessionPhase = SessionPhase.STREAMING,
+    ) : AutoCloseable {
         val journal = temporary.newFolder().resolve("receiver.properties")
         val store = ReceiverActivationStore(journal)
         val scope = ReceiverLaunchScope("scope", "trigger", 1)
@@ -198,7 +227,8 @@ class PairedMediaRecoveryTest {
         @Volatile var refuseNext = false
         @Volatile var awake = true
         @Volatile var epoch = "retained"
-        @Volatile var phase = SessionPhase.STREAMING
+        @Volatile var phase = initialPhase
+        @Volatile var supportsStreamAttachment = initialSupport
 
         val owner: ReceiverSessionOwner
         init {
@@ -225,7 +255,7 @@ class PairedMediaRecoveryTest {
                             ActivationDirective("H", true, 1, ownerEpoch),
                             (request.intent?.triggerId ?: request.cancelTrigger?.triggerId)?.let {
                                 TriggerReceipt(it, "H", if (request.cancelTrigger == null) TriggerDisposition.MAPPED else TriggerDisposition.CANCELED)
-                            }, request.cancelActivation?.activationId))
+                            }, request.cancelActivation?.activationId), supportsStreamAttachment = supportsStreamAttachment)
                     }, { delivery.add(it) }, store)
                 }, interactiveState = { awake }, connectMedia = {
                     Peer(setupTimeoutMs = 1000).also { peer ->
@@ -266,6 +296,13 @@ class PairedMediaRecoveryTest {
                 peers.getOrNull(number - 1)?.let { runCatching { it.attachment() }.isSuccess } == true
             }
             return peers[number - 1]
+        }
+
+        fun media(number: Int, operation: Int): Peer {
+            await("media operation $number") {
+                peers.getOrNull(number - 1)?.let { runCatching { it.request() }.isSuccess } == true
+            }
+            return peers[number - 1].also { assertEquals(operation, it.request()) }
         }
 
         fun sleep() {
