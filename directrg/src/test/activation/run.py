@@ -53,7 +53,7 @@ if a.retained:
              'PairedMediaRecoveryTest','VideoStreamTimeoutTest','VideoSilenceTest','SessionAttachmentTest',
              'VideoReadinessTest','ReadinessSessionTest','ReceiverPowerTest','CameraProjectionDispatchTest']
     files=[glass/(n+'.kt') for n in names]
-    files += [protocol/n for n in ['Wire.kt','StreamAttachmentRequest.kt']]
+    files += [protocol/n for n in ['Wire.kt','StreamAttachmentRequest.kt','SessionControl.kt','SessionState.kt']]
     files += sorted((tests/'android').rglob('*.kt'))+sorted((tests/'org/json').glob('*.kt'))
     files += [root/'directrg/src/test/native-swipe-navigation/doubles/Content.kt']
     files += [tests/'com/code2hack/eyeprojector/directrg'/(n+'.kt') for n in classes if n!='ReceiverDisconnectTest']
@@ -64,7 +64,8 @@ if a.retained:
     provenance=[glass/'ReceiverActivity.kt',suite/'feedback_source.py',suite/'ReceiverDisconnectBoundary.kt',Path(__file__).resolve(),root/'directhost/src/test/hid/run.py']
     support=out/'unchanged-helpers.jar'
     excluded=names+['ReceiverActivity','ReceiverSessionService','ControlOutcomeLog','ControlObservation','ControlOpen','PairedSessionClientKt',
-                    'Wire','WireKt','Frame','Geometry','Scrcpy','ScrcpyRecord','StreamAttachmentRequest']
+                    'Wire','WireKt','Frame','Geometry','Scrcpy','ScrcpyRecord','StreamAttachmentRequest',
+                    'SessionControl','SessionState','SessionPhase','AttemptReceipt','AttemptDisposition']
     with zipfile.ZipFile(a.helpers_jar) as source,zipfile.ZipFile(support,'w') as target:
         for name in source.namelist():
             base=name.rsplit('/',1)[-1].split('$',1)[0].removesuffix('.class')
