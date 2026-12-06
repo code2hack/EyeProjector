@@ -14,6 +14,7 @@ class HostBootstrap(initialContext: ProjectionContext, initialPublishedContext: 
         val sessionEpoch: String = "", val rejectedEpoch: String? = null, val projectionToken: String = "",
         val workspaceToken: String = "") {
         val projectionContext get() = ProjectionContext(sessionEpoch, projectionToken)
+        internal fun retainsWorkspace(ownerEpoch: String) = ownerEpoch == sessionEpoch && workspaceToken.isNotEmpty()
     }
     data class Call(val kind: String, val expected: ProjectionContext, val packageName: String? = null,
         val value: Double? = null, val foregroundAtDispatch: String? = null, val complete: (Any?) -> Unit)

@@ -14,6 +14,7 @@ internal class PhoneActivationEngine(
     private val context: () -> ProjectionContext,
     private val newId: () -> String = { UUID.randomUUID().toString() },
     private val contextRevision: () -> Long = { 0L },
+    private val retainsWorkspace: (String) -> Boolean = { false },
 ) {
     val local = PhoneActivationOwner<ProjectionContext>()
     @Volatile var journal = read(); private set
@@ -196,7 +197,7 @@ internal class PhoneActivationEngine(
         return result.copy(activation = result.activation?.copy(cancelAcknowledged = request.cancelActivation?.activationId))
     }
 
-    fun command(request: SessionControl.Request): SessionState {
+    fun command(request: SessionControl.Request, presentationSource: Long? = null): SessionState {
         if (consumedRemoteControl(request)) return consumeRemoteControl(request)
         request.incarnation?.let { incoming ->
             val old = journal.incarnation
@@ -238,7 +239,8 @@ internal class PhoneActivationEngine(
             }
         }
         reconcilePresentationContext()
-        request.presentation?.let(::observePresentation)
+        if (presentationSource == null || presentationSource == lastContextRevision)
+            request.presentation?.let(::observePresentation)
         // Feature START is driven by the durable desired owner. Legacy attempt cleanup stays core-only.
         val coreRequest = if (incoming != null && request.operation == SessionControl.Operation.START)
             request.copy(operation = SessionControl.Operation.STATUS) else request
@@ -308,9 +310,11 @@ internal class PhoneActivationEngine(
         if (now != lastContext || changedSource) {
             lastContext = now; lastContextRevision = revision; presentation = null; inputPresentation = null
             localAttempt?.let(local::invalidatePresentation)
-            // A fresh source generation solicits new Receiver presentation for the SAME original D/H.
-            // This is a correlation change, never a release witness or a new backend/session owner.
-            if (changedSource) journal.current?.takeIf { it.desired && it.attempt != null }?.let { c ->
+            // Typed reattachment already publishes fresh Receiver presentation for this workspace.
+            // Only explicit wake demand should advance its wake revision.
+            if (changedSource) journal.current?.takeIf {
+                it.desired && it.attempt != null && !retainsWorkspace(it.ownerEpoch)
+            }?.let { c ->
                 save(journal.copy(current = c.copy(wakeRevision = c.wakeRevision + 1)))
                 demandPending = true
             }
