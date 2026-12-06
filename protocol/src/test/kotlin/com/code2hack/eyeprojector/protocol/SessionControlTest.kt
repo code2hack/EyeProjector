@@ -242,6 +242,8 @@ class SessionControlTest {
         val p = phone.ensureIdentity()
         val g = glasses.ensureIdentity()
         val status = SessionState("owner", SessionPhase.AVAILABLE)
+        val unbound = PresentationReport("activation", "owner", 1, ReceiverIncarnation("receiver", 1),
+            2, ReceiverUsabilityMode.PROJECTED)
         val reports = AtomicInteger()
         val requests = AtomicInteger()
         val receiver = object : AdbSetup.Receiver {
@@ -263,12 +265,12 @@ class SessionControlTest {
                             assertNull(report)
                             reports.incrementAndGet()
                             null
-                        }) { status }
+                        }) { incoming -> assertNull(incoming.presentation); status }
                     }
                 })
                 assertEquals(status.copy(supportsStreamAttachment = true),
                     SessionControl.exchange(glasses.directory, glasses.pairedPeer()!!,
-                        SessionControl.Request(SessionControl.Operation.STATUS), receiver) {})
+                        SessionControl.Request(SessionControl.Operation.STATUS, presentation = unbound), receiver) {})
                 result.get(8, TimeUnit.SECONDS)
                 assertEquals(1, reports.get())
                 assertEquals(1, requests.get())

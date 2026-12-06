@@ -143,7 +143,7 @@ internal class Bridge(
     private val release = OwnedRelease()
     private val admission = Any()
     private val active = AtomicReference<Session?>()
-    private data class Attachment(val socket: SSLSocket, val input: DataInputStream)
+    private data class Attachment(val socket: SSLSocket, val input: DataInputStream, val request: StreamAttachmentRequest)
     private val attachmentOrder = StreamAttachmentOrder(ownerEpoch)
     private val attachmentWorker = Executors.newSingleThreadExecutor { Thread(it, "eyeprojector-attachment") }
     private var attachmentScheduled = false
@@ -163,9 +163,9 @@ internal class Bridge(
     val workspaceToken: String get() = if (active.get()?.resumable == true) retainedWorkspaceToken else ""
     private var inputTraceConfiguration: PhoneInputTraceConfig? = null
     fun installInputTraceConfiguration(config: PhoneInputTraceConfig?) { inputTraceConfiguration = config }
-    private fun createSession(socket: SSLSocket, input: DataInputStream, resumable: Boolean = false): Session {
-        val homeContext = if (resumable) ProjectionContext(ownerEpoch, retainedWorkspaceToken) else null
-        return Session(socket, input, directory, jar, timer, ownerEpoch, homeContext, ::scheduleAttachment) { original ->
+    private fun createSession(socket: SSLSocket, input: DataInputStream, attachment: StreamAttachmentRequest? = null): Session {
+        val homeContext = attachment?.let { ProjectionContext(ownerEpoch, retainedWorkspaceToken) }
+        return Session(socket, input, directory, jar, timer, ownerEpoch, homeContext, attachment, ::scheduleAttachment) { original ->
             synchronized(admission) {
                 if (running.get() && active.get() === original && original.recognizeUserInput()) status("STREAMING")
             }
@@ -281,7 +281,7 @@ internal class Bridge(
                         if (!running.get() || !launchOperationsAccepted || current?.resumable == false ||
                             !attachmentOrder.admit(request)) return
                         val previous = pendingAttachment
-                        pendingAttachment = Attachment(socket, input)
+                        pendingAttachment = Attachment(socket, input, request)
                         transferred = true
                         current?.markSuperseded()
                         scheduleAttachment()
@@ -349,7 +349,7 @@ internal class Bridge(
                 pendingAttachment = null
                 attachment = next
                 try {
-                    session = createSession(next.socket, next.input, resumable = true)
+                    session = createSession(next.socket, next.input, next.request)
                 } catch (error: Exception) {
                     // This open died before it owned anything. The detached original stays available.
                     return
@@ -504,10 +504,12 @@ private class Session(
     private val timer: java.util.concurrent.ScheduledExecutorService,
     private val ownerEpoch: String,
     private val homeContext: ProjectionContext?,
+    private val attachmentRequest: StreamAttachmentRequest?,
     private val attachmentChanged: () -> Unit,
     private val firstFrame: (Session) -> Unit,
 ) : Closeable, CapturedProjection {
-    val resumable: Boolean get() = homeContext != null
+    val resumable: Boolean get() = attachmentRequest != null
+    @Volatile private var attachmentWelcomed = false
     private val running = AtomicBoolean(true)
     private val release = OwnedRelease()
     private val resources = Any()
@@ -891,6 +893,13 @@ private class Session(
         modeOwner = owner
         owner?.onSession(context.ownerEpoch,context.projectionToken,object : IPhoneInputSession.Stub() {
             override fun active() = running.get()
+            override fun acceptsPresentation(incarnationId: String, incarnationSequence: Long, hasAttempt: Boolean,
+                attachmentAttempt: Long): Boolean {
+                if (!running.get()) return false
+                val request = attachmentRequest ?: return !hasAttempt
+                return attachmentWelcomed && hasAttempt && request.attempt == attachmentAttempt &&
+                    request.incarnation.id == incarnationId && request.incarnation.sequence == incarnationSequence
+            }
             override fun edge(routeId: Long, typedEdge: ByteArray, regionId: String, word: Long) {
                 phoneHidStampedEdge(routeId,PhoneHidEdge.from(typedEdge),regionId,word)
             }
@@ -1343,7 +1352,7 @@ private class Session(
     }
 
     private fun runStream(local: LocalServerSocket, startup: java.util.concurrent.ScheduledFuture<*>) {
-        writeStreamWelcome(peer, output)
+        sendWelcome()
         val initialPower = Wire.readFrame(input)
         require(initialPower.channel == Wire.RECEIVER_POWER && initialPower.stamp == 0L)
         observeReceiverPower(ReceiverPower.from(initialPower.payload))
@@ -1481,6 +1490,11 @@ private class Session(
             if (failure == null) close(if (superseded) SessionStopReason.REPLACED else reason) else closeSafely(reason, failure)
             runCatching { recordVideoPower() }
         }
+    }
+
+    private fun sendWelcome() {
+        writeStreamWelcome(peer, output)
+        attachmentWelcomed = true
     }
 
     private fun produceVideo(active: Boolean) = useCapture {

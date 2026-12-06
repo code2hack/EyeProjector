@@ -381,7 +381,8 @@ class PhoneSessionController private constructor(context: Context) {
                 activation = PhoneActivationEngine(controller, journal::read, journal::write,
                     { if (store.pairedPeer() == null) "PAIRING_REQUIRED" else bootstrap.status().setup.takeIf { it != HostBootstrap.Setup.AVAILABLE }?.name },
                     { bootstrap.status().projectionContext }, contextRevision = { synchronized(fastLock) { contextAuthority.version } },
-                    retainsWorkspace = { bootstrap.status().retainsWorkspace(it) })
+                    retainsWorkspace = { bootstrap.status().retainsWorkspace(it) },
+                    admitsPresentation = bootstrap.modeOwner::acceptsPresentation)
                 synchronized(fastLock) {
                     // Capture only the journal owner observed BEFORE any feature effects. An initial
                     // offered ticket can be stopped before its alias is written; never bind it to a later H.

@@ -61,6 +61,8 @@ class PhoneHidV04Test {
                     override fun wake(directive: ByteArray) = Unit
                     override fun asBinder(): android.os.IBinder? = null
                     override fun active() = sourceActive
+                    override fun acceptsPresentation(incarnationId: String, incarnationSequence: Long, hasAttempt: Boolean,
+                        attachmentAttempt: Long) = false
                     override fun edge(routeId: Long, typedEdge: ByteArray, regionId: String, word: Long) {
                         assertEquals("original-fixture", regionId); assertEquals(1L, word)
                         merger.stampedEdge(routeId, PhoneHidEdge.from(typedEdge)) { _, _ -> ownerEpoch == owner }

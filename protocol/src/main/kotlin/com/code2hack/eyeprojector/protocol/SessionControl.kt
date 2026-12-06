@@ -76,7 +76,10 @@ object SessionControl {
             val protocol = socket.applicationProtocol
             val input = DataInputStream(it.inputStream)
             val output = DataOutputStream(it.outputStream)
-            val request = readRequest(input, supportsAttachment(protocol))
+            val attachment = supportsAttachment(protocol)
+            val decoded = readRequest(input, attachment)
+            val request = if (attachment && decoded.presentation != null && decoded.presentation.attachmentAttempt == null)
+                decoded.copy(presentation = null) else decoded
             if (protocol == AdbSetup.SETTINGS_ALPN) AdbSetup.discardSettingsReport(input)
             val pairing = protocol == ATTACHMENT_ADB || protocol == AdbSetup.ALPN
             val directAdb = pairing || protocol == AdbSetup.SWITCH_ALPN
