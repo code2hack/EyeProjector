@@ -18,7 +18,7 @@ names=['ProjectionSession','ReceiverSessionOwner','ReceiverActivationStore','Pai
        'SessionAttachment','StatePublisher','VideoReadiness','VideoClock','HeldTouchTransport','OrderedControlDispatcher','LatestHeadPointer',
        'CompletedReceiverInput','SessionPresentation','HeadPointerModel','HeadOrientation','HeldPointerDispatcher','PadGestureRecognizer']
 files=[glass/(n+'.kt') for n in names]
-files += [protocol/n for n in ['SessionControl.kt','SessionState.kt','ActivationControl.kt','ReceiverUsability.kt','Wire.kt','PhoneInput.kt','Touch.kt','LayoutScale.kt']]
+files += [protocol/n for n in ['SessionControl.kt','SessionState.kt','ActivationControl.kt','ReceiverUsability.kt','Wire.kt','StreamAttachmentRequest.kt','PhoneInput.kt','Touch.kt','LayoutScale.kt']]
 classes=['ReceiverUsabilityTest','RetainedReceiverSessionTest','ProjectionInputTest','HeadPointerExpiryTest','PhoneFusionTest','SessionCloseCompletionTest']
 files += [tests/'com/code2hack/eyeprojector/directrg'/(n+'.kt') for n in classes]
 classes += ['ReceiverStartupTest']
@@ -48,9 +48,12 @@ if a.retained:
     if a.helpers_jar is None:p.error('--retained requires --helpers-jar from a declared CLOSED check')
     import zipfile, feedback_source
     names=['ProjectionSession','ReceiverSessionOwner','PairedSessionClient','OrderedControlDispatcher',
-           'LatestHeadPointer','SessionAttachment','ReceiverActivationStore']
-    classes=['RetainedReceiverSessionTest','ReceiverUsabilityTest','PairedSessionClientTest','ReceiverDisconnectTest']
+           'LatestHeadPointer','SessionAttachment','ReceiverActivationStore','SurfaceDecoder','VideoReadiness','RetainedVideoOutput']
+    classes=['RetainedReceiverSessionTest','ReceiverUsabilityTest','PairedSessionClientTest','ReceiverDisconnectTest',
+             'PairedMediaRecoveryTest','VideoStreamTimeoutTest','VideoSilenceTest','SessionAttachmentTest',
+             'VideoReadinessTest','ReadinessSessionTest','ReceiverPowerTest']
     files=[glass/(n+'.kt') for n in names]
+    files += [protocol/n for n in ['Wire.kt','StreamAttachmentRequest.kt']]
     files += sorted((tests/'android').rglob('*.kt'))+sorted((tests/'org/json').glob('*.kt'))
     files += [root/'directrg/src/test/native-swipe-navigation/doubles/Content.kt']
     files += [tests/'com/code2hack/eyeprojector/directrg'/(n+'.kt') for n in classes if n!='ReceiverDisconnectTest']
@@ -60,7 +63,8 @@ if a.retained:
     files += [generated]
     provenance=[glass/'ReceiverActivity.kt',suite/'feedback_source.py',suite/'ReceiverDisconnectBoundary.kt',Path(__file__).resolve(),root/'directhost/src/test/hid/run.py']
     support=out/'unchanged-helpers.jar'
-    excluded=names+['ReceiverActivity','ReceiverSessionService','ControlOutcomeLog','ControlObservation','ControlOpen','PairedSessionClientKt']
+    excluded=names+['ReceiverActivity','ReceiverSessionService','ControlOutcomeLog','ControlObservation','ControlOpen','PairedSessionClientKt',
+                    'Wire','WireKt','Frame','Geometry','Scrcpy','ScrcpyRecord','StreamAttachmentRequest']
     with zipfile.ZipFile(a.helpers_jar) as source,zipfile.ZipFile(support,'w') as target:
         for name in source.namelist():
             base=name.rsplit('/',1)[-1].split('$',1)[0].removesuffix('.class')
@@ -91,7 +95,7 @@ if support:
         result['callerProvenance'].append({'path':str(f.relative_to(root)),'snapshot':str(dest),'sha256':sha(dest)})
     result['scope']='Fresh actual owner/client/session, canonical tests and exact extracted Disconnect/fixture/finishing/destructor bodies on explicit OS/UI/codec/GL/TLS transport boundaries. CLOSED cached helper classes declared by hash; no SDK/device/release proof.'
 try:
-    for phase,limit in [('compile',90),('run',30)]:
+    for phase,limit in [('compile',90),('run',60 if a.retained else 30)]:
         with (out/(phase+'.log')).open('w') as log:r=subprocess.run(commands[phase],stdout=log,stderr=subprocess.STDOUT,timeout=limit,cwd=out)
         result[phase+'Exit']=r.returncode;print((out/(phase+'.log')).read_text(),end='')
         if r.returncode:break

@@ -36,6 +36,7 @@ class ProjectionSession(
     private val onWake: (ProjectionSession, ActivationDirective) -> Unit = { _, _ -> },
     private val interactiveState: () -> Boolean = { true },
     private val deliverState: (() -> Unit) -> Unit = { it() },
+    private val attachmentRequest: StreamAttachmentRequest? = null,
 ) : Closeable {
     private val running = AtomicBoolean(true)
     // TLS initialization stays on the connection worker. Camera roles retain this projection's
@@ -96,6 +97,7 @@ class ProjectionSession(
     // Guarded by closeLock; nested replacement frames share the outer publication gate.
     private var stateGate: StatePublisher.Gate? = null
     private val writing = AtomicLong()
+    private val mediaHeartbeat = attachmentRequest?.let { MediaHeartbeat() }
     @Volatile private var socket: SSLSocket? = null
     @Volatile private var output: DataOutputStream? = null
     @Volatile private var decoder: SurfaceDecoder? = null
@@ -133,6 +135,7 @@ class ProjectionSession(
     /** Read-only diagnostic provenance; neither accessor publishes or allocates a revision. */
     internal val observationStartedMonoNs: Long get() = started
     internal fun observationUsability(): ReceiverUsability? = sourceUsability
+    internal fun transportActive(): Boolean = running.get()
     internal fun projectedVideoReady(): Boolean = sourcePower.interactive && videoReadiness.ready
     private val stats = JSONObject().put("state", "CONNECTING").put("audio", "system-bluetooth")
     private var packets = 0L
@@ -284,9 +287,13 @@ class ProjectionSession(
         else if (!wasInteractive) minimumGeometryRevision = sourcePower.revision
     }
     private fun writeFrameLocked(frame: Frame) {
+        watchWrite { Wire.writeFrame(output ?: error("No authenticated connection"), frame) }
+    }
+
+    private inline fun watchWrite(write: () -> Unit) {
         check(running.get())
         writing.set(System.nanoTime())
-        try { Wire.writeFrame(output ?: error("No authenticated connection"), frame) }
+        try { write() }
         finally { writing.set(0) }
     }
     private fun send(frame: Frame) = synchronized(outputLock) {
@@ -318,8 +325,13 @@ class ProjectionSession(
                 val peer = connectPeer?.invoke(directory) ?: Tls.connect(directory, projectionTlsContext())
                 socket = peer
                 if (!running.get()) { peer.close(); return@Thread }
-                output = DataOutputStream(peer.outputStream)
-                Wire.writeRequest(output!!, Wire.STREAM)
+                val request = DataOutputStream(peer.outputStream)
+                output = request
+                if (attachmentRequest != null) watchWrites()
+                watchWrite {
+                    Wire.writeRequest(request, if (attachmentRequest == null) Wire.STREAM else Wire.ATTACH_STREAM)
+                    attachmentRequest?.write(request)
+                }
                 val input = DataInputStream(peer.inputStream)
                 Wire.readWelcome(input)
                 // Tls.connect's finite read deadline belongs to setup. Once this STREAM is
@@ -346,11 +358,8 @@ class ProjectionSession(
                         heartbeat()
                     }
                     catch (_: Exception) { closeWithState("DISCONNECTED") }
-                }, 0, 1, TimeUnit.SECONDS)
-                timer.scheduleWithFixedDelay({
-                    val since = writing.get()
-                    if (since != 0L && System.nanoTime() - since > 2_000_000_000L) closeWithState("WRITE_STALLED")
-                }, 250, 250, TimeUnit.MILLISECONDS)
+                }, 0, HEARTBEAT_INTERVAL_NS, TimeUnit.NANOSECONDS)
+                if (attachmentRequest == null) watchWrites()
                 while (running.get()) {
                     val readBegin = System.nanoTime()
                     val frame = try { Wire.readFrame(input) } finally {
@@ -368,8 +377,21 @@ class ProjectionSession(
         }, "eyeprojector-receiver").start()
     }
 
-    internal fun heartbeat(nowNs: Long = System.nanoTime()) {
-        send(Frame(Wire.PING, System.nanoTime()))
+    private fun watchWrites() {
+        timer.scheduleWithFixedDelay({
+            val since = writing.get()
+            if (since != 0L && System.nanoTime() - since > 2_000_000_000L) closeWithState("WRITE_STALLED")
+        }, 250, 250, TimeUnit.MILLISECONDS)
+    }
+
+    internal fun heartbeat(nowNs: Long = System.nanoTime(), elapsedNs: Long = SystemClock.elapsedRealtimeNanos()) {
+        if (!running.get()) return
+        val stamp = System.nanoTime()
+        if (mediaHeartbeat?.beginProbe(stamp, elapsedNs) == false) {
+            closeWithState("TRANSPORT_STALLED")
+            return
+        }
+        send(Frame(Wire.PING, stamp))
         val expiry = videoReadiness.expiry(nowNs)
         if (expiry != null) closeWithState("VIDEO_STALLED", expiry) else record()
     }
@@ -384,7 +406,7 @@ class ProjectionSession(
             Wire.GEOMETRY -> {
                 val data = DataInputStream(frame.payload.inputStream())
                 val size = Geometry(data.readInt(), data.readInt())
-                replaceDecoder(size, frame.stamp)
+                decode { replaceDecoder(size, frame.stamp) }
             }
             Wire.VIDEO -> {
                 require(frame.stamp >= 0)
@@ -402,13 +424,16 @@ class ProjectionSession(
                     if (lastHash?.contentEquals(hash) != true) changes++
                     lastHash = hash
                 }
-                try { target.enqueue(packet, System.nanoTime()) }
-                catch (error: Exception) {
-                    // Sleep can interrupt a read already admitted to the original decoder.
-                    if (decoder === target && decoderEpoch != null && running.get()) throw error
+                decode {
+                    try { target.enqueue(packet, System.nanoTime()) }
+                    catch (error: Exception) {
+                        // Sleep can interrupt a read already admitted to the original decoder.
+                        if (decoder === target && decoderEpoch != null && running.get()) throw error
+                    }
                 }
             }
             Wire.PONG -> synchronized(this) {
+                mediaHeartbeat?.reply(frame.stamp)
                 val delay = (System.nanoTime() - frame.stamp) / 1e6
                 // RTT is a diagnostic. Congestion or sleep can delay an otherwise valid
                 // reply; a late sample must not disconnect the projection being measured.
@@ -427,6 +452,15 @@ class ProjectionSession(
             Wire.CAMERA_USE -> { require(frame.stamp == 0L); cameraUses.observe(CameraFeed.readUseMessage(frame.payload)) }
             Wire.CAMERA_PROGRESS -> { require(frame.stamp == 0L); cameraUses.observeProgress(CameraFeed.readProgress(frame.payload)) }
             else -> error("Unnegotiated media")
+        }
+    }
+
+    private inline fun decode(action: () -> Unit) {
+        try { action() }
+        catch (error: Exception) {
+            if (attachmentRequest == null) throw error
+            failure(error)
+            closeWithState("DECODE_FAILED")
         }
     }
 
@@ -571,4 +605,27 @@ class ProjectionSession(
         state(value)
     }
     override fun close() = closeWithState("STOPPED")
+}
+
+private const val HEARTBEAT_INTERVAL_NS = 1_000_000_000L
+// Allow the Phone's bounded startup to finish before judging its control reader unreachable.
+private const val UNANSWERED_HEARTBEATS = 10
+
+private class MediaHeartbeat {
+    private val pending = ArrayDeque<Long>()
+    private var lastProbeNs: Long? = null
+
+    @Synchronized fun beginProbe(stamp: Long, elapsedNs: Long): Boolean {
+        // elapsedRealtime includes suspend. A delayed timer starts with a fresh probe.
+        if (lastProbeNs?.let { elapsedNs - it >= 2 * HEARTBEAT_INTERVAL_NS } == true) pending.clear()
+        if (pending.size >= UNANSWERED_HEARTBEATS) return false
+        lastProbeNs = elapsedNs
+        pending.addLast(stamp)
+        return true
+    }
+
+    @Synchronized fun reply(stamp: Long) {
+        // The Phone may coalesce responses. Any outstanding matching PONG proves the round trip.
+        if (stamp in pending) pending.clear()
+    }
 }

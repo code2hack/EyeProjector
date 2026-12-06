@@ -15,6 +15,7 @@ import java.util.IdentityHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLSocket
 
 /** Serialized on the service's main thread; no Activity is a transport/session owner. */
 internal class ReceiverSessionOwner(
@@ -35,6 +36,7 @@ internal class ReceiverSessionOwner(
     },
     private val cameraOwner: ReceiverCameraOwner? = null,
     private val interactiveState: () -> Boolean = { true },
+    private val connectMedia: ((File) -> SSLSocket)? = null,
 ) : Closeable {
     companion object {
         @Volatile internal var windowPresentationObserver: WindowPresentationObserver? = null
@@ -53,6 +55,8 @@ internal class ReceiverSessionOwner(
         val requested: Boolean, val state: String, val geometry: Geometry?, val activationId: String? = null)
 
     private val attachment = SessionAttachment()
+    private var pairedMedia = false
+    private var attachmentAttempt = 0L
     private var listener: View? = null
     @Volatile private var window: Surface? = null
     private val windowGeneration = AtomicLong()
@@ -108,6 +112,7 @@ internal class ReceiverSessionOwner(
     private var lastReport: List<Any?>? = null
     private var lastPublishedInputRevision = -1L
     private var lastWake: ReceiverDemand? = null
+    private var lastAttachedDemand: ReceiverDemand? = null
     private val pendingCancellations = linkedMapOf<Pair<String?, String?>, () -> Unit>()
     private var pendingLaunch: ReceiverLaunchScope? = null
     var inputRevision = 0L
@@ -138,10 +143,13 @@ internal class ReceiverSessionOwner(
         private set
     private val client = clientFactory(::observePeer) {
         if (!closed && session == null) {
-            requested = feature?.intent() != null || feature?.directive?.desired == true
+            requested = connectionDesired()
             mediaState = if (requested) "RETRYING_PEER" else "PEER_UNAVAILABLE"; publish()
         }
     }
+
+    private fun connectionDesired(): Boolean = feature?.intent() != null ||
+        feature?.directive?.let { feature.permits(it) } == true
 
 
     fun openWirelessDebugging(): Boolean = listener?.openWirelessDebugging() == true
@@ -282,9 +290,12 @@ internal class ReceiverSessionOwner(
         val store = feature ?: return
         val directive = store.directive ?: return
         val key = store.demand(directive) ?: return
+        if (pairedMedia && attachment.epoch == key.ownerEpoch && session?.transportActive() == true)
+            lastAttachedDemand = key
         if (store.permits(directive) && lastWake != key) {
             lastWake = key
-            wake(directive)
+            // Changing the workspace for the same demand does not wake a sleeping receiver.
+            if (interactiveState() || lastAttachedDemand?.copy(ownerEpoch = key.ownerEpoch) != key) wake(directive)
         }
     }
 
@@ -293,16 +304,34 @@ internal class ReceiverSessionOwner(
         wakeIfPending()
         if (state.phase == SessionPhase.UNKNOWN) { peer = state; publish(); return }
         peer = state
-        if (session != null && (attachment.epoch != state.epoch || !state.phase.active)) disconnect(false)
-        if (state.phase.active && session == null) { requested = true; mediaState = "CONNECTING" }
-        if (state.phase == SessionPhase.STOPPING) { requested = false; mediaState = "STOPPING" }
+        val matched = feature != null && state.activation != null
+        if (matched) pairedMedia = true
+        if (session != null && (attachment.epoch != state.epoch || !state.phase.active ||
+                matched && state.activation?.directive?.desired != true)) disconnect(false)
+        if (state.phase.active && session == null) {
+            requested = !pairedMedia || connectionDesired()
+            mediaState = if (requested) "CONNECTING" else "DISCONNECTED"
+        }
+        if (state.phase == SessionPhase.STOPPING) {
+            requested = pairedMedia && connectionDesired()
+            mediaState = "STOPPING"
+        }
         if (state.phase in setOf(SessionPhase.INACTIVE, SessionPhase.FAILED) && session == null) {
-            requested = feature?.intent() != null || feature?.directive?.desired == true
+            requested = connectionDesired()
             mediaState = if (requested) "RETRYING_PEER" else if (state.phase == SessionPhase.FAILED) "PEER_FAILED" else "DISCONNECTED"
         }
         if (session?.projectedVideoReady() == true && mediaState == "STREAMING" && state.phase != SessionPhase.STREAMING)
             client.command(SessionControl.Operation.RENDERED, state.epoch)
-        if (attachment.available(state)) startProjection(state.epoch)
+        if (pairedMedia) {
+            val directive = state.activation?.directive
+            val current = feature?.directive
+            val incarnation = feature?.incarnation
+            if (incarnation != null && current != null && directive?.desired == true &&
+                current.activationId == directive.activationId && current.ownerEpoch == state.epoch &&
+                directive.ownerEpoch == state.epoch && feature.permits(current) && attachment.available(state, paired = true)) {
+                startProjection(state.epoch, StreamAttachmentRequest(state.epoch, incarnation, ++attachmentAttempt))
+            }
+        } else if (attachment.available(state)) startProjection(state.epoch)
         if (feature != null && requested && state.detail in setOf("PAIRING_REQUIRED", "MISSING", "UNAVAILABLE", "UPDATE_REQUIRED", "AUTHORIZATION_REQUIRED", "SHELL_REQUIRED"))
             mediaState = "PHONE_SETUP_REQUIRED"
         publish()
@@ -314,7 +343,11 @@ internal class ReceiverSessionOwner(
         !closed && androidInteractive && !currentDisplayed && output === original && window === surface &&
             windowGeneration.get() == generation && mediaState == "STREAMING" && session?.projectedVideoReady() == true
 
-    private fun startProjection(epoch: String) {
+    private fun startProjection(epoch: String, request: StreamAttachmentRequest? = null) {
+        if (request != null) {
+            androidInteractive = interactiveState()
+            lastAttachedDemand = feature?.demand()?.takeIf { it.ownerEpoch == epoch }
+        }
         requested = false; mediaState = "CONNECTING"; displayed = false
         client.command(SessionControl.Operation.CONNECTING, epoch)
         var nextOutput: ReceiverVideoOutput? = null
@@ -373,7 +406,14 @@ internal class ReceiverSessionOwner(
                         video.redraw()
                     } else { displayed = false; source.presentation(false) }
                     if (value !in setOf("CONNECTING", "WAITING_FOR_VIDEO", "STREAMING")) {
-                        client.command(SessionControl.Operation.FAILED, epoch)
+                        if (request != null && value in setOf("DISCONNECTED", "CONNECTION_OR_VIDEO_FAILED",
+                                "TRANSPORT_STALLED", "WRITE_STALLED", "VIDEO_STALLED")) {
+                            client.mediaLost()
+                            attachment.retry(epoch)
+                            advanceInputRevision()
+                            requested = connectionDesired()
+                            if (requested) mediaState = "RETRYING_PEER"
+                        } else client.command(SessionControl.Operation.FAILED, epoch)
                         releaseMedia()
                     }
                     publish()
@@ -389,23 +429,23 @@ internal class ReceiverSessionOwner(
                     source.presentation(false); publish()
                 } }
             }, context, onReceiverInput = { source, event -> deliver {
-                if (!closed && session === source) {
+                if (!closed && session === source && source.transportActive()) {
                     authenticatedControl(source, event) // Background authenticated seam for activation/wake work.
                     if (currentDisplayed && window != null || feature != null && uiUsable && localPanel) listener?.input(source, event)
                 }
-            } }, nextUsabilityRevision = usabilityRevision::incrementAndGet, expectedPhoneOwnerEpoch = epoch,
+            } }, nextUsabilityRevision = usabilityRevision::incrementAndGet, expectedPhoneOwnerEpoch = epoch, connectPeer = connectMedia,
                 onMode = { source,result -> deliver {
-                    if (!closed && session === source) {
+                    if (!closed && session === source && source.transportActive()) {
                         coordinateMode=result
                         listener?.mode(source,result)
                     }
                 } }, onWake = { source, directive -> deliver {
-                    if (!closed && session === source && attachment.epoch == epoch &&
+                    if (!closed && session === source && source.transportActive() && attachment.epoch == epoch &&
                         feature?.acceptStreamWake(directive, epoch) == true) {
                         wakeIfPending()
                         publish()
                     }
-                } }, interactiveState = interactiveState, deliverState = deliver)
+                } }, interactiveState = interactiveState, deliverState = deliver, attachmentRequest = request)
             // This source record exists even with the optional window observer disabled.
             // A synchronous camera callback can retire it before attachProjection returns.
             val originalMedia = if (cameraOwner != null) MediaOriginal(next, video) else null
@@ -571,15 +611,16 @@ internal class ReceiverSessionOwner(
         if (closed) { complete?.invoke(); return }
         if (notifyPeer && pendingLaunch?.id == scope?.id) pendingLaunch = null
         val originalH = scope?.let { feature?.state?.triggers?.get(it.trigger)?.activation }
-        val mediaH = peer?.activation?.directive?.takeIf { it.ownerEpoch == attachment.epoch }?.activationId
-            ?: feature?.directive?.takeIf { it.ownerEpoch == attachment.epoch }?.activationId
+        val target = attachment.targetEpoch
+        val mediaH = peer?.activation?.directive?.takeIf { it.ownerEpoch == target }?.activationId
+            ?: feature?.directive?.takeIf { it.ownerEpoch == target }?.activationId
         val affectsCurrent = !notifyPeer || if (originalSession != null) {
             session === originalSession && originalEpoch != null && attachment.epoch == originalEpoch
         } else feature == null ||
             mediaH != null && (mediaH == activationId || mediaH == originalH) ||
             session == null && feature.cancellationTargetsCurrent(scope, activationId)
         if (affectsCurrent && notifyPeer) uiUsable = false
-        val epoch = if (affectsCurrent) attachment.epoch ?: peer?.takeIf { it.phase.active }?.epoch else null
+        val epoch = if (affectsCurrent) target ?: peer?.takeIf { it.phase.active }?.epoch else null
         if (affectsCurrent) epoch?.let(attachment::suppress)
         if (notifyPeer) {
             try {
@@ -596,7 +637,7 @@ internal class ReceiverSessionOwner(
 
     override fun close() {
         if (closed) return
-        val epoch = attachment.epoch ?: peer?.takeIf { it.phase.active }?.epoch
+        val epoch = attachment.targetEpoch ?: peer?.takeIf { it.phase.active }?.epoch
         closed = true; listener = null; window = null; windowGeneration.incrementAndGet()
         val pad = nativePad; nativePad = null
         val function = nativeFunction; nativeFunction = null
