@@ -12,6 +12,6 @@ open class Activity: Context(File(".")) {
     open fun onSaveInstanceState(outState: Bundle) {}
     open fun onStop() {}
     open fun onResume(){}
-    fun setContentView(view:Any){}
+    fun setContentView(view:Any){window.installDecor()}
     fun getString(id:Int,vararg args:Any)="resource:"+id+":"+args.joinToString()
 }

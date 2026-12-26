@@ -1,9 +1,11 @@
 package android.view
 
-/** Compilation boundary for projected Home. No system UI is present in the host harness. */
+/** PhoneWindow looks up the controller on the decor installed by setContentView. */
 class Window {
     fun setDecorFitsSystemWindows(fits: Boolean) {}
-    val insetsController: WindowInsetsController? = null
+    private var decor: WindowInsetsController? = null
+    fun installDecor() { decor = WindowInsetsController() }
+    val insetsController: WindowInsetsController? get() = decor!!
 }
 
 object WindowInsets {
