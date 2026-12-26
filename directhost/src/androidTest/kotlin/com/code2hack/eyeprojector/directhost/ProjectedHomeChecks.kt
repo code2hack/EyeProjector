@@ -12,12 +12,15 @@ import android.os.SystemClock
 import android.view.Gravity
 import android.view.InputDevice
 import android.view.MotionEvent
+import android.view.ViewTreeObserver
 import com.code2hack.eyeprojector.directhost.apps.*
 import com.code2hack.eyeprojector.protocol.Geometry
 import com.code2hack.eyeprojector.protocol.Scrcpy
 import com.code2hack.eyeprojector.protocol.Scroll
 import com.code2hack.eyeprojector.protocol.Tap
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /** Run only in a Manager-granted window with the current backend's recorded display ID. */
 object ProjectedHomeChecks {
@@ -69,6 +72,8 @@ object ProjectedHomeChecks {
                 scroll(home, 160, legacy = false)
                 scroll(home, -160, legacy = true)
                 check(home.selectedPackage == first.packageName)
+                // Both taps land in the blank margins, outside the label.
+                check(home.paddingLeft > 1 && home.paddingBottom > 1)
                 tap(home, 1f, 1f)
                 tap(home, home.width - 1f, home.height - 1f)
                 check(launches == listOf(first.packageName, first.packageName))
@@ -76,10 +81,7 @@ object ProjectedHomeChecks {
                 store.add(third)
             }
             driver.waitForIdleSync()
-            driver.runOnMainSync {
-                scroll(home, 160, legacy = false)
-            }
-            driver.waitForIdleSync()
+            checkSettledDraw(driver, home, second)
             driver.runOnMainSync {
                 check(home.text == second.label)
                 val layout = home.layout
@@ -152,6 +154,27 @@ object ProjectedHomeChecks {
             driver.runOnMainSync { check(home.selectedPackage == null && !home.isClickable) }
         } finally {
             driver.runOnMainSync { activity.finish() }
+        }
+    }
+
+    private fun checkSettledDraw(driver: Instrumentation, home: ProjectedHomeView, expected: InstalledApp) {
+        val settled = CountDownLatch(1)
+        var changedAt = 0L
+        val listener = ViewTreeObserver.OnDrawListener {
+            if (home.text == expected.label && SystemClock.uptimeMillis() - changedAt > 33L) {
+                settled.countDown()
+            }
+        }
+        driver.runOnMainSync {
+            home.viewTreeObserver.addOnDrawListener(listener)
+            changedAt = SystemClock.uptimeMillis()
+            scroll(home, 160, legacy = false)
+            check(home.selectedPackage == expected.packageName && home.text == expected.label)
+        }
+        try {
+            check(settled.await(2, TimeUnit.SECONDS)) { "No settled Home draw after the encoder interval" }
+        } finally {
+            driver.runOnMainSync { home.viewTreeObserver.removeOnDrawListener(listener) }
         }
     }
 

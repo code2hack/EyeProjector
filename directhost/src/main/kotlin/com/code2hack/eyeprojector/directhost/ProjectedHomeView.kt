@@ -34,6 +34,7 @@ class ProjectedHomeView @JvmOverloads constructor(
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var contact: Pair<Float, Float>? = null
     private var scrollDistance = 0f
+    private val redraw = Runnable { invalidate() }
     private var subscription: Closeable? = null
     private val packageChanges = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) = refresh()
@@ -63,6 +64,13 @@ class ProjectedHomeView @JvmOverloads constructor(
     override fun onTextChanged(text: CharSequence?, start: Int, lengthBefore: Int, lengthAfter: Int) {
         super.onTextChanged(text, start, lengthBefore, lengthAfter)
         fitLabel(width, height)
+        if (isAttachedToWindow && windowVisibility == VISIBLE) {
+            // A static label can settle between encoder samples. Repaint the current text
+            // beyond the 30 fps interval, replacing any outstanding draws from earlier steps.
+            removeCallbacks(redraw)
+            postDelayed(redraw, 70L)
+            postDelayed(redraw, 140L)
+        }
     }
 
     private fun fitLabel(w: Int, h: Int) {
@@ -104,6 +112,7 @@ class ProjectedHomeView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        removeCallbacks(redraw)
         contact = null
         scrollDistance = 0f
         subscription?.close()
@@ -114,7 +123,7 @@ class ProjectedHomeView @JvmOverloads constructor(
 
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(visibility)
-        if (visibility == VISIBLE) refresh()
+        if (visibility == VISIBLE) refresh() else removeCallbacks(redraw)
     }
 
     /** A new Home visit passes null. Catalog and selection changes keep the same package if present. */
@@ -128,15 +137,16 @@ class ProjectedHomeView @JvmOverloads constructor(
     private fun render() {
         val entry = selected
         isClickable = entry?.availability == AppAvailability.AVAILABLE
-        text = when {
+        val label = when {
             entry == null -> context.getString(R.string.projected_home_empty)
             isClickable -> entry.app.label.ifBlank { entry.app.packageName }
             else -> context.getString(R.string.projected_home_missing, entry.app.label)
         }
+        if (text.toString() != label) text = label
     }
 
     fun showError(packageName: String, message: String) {
-        if (selectedPackage == packageName && isClickable) text = message
+        if (selectedPackage == packageName && isClickable && text.toString() != message) text = message
     }
 
     private fun step(direction: Int) {
