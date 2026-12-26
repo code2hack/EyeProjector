@@ -23,7 +23,7 @@ files = [protocol / (n + '.kt') for n in [
     'CoordinateAnchors','CoordinateMode','ReceiverControlSource']]
 files += [gl / (n + '.kt') for n in [
     'NativeFunctionInput','FunctionGestureRecognizer','InputRetirement','PointerOverlay','HeadPointerModel','HeadOrientation',
-    'LocalInputSettings','LocalInputSettingsPanel','EdgeScrollMotion','SessionPresentation']]
+    'LocalInputSettings','LocalInputSettingsPanel','EdgeScrollMotion','SessionPresentation','LatestHeadPointer']]
 files += sorted((root / 'directrg/src/test/mode-routing/doubles').glob('*.kt'))
 files += [root / 'directrg/src/test/mode-routing/CoordinateModeRenderingTest.kt']
 files += [root / 'directrg/src/test/mode-routing/PanelFixturePixelsTest.kt',
@@ -68,19 +68,23 @@ files += [generated,root/'directrg/src/test/mode-routing/NativeStartupTest.kt']
 edge_boundary = root / 'directrg/src/test/mode-routing/HeadScrollBoundary.kt'
 scroll_session = gl / 'ProjectionSession.kt'
 edge_activity = [cut(activity_text, rf'^    private fun {name}\(', activity_path)
-                 for name in ['localControl', 'admitLocalControl', 'updateEdgeScroll', 'newEdgeTick', 'remoteScroll']]
+                 for name in ['localControl', 'admitLocalControl', 'updateEdgeScroll', 'newEdgeTick', 'projectedTarget',
+                              'remoteTap', 'remoteScroll', 'publishHeadPointer']]
 edge_activity += [usable, fragment(activity_text, r'^    private fun projectedInput\(\)[^\n]*', activity_path)]
+edge_activity += [fragment(activity_text, r'^    private fun localInputVisible\(\)[^\n]*', activity_path)]
 edge_startup = [fragment(activity_text, pattern, activity_path) for pattern in [
     r'^        val preferences = getSharedPreferences[^\n]*\n        settings = LocalInputSettings[^\n]*',
     r'^        val settingsPanel = LocalInputSettingsPanel(?:(?!^        localButtons.addAll).)*',
     r'^        edgeMotion.enabled = settings.headScrollEnabled$',
 ]]
-edge_session = fragment(scroll_session.read_text(), r'^    fun scroll\(scroll: Scroll[^\n]*\n        input\([^\n]*', scroll_session)
+edge_session = [fragment(scroll_session.read_text(), rf'^    fun {name}\([^\n]*\n        input\([^\n]*', scroll_session)
+                for name in ['tap','scroll']]
+edge_session.append(cut(scroll_session.read_text(),r'^    fun headPointer\(',scroll_session))
 generated_edge = out / 'HeadScrollCallers.kt'
 generated_edge.write_text(edge_boundary.read_text()
     .replace('// ACTUAL_EDGE_CALLERS', '\n'.join(edge_activity))
     .replace('// ACTUAL_ON_CREATE_INPUT', '\n'.join(edge_startup))
-    .replace('// ACTUAL_SESSION_SCROLL', edge_session))
+    .replace('// ACTUAL_SESSION_SCROLL', '\n'.join(edge_session)))
 files += [generated_edge, root / 'directrg/src/test/mode-routing/HeadScrollActivityTest.kt']
 files += [gl/(name+'.kt') for name in ['NativePadShellContact','ReceiverContactInput','HeldInputOwner','HeldPointerDispatcher','PadGestureRecognizer']]
 provenance=[]

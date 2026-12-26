@@ -55,6 +55,29 @@ class PhoneInputMergerTest {
         assertFalse(f.dispatcher.holding)
     }
 
+    @Test fun projectedHomeCenterSurvivesOldOffscreenPoseForPhoneTapAndManualScroll() {
+        val f = Fixture()
+        f.pointer(x = -200f, y = 900f)
+        val center = HeadPointerState(1, ++f.sequence, true, true, 400f, 320f, Fit(160,0,480,640), f.size)
+        f.merger.pointer(HeadPointerState.from(center.bytes()))
+        f.advance(6000)
+        val tap = f.down()
+        f.merger.edge(1, tap)
+        f.merger.edge(1, tap.copy(phase = PhoneHidPhase.UP, eventTimeMs = 6020))
+        val expected = Tap(240,320,f.size)
+        assertEquals(listOf(Touch.Phase.DOWN, Touch.Phase.UP), f.records.map { it.phase })
+        assertEquals(listOf(expected, expected), f.records.map { it.target })
+        for (action in listOf(PhoneHidAction.SCROLL_DOWN, PhoneHidAction.SCROLL_UP)) {
+            val down = f.down(action)
+            f.merger.edge(2, down)
+            f.merger.edge(2, down.copy(phase = PhoneHidPhase.UP, eventTimeMs = 6040))
+        }
+        assertEquals(listOf(Scroll(expected,160),Scroll(expected,-160)),f.scrolls)
+        f.merger.pointer(center.copy(sequence = ++f.sequence, available = false))
+        f.merger.edge(3, f.down())
+        assertEquals(2, f.records.size)
+    }
+
     @Test fun equalNumericIdsCannotReleaseNewNativeOrNewPhoneContact() {
         val f = Fixture(); val d = f.down(); f.merger.edge(1, d)
         val native = Touch(Touch.Phase.DOWN, 1, Tap(5, 6, f.size))
