@@ -32,8 +32,8 @@ object ProjectedHomeChecks {
                 super.getSharedPreferences("instrumentation_projected_$name", mode)
         }
         val store = ChosenApps.open(fixture)
-        val first = InstalledApp("example.one", "WeChat")
-        val second = InstalledApp("example.two", "WeChat")
+        val first = InstalledApp("example.one", "Settings")
+        val second = InstalledApp("example.two", "EyeProjector fixture")
         val third = InstalledApp("example.three", "跨语言 · العربية · AppNameWithAnUnusuallyLongUnbrokenLabel")
         val catalog = object : AppCatalog {
             var apps = listOf(first, second, third)
@@ -64,6 +64,8 @@ object ProjectedHomeChecks {
             driver.waitForIdleSync()
             driver.runOnMainSync {
                 check(home.text == first.label)
+                check(home.layout.lineCount == 1 && home.layout.getLineEnd(0) == first.label.length)
+                check(home.layout.getLineWidth(0) <= home.layout.width + 1f)
                 scroll(home, 160, legacy = false)
                 scroll(home, -160, legacy = true)
                 check(home.selectedPackage == first.packageName)
@@ -75,6 +77,14 @@ object ProjectedHomeChecks {
             }
             driver.waitForIdleSync()
             driver.runOnMainSync {
+                scroll(home, 160, legacy = false)
+            }
+            driver.waitForIdleSync()
+            driver.runOnMainSync {
+                check(home.text == second.label)
+                val layout = home.layout
+                check(layout.lineCount == 1 || (layout.lineCount == 2 && layout.getLineStart(1) == "EyeProjector ".length))
+                scroll(home, -160, legacy = false)
                 for (legacy in listOf(false, true)) {
                     // Pad forwards/backwards and the HID down edge plus three held repeats.
                     scroll(home, -160, legacy)
@@ -134,6 +144,7 @@ object ProjectedHomeChecks {
             driver.waitForIdleSync()
             driver.runOnMainSync {
                 check(home.selectedPackage == first.packageName)
+                check(home.text == first.label && home.layout.lineCount == 1)
                 store.remove(first.packageName)
                 store.remove(second.packageName)
             }
