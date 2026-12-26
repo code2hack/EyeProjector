@@ -11,6 +11,7 @@ import com.code2hack.eyeprojector.directhost.notifications.NotificationPolicy
 object ChosenApps {
     private const val FILE = "chosen_projection_apps"
     private const val KEY = "ordered_apps"
+    private const val RECENT = "recent_packages"
 
     fun open(context: Context): ChosenAppStore = ChosenAppStore(PreferenceStorage(preferences(context))) { packageName, chosen ->
         val change = NotificationPolicy.process.begin(packageName, true, chosen)
@@ -41,10 +42,28 @@ object ChosenApps {
             }
         }
 
-        override fun write(apps: List<ChosenApp>) {
+        override fun readRecent(): List<String> = try {
+            val array = JSONArray(preferences.getString(RECENT, "[]"))
+            List(array.length()) { array.getJSONObject(it).getString("package") }
+        } catch (_: Exception) {
+            // A damaged recency list can fall back to the saved selection.
+            emptyList()
+        }
+
+        override fun write(apps: List<ChosenApp>, recent: List<String>) {
             val array = JSONArray()
             apps.forEach { array.put(JSONObject().put("package", it.packageName).put("label", it.label)) }
-            preferences.edit().putString(KEY, array.toString()).apply()
+            preferences.edit().putString(KEY, array.toString()).putString(RECENT, encodeRecent(recent)).apply()
+        }
+
+        override fun writeRecent(packages: List<String>) {
+            preferences.edit().putString(RECENT, encodeRecent(packages)).apply()
+        }
+
+        private fun encodeRecent(packages: List<String>): String {
+            val array = JSONArray()
+            packages.forEach { array.put(JSONObject().put("package", it)) }
+            return array.toString()
         }
     }
 }

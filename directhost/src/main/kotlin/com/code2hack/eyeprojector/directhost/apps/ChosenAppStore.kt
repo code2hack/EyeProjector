@@ -18,7 +18,9 @@ data class ChosenAppEntry(val app: ChosenApp, val availability: AppAvailability)
 
 interface ChosenAppStorage {
     fun read(): List<ChosenApp>
-    fun write(apps: List<ChosenApp>)
+    fun readRecent(): List<String>
+    fun write(apps: List<ChosenApp>, recent: List<String>)
+    fun writeRecent(packages: List<String>)
 }
 interface ChosenAppMutation {
     fun isCurrent(): Boolean
@@ -27,7 +29,7 @@ interface ChosenAppMutation {
 
 /**
  * The ordered selection used by both the Phone panel and the projected home.
- * Reading the catalog never removes a saved choice: reinstalling an app restores its icon.
+ * Reading the catalog never removes a saved choice: reinstalling an app restores its entry.
  * Removal writes only this store, without any package-management or app-data operation.
  */
 class ChosenAppStore(private val storage: ChosenAppStorage,
@@ -38,8 +40,11 @@ class ChosenAppStore(private val storage: ChosenAppStorage,
         synchronized(lock) {
             if (mutation?.isCurrent() == false) return@synchronized
             val current = storage.read()
+            val recent = storage.readRecent()
             if (mutation?.isCurrent() == false) return@synchronized
-            if (current.none { it.packageName == app.packageName }) storage.write(current + ChosenApp(app.packageName, app.label))
+            if (current.none { it.packageName == app.packageName }) {
+                storage.write(current + ChosenApp(app.packageName, app.label), recent)
+            }
         }
     }
 
@@ -47,9 +52,10 @@ class ChosenAppStore(private val storage: ChosenAppStorage,
         synchronized(lock) {
             if (mutation?.isCurrent() == false) return@synchronized
             val current = storage.read()
+            val recent = storage.readRecent()
             if (mutation?.isCurrent() == false) return@synchronized
             val next = current.filterNot { it.packageName == packageName }
-            if (next != current) storage.write(next)
+            if (next != current) storage.write(next, recent.filterNot { it == packageName })
         }
     }
 
@@ -60,7 +66,26 @@ class ChosenAppStore(private val storage: ChosenAppStorage,
         try { operation(mutation); success = true } finally { mutation?.finished(success) }
     }
 
-    fun entries(catalog: AppCatalog): List<ChosenAppEntry> = read().map { saved ->
+    /** A launch result may arrive after the Phone has removed the app. */
+    fun recordUse(packageName: String) = synchronized(lock) {
+        val chosen = storage.read().map { it.packageName }.toSet()
+        if (packageName !in chosen) return@synchronized
+        val recent = storage.readRecent()
+        val next = listOf(packageName) + recent.filter { it != packageName && it in chosen }.distinct()
+        if (next != recent) storage.writeRecent(next)
+    }
+
+    fun projectedEntries(catalog: AppCatalog): List<ChosenAppEntry> {
+        val ordered = synchronized(lock) {
+            val remaining = storage.read().associateByTo(linkedMapOf()) { it.packageName }
+            storage.readRecent().mapNotNull { remaining.remove(it) } + remaining.values
+        }
+        return entries(ordered, catalog)
+    }
+
+    fun entries(catalog: AppCatalog): List<ChosenAppEntry> = entries(read(), catalog)
+
+    private fun entries(apps: List<ChosenApp>, catalog: AppCatalog) = apps.map { saved ->
         val observed = catalog.find(saved.packageName)
         ChosenAppEntry(
             if (observed == null) saved else saved.copy(label = observed.label),
