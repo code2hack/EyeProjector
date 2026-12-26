@@ -26,6 +26,10 @@ The Owner clarified that the launch pad must work without aiming. Disable the he
 
 Successful projected app launches move the app to the front for the next visit to Home. Preserve recency across reopening and restarts. Other apps follow their existing chosen-list order. Viewing a name alone does not count as use. Keep the Phone's chosen-app management separate. Preserve per-app scaling, connection recovery and Home and Back destinations.
 
+## Retained session wake
+
+[Issue #170](https://github.com/code2hack/EyeProjector/issues/170) also covers the Owner’s report that waking is slow even when sleep is quick. Avoid rebuilding the connection history for a change to the wake counter alone. Keep the existing file format, save the new revision before sending it, and preserve the original workspace. Only the assigned Lock/Wake gesture can wake the glasses from HID input. Sleep still pauses capture, encoding and video transmission.
+
 ## Delivery
 
 Each issue has an independent review. The Manager verifies them together on `version/v0.4.5` and records results in the [run record](../../runs/v0.4.5.md). Personal device updates and final publication to main follow Owner direction.
