@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import com.code2hack.eyeprojector.directhost.widget.PhoneWidgetUpdates
+import com.code2hack.eyeprojector.directhost.apps.ChosenApps
 import com.code2hack.eyeprojector.protocol.*
 import com.code2hack.eyeprojector.directhost.scale.*
 import com.code2hack.eyeprojector.directhost.input.PhoneHidOriginal
@@ -87,7 +88,7 @@ class PhoneSessionController private constructor(context: Context) {
         override fun request(value: Double, expected: ProjectionContext, complete: (ScaleState?) -> Unit) =
             bootstrap.requestScale(value, expected, complete)
         override fun read(expected: ProjectionContext, complete: (ScaleState?) -> Unit) = bootstrap.scaleState(expected, complete)
-    })
+    }, ChosenApps.open(context)::recordUse)
 
     init {
         contextRegistration = bootstrap.registerActivationAuthority(contextAuthority)

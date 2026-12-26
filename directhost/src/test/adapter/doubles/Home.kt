@@ -4,8 +4,9 @@ import com.code2hack.eyeprojector.directhost.apps.ChosenApp
 class ProjectedHomeView(context:Context){
     var onAppSelected:((ChosenApp)->Unit)?=null
     val statuses=mutableListOf<String>()
-    fun showStatus(value:String){statuses.add(value)}
-    fun refresh(){}
+    var selectedPackage: String? = null
+    fun showError(packageName: String, value: String) { statuses.add(value) }
+    fun refresh(preferredPackage: String? = selectedPackage) { selectedPackage = preferredPackage }
 }
 class PhoneSessionController {
     val bootstrap get() = host
