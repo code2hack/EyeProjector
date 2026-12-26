@@ -7,7 +7,7 @@ enum class PhoneHidAction { TAP, SCROLL_DOWN, SCROLL_UP, BACK, HOME, LOCK, MODE;
     val isRaw: Boolean get() = this == TAP || this == SCROLL_DOWN || this == SCROLL_UP
     val learnsSingleOnly: Boolean get() = isRaw || this == MODE
 
-    /** A single learned Mode row owns both releases on its key. */
+    /** A single learned Mode row owns both the short press and the hold on its key. */
     fun gestures(assigned: PhoneHidGesture): Set<PhoneHidGesture> =
         if (this == MODE) setOf(PhoneHidGesture.SINGLE, PhoneHidGesture.LONG) else setOf(assigned)
 }

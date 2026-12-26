@@ -311,7 +311,7 @@ internal class PhoneHidController(
                 }
             capture = next
             learningPresses[raw] = next
-            learning.down(raw, Pair(event.attachmentId, event.binding.button), next, event.eventTimeMs)
+            learning.down(raw, Pair(event.attachmentId, event.binding.button), next, event.downTimeMs)
             received(event)
             publish()
             return true
@@ -395,7 +395,7 @@ internal class PhoneHidController(
                 }, matches = { it.candidates })
             }
             recognizer.down(raw, key, WakeGesture(activation, qualification, lock,
-                assignments.mapValues { it.value.gesture }.actionsByGesture().keys), event.eventTimeMs)
+                assignments.mapValues { it.value.gesture }.actionsByGesture().keys), event.downTimeMs)
         } else wakeGestures.remove(key)?.cancel()
         press.admitting = false
         if (unavailablePresses[raw] === press) press.terminal?.let { finishUnavailable(raw, press, it) }

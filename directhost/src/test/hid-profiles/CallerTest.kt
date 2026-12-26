@@ -104,6 +104,9 @@ class CallerTest {
                 runtime.controller.bindings.assign(PhoneHidAction.LOCK, binding(a, PhoneHidGesture.LONG))
                 runtime.controller.openPage(); runtime.controller.select(PhoneHidAction.MODE)
                 assertTrue(press(service, a, start + 3000))
+                main.advance(start + 3400)
+                assertEquals(PhoneHidAction.MODE, runtime.controller.selected)
+                assertTrue(wakes.isEmpty()); assertTrue(calls.isEmpty())
                 assertTrue(press(service, a, start + 3800, start + 3000, true))
                 main.advance(start + 4500); pump(runtime)
                 runtime.controller.closePage()
@@ -130,7 +133,7 @@ class CallerTest {
             val storedProfiles = preferences.getString("profiles", null)
             val panel = PhoneHidPanel(context, runtime) {}
             assertTrue(panel.children.filterIsInstance<Button>().any { it.text.toString().startsWith("Lock/Wake:") &&
-                it.text.toString().endsWith("Long press") })
+                it.text.toString().endsWith("Long press (400 ms)") })
             assertEquals(savedLock, runtime.controller.bindings.binding(PhoneHidAction.LOCK))
             assertFalse(press(service, b, 1000)); assertFalse(press(service, b, 1900, 1000, true))
             assertTrue(press(service, a, 2000)); assertTrue(press(service, a, 2020, 2000, true))
@@ -142,10 +145,14 @@ class CallerTest {
             assertTrue(press(service, a, 3900, 3000, true)); assertTrue(wakes.isEmpty())
             assertTrue(press(service, a, 3910))
             assertTrue(press(service, null, 4720, 3910, true, id = a.id)); assertTrue(wakes.isEmpty())
-            assertTrue(press(service, a, 4800)); assertTrue(wakes.isEmpty())
+            val main = field(runtime, "main") as Handler
+            assertTrue(press(service, a, 4900, 4800)); assertTrue(wakes.isEmpty())
             sessions.snapshot.publish(SnapshotWord.NONE) // The original DOWN already owns its UNKNOWN observation.
-            assertTrue(press(service, a, 5600, 4800, true))
+            main.advance(5199)
+            assertTrue(wakes.isEmpty())
+            main.advance(5200)
             assertEquals(listOf(PhoneHidDisposition.UNKNOWN), wakes)
+            assertTrue(press(service, a, 5600, 4800, true))
             assertTrue(press(service, a, 5610, 4800, true)); assertEquals(1, wakes.size)
             sessions.stateChanged(); pump(runtime)
             assertEquals(listOf(PhoneHidDisposition.UNKNOWN, PhoneHidDisposition.NONE), wakes)
@@ -233,6 +240,37 @@ class CallerTest {
                 assertEquals(sessions.context, sessions.wakeRoutes.single()?.context)
             } finally { release.countDown(); close(runtime, service) }
         }
+    }
+
+    @Test fun pinnedLongLockWakesWhileHeldAndConsumesItsTailAfterProjectionReturns() {
+        val backend = Backend(); Shizuku.binder = backend
+        val key = nativeBinding()
+        val runtime = PhoneHidRuntime.get(context(mapOf(PhoneHidAction.BACK to key,
+            PhoneHidAction.LOCK to key.copy(gesture = PhoneHidGesture.LONG))))
+        val service = PhoneHidKeyService()
+        try {
+            service.onServiceConnected(); pump(runtime)
+            runtime.pin.refresh(); pump(runtime); runtime.pin.select("N"); runtime.pin.pinSelected()
+            PhoneHidPinService().onCreate(); pump(runtime)
+            assertTrue(runtime.pin.state.intercepted)
+            sessions.wakeRequests.clear()
+            sessions.snapshot.publish(SnapshotWord.NONE)
+            val main = field(runtime, "main") as Handler
+            backend.listener.onInput(backend.input(1100, 1000)); pump(runtime)
+            main.advance(1399)
+            assertTrue(wakes.isEmpty())
+            main.advance(1400)
+            assertEquals(listOf(PhoneHidDisposition.NONE), wakes)
+            sessions.snapshot.publish(SnapshotWord.PROJECTED)
+            backend.listener.onInput(backend.input(1450, 1000, repeat = 1))
+            backend.listener.onInput(backend.input(1500, 1000, true)); pump(runtime)
+            assertEquals(1, wakes.size)
+            assertTrue(calls.isEmpty())
+            backend.listener.onInput(backend.input(1600))
+            backend.listener.onInput(backend.input(1620, 1600, true)); pump(runtime)
+            assertEquals(listOf("capture", "submit"), calls.map { it.first })
+            assertEquals(1, wakes.size)
+        } finally { close(runtime, service) }
     }
 
     @Test fun delayedPinnedShortLockKeepsItsOwnActivationAcrossSharedKeyReplacement() {
@@ -361,7 +399,7 @@ class CallerTest {
             val rows = panel.children.filterIsInstance<Button>().map { it.text.toString() }
             assertTrue(rows.any { it.startsWith("Back:") && it.endsWith("3 clicks") })
             assertTrue(rows.any { it.startsWith("Home:") && it.endsWith("2 clicks") })
-            assertTrue(rows.any { it.startsWith("Mode:") && it.contains("Hold for 800 ms") })
+            assertTrue(rows.any { it.startsWith("Mode:") && it.contains("Hold for 400 ms") })
             panel.open()
             panel.children.filterIsInstance<Button>().single { it.text.toString().startsWith("Mode:") }.performClick()
             panel.refresh()
@@ -575,10 +613,11 @@ class CallerTest {
             .put("name", "Native N").put("vendorId", 90).put("productId", 91).put("collections", 1).put("hasKeys", true))).toString()
         override fun pin(key: String): String { assertEquals("N", key); generation++; active = true; return state() }
         override fun unpin(): String { generation++; active = false; return state() }
-        fun input(at: Long, down: Long = at, up: Boolean = false, epoch: Long = generation, key: Int = 31) = JSONObject()
+        fun input(at: Long, down: Long = at, up: Boolean = false, epoch: Long = generation, key: Int = 31,
+                  repeat: Int = 0) = JSONObject()
             .put("deviceKey", "N").put("generation", epoch).put("sourceId", 22).put("collectionKey", "keys")
             .put("vendorId", 90).put("productId", 91).put("code", key).put("label", "Key $key").put("deviceName", "Native N")
             .put("phase", if (up) "UP" else "DOWN").put("downTimeMs", down).put("eventTimeMs", at)
-            .put("repeatCount", 0).put("pressId", down).toString()
+            .put("repeatCount", repeat).put("pressId", down).toString()
     }
 }

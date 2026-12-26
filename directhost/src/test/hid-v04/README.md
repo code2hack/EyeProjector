@@ -15,8 +15,8 @@ Results establish source/component behavior, not physical HID, radio, Android ti
 
 `PhoneHidProfileCompositionTest` joins the real profiles store and profile selection to the
 controller, original route and merger. Two recorded synthetic stable identities reuse the same
-attachment/key/scan numbers and retain independent SINGLE/MULTI maps. Assertions check delivery
-inside the matching UP call, original pending/held-input cancellation before replacement, stale
+attachment/key/scan numbers and retain independent gesture maps. Assertions check short and final
+multi-click delivery inside UP, long delivery while held, original input cancellation before replacement, stale
 timers/releases, and queued learning/reset writes staying with their original profile. Time,
 persistence, identity mapping and output ports are explicit host fixtures. The separate
 `hid-profiles` runner retains the actual pin/runtime/UI tests from issue 159; it is not duplicated here.
@@ -44,10 +44,17 @@ Runtime recognition captures all saved candidates and the original context at th
 Each physical key has its own recognizer. SINGLE completes on short UP, including SINGLE+LONG,
 unless a larger assigned click count competes. MULTI N completes on the Nth short UP unless a
 larger assigned count remains possible. Competing prefixes wait for that key's 500 ms interval,
-then emit only an exact bound count. Four rapid clicks of a double-only binding perform two actions. Learning still discovers
-the complete generic click count after 500 ms from the final UP and consumes input without effects.
-Long means at least 800 ms held and resolves on its UP. A held press is not terminated by an
-elapsed-time cutoff. A long press after earlier clicks is not a valid single/long/multi gesture.
+then emit only an exact bound count. Four rapid clicks of a double-only binding perform two actions.
+Learning records the click count after 500 ms from the final UP and consumes input without app effects.
+
+For v0.4.5 issue 192, Back, Home, Lock/Wake and Mode use the original DOWN timestamp plus
+400 ms. The tests check silence at 399 ms, one action at 400 ms while held, and no extra action
+on repeats or release. A release at or after 400 ms completes a hold if the timer is late.
+Early callbacks rearm for the original deadline. Canceled callbacks, old releases and changes
+of profile or context cannot complete a successor. A hold after a pending click cancels the
+mixed sequence. Learning uses the same deadline for long bindings. Mode accepts only one short
+tap during learning and opens Anchor Settings on a hold during projection.
+
 Tap/Scroll learn only SINGLE but retain their runtime raw contact/press behavior. Scroll emits on
 DOWN, repeats after 400 ms and then every 100 ms, and never emits on UP. Delayed delivery schedules
 from the actual delivery time, avoiding catch-up bursts. These are implementation choices, not

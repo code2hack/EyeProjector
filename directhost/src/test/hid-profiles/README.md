@@ -54,7 +54,11 @@ selection read/write failure, selected-profile reset, canceled learning callback
 original-profile queued writes. Lock/Wake checks cover the actual pinned and Android
 fallback callers, blocked keys and learning, published NONE and unestablished
 snapshots, original setup reconciliation, duplicate edges, and saved gesture and
-label compatibility. Pinned regressions hold the delivery lane or main queue across
+label compatibility. The Android fallback and pinned callers check long Lock/Wake at
+the original DOWN plus 400 ms before release, including a delayed DOWN and a changed
+snapshot. The pinned case also checks repeats, release and a fresh press after wake. The
+learning checks keep Mode selected after a hold and preserve its saved binding.
+Pinned regressions hold the delivery lane or main queue across
 session and activation replacement and exercise a delayed gesture, a fresh
 successor gesture and an originally idle source. Executors are bounded and shut
 down after tests.

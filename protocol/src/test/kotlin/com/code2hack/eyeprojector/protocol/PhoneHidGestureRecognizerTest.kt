@@ -18,8 +18,75 @@ class PhoneHidGestureRecognizerTest {
             val cancel: () -> Unit = { job.canceled = true }; cancel
         }, { gesture, context -> delivered.add(gesture to context); onDispatch?.invoke() },
             match = { captures++; if (discover) null else it.saved })
-        fun down(id: Int, context: Context, source: Int = 1) = recognizer.down(id, source, context, now)
+        fun down(id: Int, context: Context, source: Int = 1, at: Long = now) =
+            recognizer.down(id, source, context, at)
         fun up(id: Int, duration: Long = 20) { now += duration; recognizer.up(id, now) }
+    }
+
+    @Test fun heldDeadlineUsesOriginalDownAndRetiresBeforeDispatchReentry() {
+        val f = Fixture()
+        val original = Context(PhoneHidGesture.LONG)
+        val successor = Context(PhoneHidGesture.SINGLE)
+        f.now = 1300
+        f.down(1, original, at = 1000)
+        val timer = f.jobs.single()
+        assertEquals(1400L, timer.at)
+        f.now = 1399
+        timer.action()
+        assertTrue(f.delivered.isEmpty())
+        assertEquals(timer.at, f.jobs.last().at)
+        f.onDispatch = { if (f.delivered.size == 1) f.down(2, successor) }
+        f.now = 1400
+        f.jobs.last().action()
+        assertEquals(listOf(PhoneHidGesture.LONG to original), f.delivered)
+        assertNull(f.recognizer.capturedSequence(1))
+        f.up(1)
+        f.jobs.forEach { it.action() }
+        assertSame(successor, f.recognizer.capturedSequence(2))
+        f.up(2)
+        assertEquals(listOf(PhoneHidGesture.LONG to original, PhoneHidGesture.SINGLE to successor), f.delivered)
+    }
+
+    @Test fun lateTimerOrReleaseCompletesTheHoldExactlyOnce() {
+        for (duration in listOf(400L, 750L)) {
+            val f = Fixture()
+            val original = Context(PhoneHidGesture.LONG)
+            f.down(1, original)
+            val timer = f.jobs.single()
+            f.up(1, duration)
+            assertEquals(listOf(PhoneHidGesture.LONG to original), f.delivered)
+            assertTrue(timer.canceled)
+            timer.action()
+            f.up(1)
+            assertEquals(1, f.delivered.size)
+        }
+        val f = Fixture()
+        f.down(1, Context(PhoneHidGesture.LONG))
+        f.now += 750
+        f.jobs.single().action()
+        assertEquals(PhoneHidGesture.LONG, f.delivered.single().first)
+        f.up(1)
+        assertEquals(1, f.delivered.size)
+    }
+
+    @Test fun canceledOrReplacedHoldsCannotCompleteTheirSuccessor() {
+        val f = Fixture()
+        val first = Context(PhoneHidGesture.LONG)
+        f.down(1, first)
+        f.recognizer.cancel(1)
+        f.down(2, first)
+        f.owner = 2
+        f.now += 400
+        f.jobs.forEach { it.action() }
+        assertTrue(f.delivered.isEmpty())
+        val fresh = Context(PhoneHidGesture.LONG, 2)
+        f.down(3, fresh, 2)
+        f.up(2)
+        f.jobs.dropLast(1).forEach { it.action() }
+        assertTrue(f.delivered.isEmpty())
+        f.now = f.jobs.last().at
+        f.jobs.last().action()
+        assertEquals(listOf(PhoneHidGesture.LONG to fresh), f.delivered)
     }
 
     @Test fun savedGestureIsReadOnceAtOriginalDownAndSequenceRetiresBeforeReentry() {

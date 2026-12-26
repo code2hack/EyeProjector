@@ -3,7 +3,7 @@ package com.code2hack.eyeprojector.protocol
 /** Serialized gesture grammar shared by Phone learning and runtime matching.
  * Learning discovers short/multi after 500 ms of silence following UP. A captured saved gesture
  * completes on its matching release unless a larger configured click count remains possible.
- * Long resolves on UP at >=800 ms.
+ * A hold resolves at the original DOWN deadline, or on UP if the timer is late.
  * Every sequence retains its first context. Cancellation and stale timers cannot finish a successor.
  */
 class PhoneHidGestureRecognizer<C : Any>(
@@ -12,13 +12,17 @@ class PhoneHidGestureRecognizer<C : Any>(
     private val schedule: (Long, () -> Unit) -> (() -> Unit),
     private val dispatch: (PhoneHidGesture, C) -> Unit,
     val multiClickMs: Long = 500,
-    val longPressMs: Long = 800,
+    val longPressMs: Long = LONG_PRESS_MS,
     private val match: (C) -> PhoneHidGesture? = { null },
     private val matches: (C) -> Set<PhoneHidGesture>? = { match(it)?.let(::setOf) },
 ) {
-    private class Sequence<C>(val source: Any, val captured: C, val first: Any, val expected: Set<PhoneHidGesture>?) {
-        val members = mutableSetOf(first)
-        var held: Any? = first
+    companion object {
+        const val LONG_PRESS_MS = 400L
+    }
+
+    private class Sequence<C>(val source: Any, val captured: C, val expected: Set<PhoneHidGesture>?) {
+        val members = mutableSetOf<Any>()
+        var held: Any? = null
         var downAt = 0L
         var releasedAt = 0L
         var clicks = 0
@@ -42,9 +46,13 @@ class PhoneHidGestureRecognizer<C : Any>(
             old = null
         }
         if (!current(captured)) return
-        clearTimer()
-        if (old == null) sequence = Sequence(source, captured, press, matches(captured)?.toSet()).also { it.downAt = at }
-        else { old.members.add(press); old.held = press; old.downAt = at }
+        val next = old ?: Sequence(source, captured, matches(captured)?.toSet())
+        sequence = next
+        next.members.add(press)
+        next.held = press
+        next.downAt = at
+        if (next.expected?.contains(PhoneHidGesture.LONG) != false) arm(next, at + longPressMs)
+        else clearTimer()
     }
 
     fun up(press: Any, at: Long) {
@@ -53,8 +61,7 @@ class PhoneHidGestureRecognizer<C : Any>(
         old.held = null
         if (!current(old.captured) || at < old.downAt) { cancel(); return }
         if (at - old.downAt >= longPressMs) {
-            // A hold following clicks is not a valid short/multi prefix or a separate long.
-            if (old.clicks == 0) finish(old, PhoneHidGesture.LONG) else cancel()
+            finishHold(old)
         } else {
             old.clicks++
             old.releasedAt = at
@@ -62,7 +69,7 @@ class PhoneHidGestureRecognizer<C : Any>(
             if (expected != null && expected.any { it.kind != PhoneHidGesture.Kind.LONG } &&
                 expected.none { it.kind != PhoneHidGesture.Kind.LONG && it.clicks > old.clicks })
                 finish(old, PhoneHidGesture.clicks(old.clicks))
-            else arm(old)
+            else arm(old, at + multiClickMs)
         }
     }
 
@@ -79,17 +86,22 @@ class PhoneHidGestureRecognizer<C : Any>(
         cancel?.invoke()
     }
 
-    private fun arm(old: Sequence<C>) {
+    private fun arm(old: Sequence<C>, deadline: Long) {
         clearTimer()
         val expected = generation
-        val deadline = old.releasedAt + multiClickMs
         val cancel = schedule(deadline) {
             if (sequence !== old || generation != expected) return@schedule
             if (!current(old.captured)) cancel()
-            else if (now() < deadline) arm(old)
+            else if (now() < deadline) arm(old, deadline)
+            else if (old.held != null) finishHold(old)
             else expire(old)
         }
         if (sequence === old && generation == expected) cancelTimer = cancel else cancel()
+    }
+
+    private fun finishHold(old: Sequence<C>) {
+        // A hold following clicks is neither a complete click sequence nor a separate long.
+        if (old.clicks == 0) finish(old, PhoneHidGesture.LONG) else cancel()
     }
 
     private fun expire(old: Sequence<C>) {
