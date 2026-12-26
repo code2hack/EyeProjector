@@ -964,7 +964,7 @@ private class Session(
         ::scheduleInput,{ geometry.get() },
         coordinateInput::touch,{ coordinateInput.scroll(it) },::phoneNavigation,{ cancelOrdinaryInput() },
         { event -> if (running.get()) send(Frame(Wire.RECEIVER_INPUT,payload=event.bytes())) },{ running.get() },
-        hidMode = { modeDecision(CoordinateOperation.CYCLE) },
+        hidMode = { operation -> modeDecision(operation) },
         hidAction = { action,point ->
             val operation = when(action) {
                 PhoneHidAction.TAP -> CoordinateOperation.TAP
@@ -1202,7 +1202,7 @@ private class Session(
         if (!currentProjectedInput()) return@projectedInputOperation
         phoneInput.stampedEdge(routeId,edge,
             { point,source -> receiverUsability.acceptsContext(regionId,word,point,source) }) { point,source ->
-            if (!edge.action.learnsSingleOnly) receiverUsability.acceptsContext(regionId,word,point,source)
+            if (!edge.action.isRaw) receiverUsability.acceptsContext(regionId,word,point,source)
             else receiverUsability.accepts(regionId,word,point,source)
         }
     }

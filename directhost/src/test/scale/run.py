@@ -28,6 +28,7 @@ output.mkdir(parents=True, exist_ok=True)
 host = repo / 'directhost/src/main/kotlin/com/code2hack/eyeprojector/directhost'
 protocol = repo / 'protocol/src/main/kotlin/com/code2hack/eyeprojector/protocol'
 sources = sorted((suite / 'doubles').glob('*.kt')) + [suite / 'Scenarios.kt', suite / 'PhoneActivityScenarios.kt', suite / 'ScaleActivityScenarios.kt', suite / 'P2Scenarios.kt']
+sources += [suite.parent / 'adapter/doubles/HomeWindow.kt']
 sources += [host / name for name in (
     'PhoneSessionController.kt', 'SessionController.kt', 'SessionAttemptStore.kt',
     'ProjectionContext.kt', 'SessionUsability.kt', 'ProjectionDisplayState.kt', 'ProjectedHomeActivity.kt', 'HostActivity.kt',

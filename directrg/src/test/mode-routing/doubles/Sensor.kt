@@ -4,7 +4,8 @@ import android.content.Context
 class SensorHeadPoseSource(context:Context) {
     val description="host acquisition boundary"
     var registered=false
-    fun start(consumer:(RotationSample)->Unit) { registered=true }
+    var consumer: ((RotationSample)->Unit)?=null
+    fun start(consumer:(RotationSample)->Unit) { registered=true;this.consumer=consumer }
     fun stop() { registered=false }
 }
 typealias HeadPoseSource=SensorHeadPoseSource

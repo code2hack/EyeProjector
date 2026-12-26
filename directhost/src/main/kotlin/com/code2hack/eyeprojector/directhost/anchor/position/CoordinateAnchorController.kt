@@ -8,7 +8,10 @@ import java.io.IOException
 sealed interface AnchorModeAction {
     /** Null identifies EyeProjector Home, regardless of its Android package. */
     data class AppChanged(val packageName: String?) : AnchorModeAction
-    data object CycleMode : AnchorModeAction
+    sealed interface ModeChange : AnchorModeAction
+    data object CycleMode : ModeChange
+    data object HidModeTap : ModeChange
+    data object HidModeHold : ModeChange
     data object ScrollUp : AnchorModeAction
     data object ScrollDown : AnchorModeAction
     data class Tap(val position: AnchorPosition) : AnchorModeAction
@@ -45,18 +48,23 @@ class CoordinateAnchorController(private val storage: AnchorPositionStorage) {
         val packageName = current.packageName
         if (packageName != null && packageName !in applications) {
             val loaded = changeApp(packageName)
-            if (loaded.failure != null) return result(consumed = action == AnchorModeAction.CycleMode,
+            if (loaded.failure != null) return result(consumed = action is AnchorModeAction.ModeChange,
                 failure = loaded.failure)
         }
         val mode = current.mode
         return when (action) {
-            AnchorModeAction.CycleMode -> {
+            is AnchorModeAction.ModeChange -> {
                 if (current.packageName != null) {
-                    val next = when (mode) {
-                        AnchorInteractionMode.NORMAL -> if (current.positions.isEmpty()) AnchorInteractionMode.ANCHOR_SETTINGS
-                            else AnchorInteractionMode.ANCHOR
-                        AnchorInteractionMode.ANCHOR -> AnchorInteractionMode.ANCHOR_SETTINGS
-                        AnchorInteractionMode.ANCHOR_SETTINGS -> AnchorInteractionMode.NORMAL
+                    val next = when (action) {
+                        AnchorModeAction.HidModeHold -> AnchorInteractionMode.ANCHOR_SETTINGS
+                        AnchorModeAction.HidModeTap -> if (mode == AnchorInteractionMode.NORMAL && current.positions.isNotEmpty())
+                            AnchorInteractionMode.ANCHOR else AnchorInteractionMode.NORMAL
+                        AnchorModeAction.CycleMode -> when (mode) {
+                            AnchorInteractionMode.NORMAL -> if (current.positions.isEmpty()) AnchorInteractionMode.ANCHOR_SETTINGS
+                                else AnchorInteractionMode.ANCHOR
+                            AnchorInteractionMode.ANCHOR -> AnchorInteractionMode.ANCHOR_SETTINGS
+                            AnchorInteractionMode.ANCHOR_SETTINGS -> AnchorInteractionMode.NORMAL
+                        }
                     }
                     update(current.copy(mode = next, selectedIndex = if (next == AnchorInteractionMode.ANCHOR) 0 else null))
                 }

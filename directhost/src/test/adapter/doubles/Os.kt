@@ -17,4 +17,8 @@ interface IBinder {
  fun linkToDeath(recipient: () -> Unit, flags: Int)
 }
 
-class Bundle
+class Bundle {
+    private val values = mutableMapOf<String, String?>()
+    fun getString(key: String) = values[key]
+    fun putString(key: String, value: String?) { values[key] = value }
+}

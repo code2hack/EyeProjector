@@ -15,14 +15,14 @@ internal class PhoneInputMerger(
     private val receiver: (ReceiverInput) -> Unit,
     private val active: () -> Boolean = { true },
     private val navigationSchedule: (Long, () -> Unit) -> (() -> Unit) = schedule,
-    // Issue149 supplies the authoritative mode owner. This default is component-only, not Mode readiness.
-    private val hidMode: () -> Unit = {},
+    private val hidMode: (CoordinateOperation) -> Unit = {},
     // True consumes this semantic operation (Settings Tap/Back, mode-aware Scroll).
     private val hidAction: (PhoneHidAction, HeadPointerState) -> Boolean = { _, _ -> false },
 ) {
     private class Press(val id: Long, val edge: PhoneHidEdge, val point: HeadPointerState, val contact: Long,
         val qualifies: (HeadPointerState, ReceiverUsability?) -> Boolean, val source: ReceiverUsability?,
         val qualifiesContext: (HeadPointerState, ReceiverUsability?) -> Boolean) {
+        val actions = edge.candidates().actionsByGesture()
         var cancelRepeat: (() -> Unit)? = null
         var consumed = false
     }
@@ -44,10 +44,8 @@ internal class PhoneInputMerger(
         PhoneHidGestureRecognizer<Press>(now, ::currentNavigation,
             { at, action -> navigationSchedule(at) { transaction { action() } } },
             { gesture, press -> transaction { out ->
-                press.edge.candidates().entries.singleOrNull { it.value == gesture }?.let {
-                    finishGesture(press, it.key, out)
-                }
-            } }, matches = { it.edge.candidates().values.toSet() })
+                press.actions[gesture]?.let { finishGesture(press, it, gesture, out) }
+            } }, matches = { it.actions.keys })
     }
     private var completionSequence = 0L // Under the existing control lock.
     private val emission = Object()
@@ -55,11 +53,9 @@ internal class PhoneInputMerger(
     private sealed interface Emission {
         data class Receiver(val event: ReceiverInput) : Emission
         data class Effect(val run: () -> Unit) : Emission
-        data object Mode : Emission
     }
     private class Output {
         val values = mutableListOf<Emission>()
-        fun mode() { values.add(Emission.Mode) }
         fun effect(run: () -> Unit) { values.add(Emission.Effect(run)) }
         fun add(event: ReceiverInput) { values.add(Emission.Receiver(event)) }
     }
@@ -100,7 +96,6 @@ internal class PhoneInputMerger(
             try { value.output.forEach { when (it) {
                 is Emission.Receiver -> receiver(it.event)
                 is Emission.Effect -> it.run()
-                Emission.Mode -> hidMode()
             } } }
             catch (error: Throwable) { if (failure == null) failure = error else failure!!.addSuppressed(error) }
             finally {
@@ -158,7 +153,7 @@ internal class PhoneInputMerger(
         // Receipt belongs to the original DOWN even if later metadata or the current app changes.
         val existing = receivedPresses[routeId]
         val token = navigationToken(routeId, edge)
-        if (existing == null && edge.phase == PhoneHidPhase.CANCEL && !edge.action.learnsSingleOnly) {
+        if (existing == null && edge.phase == PhoneHidPhase.CANCEL && !edge.action.isRaw) {
             transaction { gestures[gestureKey(edge)]?.cancel(token) }
             return
         }
@@ -189,13 +184,13 @@ internal class PhoneInputMerger(
                 if (old != null || edge.repeatCount != 0) return@transaction
                 val position = point?.takeIf { !it.projected || it.geometry == geometry() } ?: return@transaction
                 if (!qualifiesContext(position, pointerSource)) return@transaction
-                val dedicated = !edge.action.learnsSingleOnly
+                val dedicated = !edge.action.isRaw
                 val press = Press(routeId, edge.copy(bindings = edge.bindings.toMap()), position, ++contactSequence,
                     if (dedicated) qualifiesContext else qualifies, pointerSource, qualifiesContext)
                 presses[routeId] = press
                 if (dedicated) {
                     recognizer(edge).down(token, listOf(edge.attachmentId, edge.keyCode, edge.scanCode),
-                        press, edge.eventTimeMs)
+                        press, edge.downTimeMs)
                     return@transaction
                 }
                 if (!allowsNew(press, position)) {
@@ -232,7 +227,7 @@ internal class PhoneInputMerger(
                 gestures[gestureKey(edge)]?.cancel(token)
                 return@transaction
             }
-            if (!old.edge.action.learnsSingleOnly) {
+            if (!old.edge.action.isRaw) {
                 if (!currentNavigation(old)) gestures[gestureKey(edge)]?.cancel(token)
                 else gestures[gestureKey(edge)]?.up(token, edge.eventTimeMs)
                 return@transaction
@@ -369,7 +364,7 @@ internal class PhoneInputMerger(
         held = null
         presses.entries.removeAll {
             val scrolling = it.value.edge.action == PhoneHidAction.SCROLL_DOWN || it.value.edge.action == PhoneHidAction.SCROLL_UP
-            val remove = (!preserveNavigation || it.value.edge.action.learnsSingleOnly) && (!preserveScroll || !scrolling)
+            val remove = (!preserveNavigation || it.value.edge.action.isRaw) && (!preserveScroll || !scrolling)
             if (remove) stopRepeat(it.value)
             remove
         }
@@ -397,13 +392,18 @@ internal class PhoneInputMerger(
             press.qualifiesContext(position, current)
     }
 
-    private fun finishGesture(press: Press, action: PhoneHidAction, out: Output) {
+    private fun finishGesture(press: Press, action: PhoneHidAction, gesture: PhoneHidGesture, out: Output) {
         if (!currentNavigation(press)) return
         val admitted = generation + 1
         retire(out, true, clearPoint = false, preserveNavigation = true, preserveScroll = true)
         if (generation != admitted || !currentNavigation(press)) return
         val position = point ?: return
-        if (action == PhoneHidAction.MODE) { out.mode(); return }
+        if (action == PhoneHidAction.MODE) {
+            val operation = if (gesture == PhoneHidGesture.LONG) CoordinateOperation.HID_MODE_HOLD
+                else CoordinateOperation.HID_MODE_TAP
+            out.effect { hidMode(operation) }
+            return
+        }
         out.effect {
             if (!hidAction(action, position)) {
                 val kind = when (action) {

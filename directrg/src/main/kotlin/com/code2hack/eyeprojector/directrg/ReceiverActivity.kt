@@ -42,6 +42,7 @@ import com.code2hack.eyeprojector.protocol.Fit
 import com.code2hack.eyeprojector.protocol.Geometry
 import com.code2hack.eyeprojector.protocol.Navigation
 import com.code2hack.eyeprojector.protocol.Scroll
+import com.code2hack.eyeprojector.protocol.Tap
 import com.code2hack.eyeprojector.protocol.PairingPanel
 import com.code2hack.eyeprojector.protocol.PeerRole
 import com.code2hack.eyeprojector.protocol.ActivationGoal
@@ -671,16 +672,23 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
 
     @Deprecated("Android navigation delegates to the current projection/panel context")
     override fun onBackPressed() { contextualBack() }
+    private fun projectedTarget(x: Float, y: Float): Tap? {
+        if (!usable() || !projectedInput()) return null
+        val size = currentGeometry ?: return null
+        val fit = Fit.inside(root.width, root.height, size)
+        if (pointer.projectedHome) {
+            val center = pointer.position
+            return if (center.available) fit.touch(center.x, center.y, size) else null
+        }
+        return fit.touch(x, y, size)
+    }
     private fun remoteTap(x: Float, y: Float, eventTimeMs: Long = SystemClock.uptimeMillis()): Boolean {
-        if (!usable() || !projectedInput()) return false
-        val size = currentGeometry ?: return false
-        val target = Fit.inside(root.width, root.height, size).touch(x, y, size) ?: return false
+        val target = projectedTarget(x, y) ?: return false
         return session?.tap(target, eventTimeMs) == true
     }
     private fun remoteScroll(x: Float, y: Float, pixels: Int, eventTimeMs: Long = SystemClock.uptimeMillis(), headMotion: Boolean = false): Boolean {
-        if (!usable() || !projectedInput() || pixels == 0) return false
-        val size = currentGeometry ?: return false
-        val target = Fit.inside(root.width, root.height, size).touch(x, y, size) ?: return false
+        if (pixels == 0 || headMotion && pointer.projectedHome) return false
+        val target = projectedTarget(x, y) ?: return false
         return session?.scroll(Scroll(target, pixels), eventTimeMs, headMotion) == true
     }
 
@@ -821,7 +829,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun updateEdgeScroll() {
-        if (!usable() || !projectedInput() || pointer.anchorMode || (::heldInput.isInitialized && heldInput.holding) ||
+        if (!usable() || !projectedInput() || pointer.projectedHome || pointer.anchorMode || (::heldInput.isInitialized && heldInput.holding) ||
             edgeMotion.direction(pointer.position, pointer.visibleBounds, pointer.expiresAtNs, SystemClock.elapsedRealtimeNanos()) == 0) {
             root.removeCallbacks(edgeTick); edgeScheduled = false; edgeMotion.stop()
             session?.cancelHeadScroll()
@@ -834,7 +842,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
             edgeScheduled = false
             val point = pointer.inputPosition()
             if (edgeTick !== this) return
-            if (!usable() || !projectedInput() || pointer.anchorMode || (::heldInput.isInitialized && heldInput.holding)) { edgeMotion.stop(); return }
+            if (!usable() || !projectedInput() || pointer.projectedHome || pointer.anchorMode || (::heldInput.isInitialized && heldInput.holding)) { edgeMotion.stop(); return }
             val now = SystemClock.elapsedRealtimeNanos()
             val bounds = pointer.visibleBounds
             if (edgeMotion.direction(point, bounds, pointer.expiresAtNs, now) == 0) { edgeMotion.stop(); return }

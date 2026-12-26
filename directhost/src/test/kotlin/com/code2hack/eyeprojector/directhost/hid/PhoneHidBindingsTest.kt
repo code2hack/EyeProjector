@@ -303,28 +303,73 @@ class PhoneHidBindingsTest {
         val double = short.copy(gesture = PhoneHidGesture.clicks(2))
         assertTrue(store.assign(PhoneHidAction.BACK, short))
         assertTrue(store.assign(PhoneHidAction.HOME, long))
-        assertTrue(store.assign(PhoneHidAction.MODE, double))
-        assertEquals(setOf(PhoneHidAction.BACK, PhoneHidAction.HOME, PhoneHidAction.MODE), store.assignments(short.button).keys)
+        assertTrue(store.assign(PhoneHidAction.LOCK, double))
+        assertEquals(setOf(PhoneHidAction.BACK, PhoneHidAction.HOME, PhoneHidAction.LOCK), store.assignments(short.button).keys)
         assertNull(store.assignment(short.button)) // A shared key has no unambiguous single action.
-        assertTrue(store.assign(PhoneHidAction.LOCK, long))
-        val expected = mapOf(PhoneHidAction.BACK to short, PhoneHidAction.LOCK to long, PhoneHidAction.MODE to double)
+        assertTrue(store.assign(PhoneHidAction.HOME, double))
+        val expected = mapOf(PhoneHidAction.BACK to short, PhoneHidAction.HOME to double)
         assertEquals(expected, storage.open().assignments(short.button))
         assertEquals(wireRecord(expected.map { it.key.name to it.value }.sortedBy { PhoneHidAction.valueOf(it.first).ordinal }), storage.record)
-        assertNull(store.binding(PhoneHidAction.HOME))
+        assertNull(store.binding(PhoneHidAction.LOCK))
     }
 
     @Test fun rawRolesExclusivelyReplaceAllVariantsAndDiscreteReplacesRawWithoutConfirmation() {
-        for (raw in PhoneHidAction.entries.filter { it.learnsSingleOnly }) {
+        for (raw in PhoneHidAction.entries.filter { it.isRaw }) {
             val storage = Storage(); val store = storage.open(); val short = binding()
-            store.assign(PhoneHidAction.BACK, short)
-            store.assign(PhoneHidAction.HOME, short.copy(gesture = PhoneHidGesture.LONG))
-            store.assign(PhoneHidAction.MODE, short.copy(gesture = PhoneHidGesture.clicks(2)))
+            store.assign(PhoneHidAction.MODE, short)
+            store.assign(PhoneHidAction.HOME, short.copy(gesture = PhoneHidGesture.clicks(2)))
             assertTrue(store.assign(raw, short))
             assertEquals(mapOf(raw to short), storage.open().assignments(short.button))
             assertTrue(store.assign(PhoneHidAction.HOME, short.copy(gesture = PhoneHidGesture.LONG)))
             assertNull(store.binding(raw))
             assertTrue(store.assign(PhoneHidAction.BACK, short))
             assertEquals(2, storage.open().assignments(short.button).size)
+        }
+    }
+
+    @Test fun modeMovesBothSingleAndLongInEitherDirectionAndPreservesMulti() {
+        val short = binding()
+        val multi = short.copy(gesture = PhoneHidGesture.clicks(2))
+        for (gesture in listOf(PhoneHidGesture.SINGLE, PhoneHidGesture.LONG)) {
+            val storage = Storage(); val store = storage.open()
+            store.assign(PhoneHidAction.BACK, short)
+            store.assign(PhoneHidAction.HOME, short.copy(gesture = PhoneHidGesture.LONG))
+            store.assign(PhoneHidAction.LOCK, multi)
+            assertTrue(store.assign(PhoneHidAction.MODE, short))
+            assertEquals(mapOf(PhoneHidAction.MODE to short, PhoneHidAction.LOCK to multi),
+                storage.open().assignments(short.button))
+            val replacement = short.copy(gesture = gesture)
+            assertTrue(store.assign(PhoneHidAction.HOME, replacement))
+            assertEquals(mapOf(PhoneHidAction.HOME to replacement, PhoneHidAction.LOCK to multi),
+                storage.open().assignments(short.button))
+        }
+    }
+
+    @Test fun oldModeRecordsMigrateWithoutDisplacingOtherGesturesRegardlessOfRowOrder() {
+        val short = binding()
+        val multi = short.copy(gesture = PhoneHidGesture.clicks(3))
+        val tap = binding(24, 55)
+        for (old in listOf(PhoneHidGesture.SINGLE, PhoneHidGesture.LONG, PhoneHidGesture.clicks(2))) {
+            for (other in listOf(PhoneHidGesture.SINGLE, PhoneHidGesture.LONG, PhoneHidGesture.clicks(4))) {
+                if (old == other) continue
+                val back = short.copy(gesture = other)
+                val rows = listOf("MODE" to short.copy(gesture = old), "BACK" to back, "HOME" to multi, "TAP" to tap)
+                for (ordered in listOf(rows, rows.reversed())) {
+                    var record = wireRecord(ordered)
+                    var writes = 0
+                    val store = PhoneHidBindings({ record }) { record = it; writes++; true }
+                    assertNull(store.error)
+                    assertEquals(back, store.binding(PhoneHidAction.BACK))
+                    assertEquals(multi, store.binding(PhoneHidAction.HOME))
+                    assertEquals(tap, store.binding(PhoneHidAction.TAP))
+                    val expected = if (other.kind == PhoneHidGesture.Kind.MULTI) short else null
+                    assertEquals(expected, store.binding(PhoneHidAction.MODE))
+                    assertEquals(if (expected == null || old != PhoneHidGesture.SINGLE) 1 else 0, writes)
+                    val reload = PhoneHidBindings({ record }) { error("Repeated migration") }
+                    assertNull(reload.error)
+                    assertEquals(store.assignments(short.button), reload.assignments(short.button))
+                }
+            }
         }
     }
 
@@ -338,6 +383,58 @@ class PhoneHidBindingsTest {
             assertThrows(IllegalArgumentException::class.java) { PhoneHidBindings.encode(bad) }
             assertThrows(IllegalArgumentException::class.java) { PhoneHidBindings.decode(wireRecord(bad.map { it.key.name to it.value })) }
         }
+    }
+
+    @Test fun profileMigrationSavesSafeAndConflictingModeRowsTogetherAndKeepsLegacyBytes() {
+        val a = binding()
+        val b = binding(identity = device.copy(descriptor = "other-device"))
+        val c = binding(identity = device.copy(descriptor = "third-device"))
+        val oldA = wireRecord(listOf("MODE" to a.copy(gesture = PhoneHidGesture.LONG),
+            "BACK" to a.copy(gesture = PhoneHidGesture.clicks(2))))
+        val oldB = wireRecord(listOf("MODE" to b.copy(gesture = PhoneHidGesture.clicks(2)),
+            "HOME" to b.copy(gesture = PhoneHidGesture.LONG)))
+        val oldC = wireRecord(listOf("TAP" to c))
+        val bytes = ByteArrayOutputStream()
+        DataOutputStream(bytes).use { output ->
+            output.writeInt(3)
+            for ((button, record) in listOf(a to oldA, b to oldB, c to oldC)) {
+                for (value in listOf(button.button.device.descriptor, record)) {
+                    val encoded = value.toByteArray()
+                    output.writeInt(encoded.size)
+                    output.write(encoded)
+                }
+            }
+        }
+        val oldProfiles = "eyeprojector.hid-profiles.1:" + Base64.getEncoder().encodeToString(bytes.toByteArray())
+        val prefs = mutableMapOf("profiles" to oldProfiles, "bindings" to oldA, "pin" to "preserved", "other" to "keep")
+        var writes = 0
+        var writable = false
+        fun open() = PhoneHidProfiles({ prefs["profiles"] }, { prefs["bindings"] }, {
+            writes++
+            if (writable) prefs["profiles"] = it
+            writable
+        }, { it.descriptor })
+        fun checkProfiles(store: PhoneHidProfiles) {
+            val first = store.bindings(a.button.device.descriptor)
+            val second = store.bindings(b.button.device.descriptor)
+            assertEquals(a, first.binding(PhoneHidAction.MODE))
+            assertEquals(PhoneHidGesture.clicks(2), first.binding(PhoneHidAction.BACK)?.gesture)
+            assertNull(second.binding(PhoneHidAction.MODE))
+            assertEquals(PhoneHidGesture.LONG, second.binding(PhoneHidAction.HOME)?.gesture)
+            assertEquals(c, store.bindings(c.button.device.descriptor).binding(PhoneHidAction.TAP))
+        }
+        val failed = open()
+        assertNotNull(failed.error)
+        assertEquals(oldProfiles, prefs["profiles"])
+        checkProfiles(failed)
+        writable = true
+        checkProfiles(open())
+        assertNotEquals(oldProfiles, prefs["profiles"])
+        checkProfiles(open())
+        assertEquals(2, writes)
+        assertEquals(oldA, prefs["bindings"])
+        assertEquals("preserved", prefs["pin"])
+        assertEquals("keep", prefs["other"])
     }
 
     @Test fun failedSharedMapMoveKeepsAllOriginalVariantsForFalseAndThrowingWrites() {

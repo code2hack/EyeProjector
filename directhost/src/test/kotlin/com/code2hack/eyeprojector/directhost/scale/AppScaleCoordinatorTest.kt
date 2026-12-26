@@ -49,6 +49,39 @@ class AppScaleCoordinatorTest {
         }
     }
 
+    @Test fun onlyCurrentSuccessfulForegroundLaunchRecordsUseOnce() {
+        val used = mutableListOf<String>()
+        val backend = Backend()
+        val coordinator = AppScaleCoordinator(AppScaleStore(Storage()), backend) { used.add(it) }
+        val success = ProjectionDisplayState(requestedPackage = "a", foregroundPackage = "a",
+            context = context, status = ProjectionLaunchStatus.STARTED, displayId = 7)
+        for (invalid in listOf(null, success.copy(status = ProjectionLaunchStatus.FAILED),
+            success.copy(status = ProjectionLaunchStatus.TIMED_OUT), success.copy(requestedPackage = "b"),
+            success.copy(foregroundPackage = null), success.copy(foregroundPackage = "b"),
+            success.copy(context = context.copy(projectionToken = "other")))) {
+            coordinator.launch("a", context) {}
+            backend.calls.removeFirst().finish(invalid)
+            assertTrue(used.isEmpty())
+        }
+        coordinator.launch("a", context) {}
+        val old = backend.calls.removeFirst()
+        coordinator.launch("b", context) {}
+        old.finish(success)
+        assertTrue(used.isEmpty())
+        val pending = backend.calls.removeFirst()
+        val next = context.copy(projectionToken = "replacement")
+        coordinator.contextChanged(next)
+        pending.finish(success.copy(requestedPackage = "b", foregroundPackage = "b"))
+        assertTrue(used.isEmpty())
+        coordinator.launch("a", next) {}
+        val current = backend.calls.removeFirst()
+        backend.foreground = "a"
+        current.finish(success.copy(context = next))
+        current.finish(success.copy(context = next))
+        backend.scaleResult()
+        assertEquals(listOf("a"), used)
+    }
+
     @Test fun packageProfilesSurviveReloadAbsenceAndCorruptValuesIndependently() {
         val storage = Storage(); val store = AppScaleStore(storage)
         assertEquals(1.0, store.read("absent"), 0.0)

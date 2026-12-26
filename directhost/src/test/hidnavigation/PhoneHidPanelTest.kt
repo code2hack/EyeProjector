@@ -23,7 +23,7 @@ class PhoneHidPanelTest {
         assertEquals(listOf("Tap: Unassigned for this device", "Scroll down: Unassigned for this device",
             "Scroll up: Unassigned for this device", "Back: Unassigned for this device",
             "Home: Unassigned for this device", "Lock/Wake: Unassigned for this device",
-            "Mode: Remote: Original Mode · Short press"), rows.map { it.text.toString() })
+            "Mode: Remote: Original Mode · Tap to switch Normal and Anchor. Hold for 400 ms to open Anchor Settings."), rows.map { it.text.toString() })
         panel.open()
         roles.forEachIndexed { index, role ->
             assertTrue(rows[index].isEnabled)

@@ -80,7 +80,7 @@ fun main() {
         f.bootstrap.finishAll()
         closeEnough(1.25, f.bootstrap.requests().single().value)
         check(f.bootstrap.requests().single().expected == f.context)
-        check(home.statuses.last().startsWith("resource:2:"))
+        check(home.statuses.isEmpty())
     }
 
     scenario("retained Home taps capture the active attachment and old launch feedback cannot follow") { f ->
@@ -97,7 +97,7 @@ fun main() {
         home.onAppSelected!!(ChosenApp("glasses.current", "Current"))
         check(f.bootstrap.pending.single().expected == next)
         f.bootstrap.finishAll()
-        check(home.statuses.last().startsWith("resource:2:"))
+        check(home.statuses.isEmpty())
     }
 
     scenario("dispatched A pinch drains before same-session B launch across real Phone seam") { f ->
@@ -156,7 +156,7 @@ fun main() {
         check(f.phone.appScales.state()?.target?.context == f.context)
         f.bootstrap.finishAll()
         closeEnough(1.3, f.bootstrap.requests().single().value)
-        check(home.statuses.last().startsWith("resource:2:"))
+        check(home.statuses.isEmpty())
     }
 
     scenario("Stop while first launch is outstanding clears intention despite retained owner epoch") { f ->
@@ -208,9 +208,8 @@ fun main() {
         oldSelection(ChosenApp("a", "A"))
         val oldReply = f.bootstrap.pending.removeFirst()
         home.onAppSelected!!(ChosenApp("b", "B"))
-        val openingB = home.statuses.toList()
         oldReply.complete(null)
-        check(home.statuses == openingB) { "A's stale null overwrote B opening feedback" }
+        check(home.statuses.isEmpty()) { "A's stale null was shown during B's launch" }
         f.bootstrap.finishAll()
         val openedB = home.statuses.toList()
         activity.onNewIntent(homeIntent(f.context))
@@ -218,7 +217,7 @@ fun main() {
         check(home.statuses == openedB && f.bootstrap.pending.isEmpty())
         home.onAppSelected!!(ChosenApp("new.intent", "New Intent"))
         f.bootstrap.finishAll()
-        check(home.statuses.last().contains("New Intent"))
+        check(home.statuses.isEmpty())
         val (_, recreated) = f.home(f.context)
         recreated.onAppSelected!!(ChosenApp("recreated", "Recreated"))
         f.bootstrap.finishAll()

@@ -19,6 +19,12 @@ data class ProjectionDisplayState(
     val foregroundPackage: String? = null,
     val context: ProjectionContext = ProjectionContext(),
 ) {
+    /** A foreground observation can restore scale even after a failed command.
+     * Recency requires both the successful launch and that observation. */
+    internal fun confirmsLaunch(packageName: String, expected: ProjectionContext): Boolean =
+        status == ProjectionLaunchStatus.STARTED && expected.available && context == expected &&
+            requestedPackage == packageName && foregroundPackage == packageName
+
     fun bytes(): ByteArray = ByteArrayOutputStream().also { buffer ->
         DataOutputStream(buffer).use {
             it.writeInt(2); it.writeLong(requestId); it.writeUTF(generation)

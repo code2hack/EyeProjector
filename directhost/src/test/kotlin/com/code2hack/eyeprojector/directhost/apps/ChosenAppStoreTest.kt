@@ -62,8 +62,14 @@ class ChosenAppStoreTest {
 
     private class Storage : ChosenAppStorage {
         private var apps = emptyList<ChosenApp>()
+        private var recent = emptyList<String>()
         override fun read() = apps.toList()
-        override fun write(apps: List<ChosenApp>) { this.apps = apps.toList() }
+        override fun readRecent() = recent.toList()
+        override fun write(apps: List<ChosenApp>, recent: List<String>) {
+            this.apps = apps.toList()
+            writeRecent(recent)
+        }
+        override fun writeRecent(packages: List<String>) { recent = packages.toList() }
     }
 
     private class Catalog(var apps: List<InstalledApp>) : AppCatalog {
@@ -175,5 +181,42 @@ class ChosenAppStoreTest {
         home.add(InstalledApp("example.two", "Two"))
         phone.remove("example.one")
         assertEquals(listOf(ChosenApp("example.two", "Two")), home.read())
+    }
+
+    @Test fun projectedRecencySurvivesReopeningAndLeavesPhoneOrderAndLabelsAlone() {
+        val storage = Storage()
+        val phone = ChosenAppStore(storage)
+        val catalog = Catalog(listOf("one", "two", "three", "four").map { InstalledApp(it, "Same") })
+        catalog.apps.forEach(phone::add)
+        val saved = phone.read()
+        val home = ChosenAppStore(storage)
+        home.recordUse("four")
+        phone.recordUse("two")
+        phone.recordUse("two")
+        home.recordUse("missing")
+        val reopened = ChosenAppStore(storage)
+        assertEquals(listOf("two", "four", "one", "three"), reopened.projectedEntries(catalog).map { it.app.packageName })
+        assertEquals(listOf("two", "four"), storage.readRecent())
+        assertEquals(saved, reopened.read())
+        assertEquals(saved, phone.entries(catalog).map { it.app })
+        catalog.invisiblePackages = setOf("two")
+        assertEquals(AppAvailability.UNAVAILABLE, home.projectedEntries(catalog).first().availability)
+        catalog.invisiblePackages = emptySet()
+        catalog.apps = catalog.apps.map { it.copy(label = "更新") }
+        assertEquals(ChosenApp("two", "更新"), home.projectedEntries(catalog).first().app)
+    }
+
+    @Test fun removedPackageLosesRecencyAndLateCompletionCannotReinsertIt() {
+        val storage = Storage()
+        val store = ChosenAppStore(storage)
+        val catalog = Catalog(listOf("a", "b", "c").map { InstalledApp(it, it) })
+        catalog.apps.forEach(store::add)
+        store.recordUse("a")
+        store.recordUse("b")
+        store.remove("b")
+        store.recordUse("b")
+        assertEquals(listOf("a"), storage.readRecent())
+        store.add(catalog.apps[1])
+        assertEquals(listOf("a", "c", "b"), store.projectedEntries(catalog).map { it.app.packageName })
     }
 }

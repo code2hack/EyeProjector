@@ -10,6 +10,7 @@ import android.widget.LinearLayout
 import android.widget.Spinner
 import android.widget.TextView
 import com.code2hack.eyeprojector.protocol.PhoneHidAction
+import com.code2hack.eyeprojector.protocol.PhoneHidGestureRecognizer.Companion.LONG_PRESS_MS
 import java.io.Closeable
 
 /** Select a physical group, establish interception, then learn complete inputs. */
@@ -151,10 +152,12 @@ internal class PhoneHidPanel(context: Context, private val runtime: PhoneHidRunt
             input.saving > 0 -> "Saving Phone bindings."
             !owner.intercepted && !runtime.androidControlsActive ->
                 "Pin a physical device, or enable Accessibility and select a saved Android key profile. Unpin keeps every profile; Reset clears only the selected profile."
-            input.capturing -> "Complete the gesture, then wait briefly to assign it."
+            input.capturing && input.selected?.learnsSingleOnly == false ->
+                "Hold for $LONG_PRESS_MS ms to record a long press, or pause after clicking."
+            input.selected == PhoneHidAction.MODE -> "Tap once briefly to assign Mode. Hold for $LONG_PRESS_MS ms to open Anchor Settings."
             input.selected != null -> if (input.selected!!.learnsSingleOnly)
                 "Use one short click to assign ${label(input.selected!!)}."
-                else "Use a short press, long press, or multi-click to assign ${label(input.selected!!)}."
+                else "Use a short press, a $LONG_PRESS_MS ms hold, or a multi-click to assign ${label(input.selected!!)}."
             else -> "Select an action, then use the pinned device. For Y05, press its physical Up button when assigning Scroll up, even if it sends a downward stroke."
         }
         received.text = input.receivedText
@@ -163,7 +166,12 @@ internal class PhoneHidPanel(context: Context, private val runtime: PhoneHidRunt
             val binding = saved?.takeIf { value ->
                 owner.savedKey?.let { PhoneHidPinRuntime.bindingMatchesDevice(value, it) } ?: true
             }
-            val assignment = binding?.let { "${it.deviceName}: ${it.keyLabel} · ${gestureLabel(it.gesture)}" }
+            val assignment = binding?.let {
+                val usage = if (action == PhoneHidAction.MODE)
+                    "Tap to switch Normal and Anchor. Hold for $LONG_PRESS_MS ms to open Anchor Settings."
+                else gestureLabel(it.gesture)
+                "${it.deviceName}: ${it.keyLabel} · $usage"
+            }
                 ?: if (owner.savedKey == null) "Unassigned" else "Unassigned for this device"
             row.text = "${label(action)}: $assignment"
             row.isSelected = input.selected == action
@@ -179,7 +187,7 @@ internal class PhoneHidPanel(context: Context, private val runtime: PhoneHidRunt
     }
     private fun gestureLabel(gesture: com.code2hack.eyeprojector.protocol.PhoneHidGesture) = when (gesture.kind) {
         com.code2hack.eyeprojector.protocol.PhoneHidGesture.Kind.SINGLE -> "Short press"
-        com.code2hack.eyeprojector.protocol.PhoneHidGesture.Kind.LONG -> "Long press"
+        com.code2hack.eyeprojector.protocol.PhoneHidGesture.Kind.LONG -> "Long press ($LONG_PRESS_MS ms)"
         com.code2hack.eyeprojector.protocol.PhoneHidGesture.Kind.MULTI -> "${gesture.clicks} clicks"
     }
     private fun label(action: PhoneHidAction) = when (action) {

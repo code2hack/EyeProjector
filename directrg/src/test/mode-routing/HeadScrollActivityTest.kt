@@ -12,6 +12,40 @@ class HeadScrollActivityTest {
     @Before fun resetClock() { SystemClock.nowMs = 1000 }
     @After fun restoreClock() { SystemClock.nowMs = 1000 }
 
+    @Test fun projectedHomePublishesStableFitAndUsesItForNativeTapAndScrollWithoutPassiveMotion() {
+        val activity = HeadScrollActivityCaller(mutableMapOf("edge.enabled" to "true"))
+        activity.aim(-1f)
+        activity.tick()
+        activity.enterHome()
+        activity.tick(5000)
+        activity.flushPoint()
+        val point=activity.published.single()
+        assertTrue(point.available && point.projected)
+        assertEquals(Fit(160,0,480,640),point.fit)
+        assertEquals(400f,point.x,0f)
+        assertEquals(320f,point.y,0f)
+        assertEquals(Tap(240,320,Geometry(480,640)),point.target())
+        assertTrue(activity.emitted.isEmpty())
+        assertTrue(activity.tap(-10f,700f))
+        assertTrue(activity.scroll(-10f,700f,-160))
+        assertFalse(activity.scroll(400f,320f,160,passive=true))
+        assertEquals(listOf(point.target()),activity.taps)
+        assertEquals(listOf(Wire.SCROLL to scroll(-160)),activity.emitted)
+        activity.onWindowFocusChanged(false)
+        activity.publish();activity.flushPoint()
+        assertFalse(activity.published.last().available)
+        assertFalse(activity.tap(400f,320f))
+        assertFalse(activity.scroll(400f,320f,160))
+        activity.onWindowFocusChanged(true)
+        activity.enterPanel()
+        activity.publish();activity.flushPoint()
+        assertFalse(activity.published.last().projected)
+        assertFalse(activity.tap(400f,320f))
+        activity.leavePanel()
+        activity.publish();activity.flushPoint()
+        assertEquals(point.target(),activity.published.last().target())
+    }
+
     @Test fun startupUsesSavedDirectionAtEachVisualEdgeWithEqualSpeed() {
         for ((y, normalSign) in listOf(-1f to -1, 640f to 1)) {
             for (reversed in listOf(false, true)) {

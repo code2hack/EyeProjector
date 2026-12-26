@@ -35,7 +35,11 @@ data class AppScalePanelState(
  * on one Session drain in order: discarding a callback cannot undo a sent resize.
  * A replacement Session has its own lane and never waits for a retired callback.
  */
-class AppScaleCoordinator(private val store: AppScaleStore, private val backend: AppScaleBackend) {
+class AppScaleCoordinator(
+    private val store: AppScaleStore,
+    private val backend: AppScaleBackend,
+    private val recordUse: (String) -> Unit = {},
+) {
     private class NotificationWork(val carrier: NotificationLaunchCarrier, val settled: (NotificationLaunchSettlement) -> Unit) {
         var outcome = NotificationDispatchOutcome.rejected(carrier)
         var feedbackFailed = false
@@ -148,7 +152,7 @@ class AppScaleCoordinator(private val store: AppScaleStore, private val backend:
                 try {
                     if (current(target) && outcome.commitment == NotificationCommitment.COMMITTED) {
                         val display = outcome.result
-                        val confirmed = display?.context == expected && display.requestedPackage == packageName && display.foregroundPackage == packageName
+                        val confirmed = observeLaunch(target, display)
                         if (!publish(state!!.copy(launch = display, detail = if (confirmed) "RESTORING" else "LAUNCH_UNCONFIRMED"))) work.feedbackFailed = true
                         if (confirmed && !hasAbsoluteIntent(target)) request(target, store.read(packageName), save = false, kind = "restore")
                     }
@@ -169,8 +173,7 @@ class AppScaleCoordinator(private val store: AppScaleStore, private val backend:
                 if (!delivered.compareAndSet(false, true)) return@callback
                 try {
                     if (current(target)) {
-                        val confirmed = result?.context == expected && result.requestedPackage == packageName &&
-                            result.foregroundPackage == packageName
+                        val confirmed = observeLaunch(target, result)
                         publish(state!!.copy(launch = result, detail = if (confirmed) "RESTORING" else "LAUNCH_UNCONFIRMED"))
                         if (confirmed && !hasAbsoluteIntent(target)) request(target, store.read(packageName), save = false, kind = "restore")
                     }
@@ -179,6 +182,16 @@ class AppScaleCoordinator(private val store: AppScaleStore, private val backend:
             }
         }
         return target
+    }
+
+    private fun observeLaunch(target: AppScaleTarget, result: ProjectionDisplayState?): Boolean {
+        val packageName = target.packageName
+        if (result?.confirmsLaunch(packageName, target.context) == true) {
+            // A preference failure must not interrupt launch feedback or scale restoration.
+            runCatching { recordUse(packageName) }
+        }
+        return result?.context == target.context && result.requestedPackage == packageName &&
+            result.foregroundPackage == packageName
     }
 
     fun contextChanged(context: ProjectionContext, projectionActive: Boolean = true) {

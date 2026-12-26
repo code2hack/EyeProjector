@@ -25,13 +25,16 @@ internal class PhoneHidProfiles(
     init {
         try {
             val record = read()
-            if (record != null) values = decode(record)
+            var migrated = false
+            if (record != null) values = decode(record) { migrated = true }
             else readLegacy()?.let { legacy ->
                 // Group by each recorded identity, never by whichever device is pinned now.
                 values = PhoneHidBindings.decode(legacy).entries.groupBy { profileFor(it.value.button.device) }
                     .mapValues { (_, entries) -> entries.associate { it.key to it.value } }
-                if (!store(values)) error = "Migrated HID profiles could not be saved. Legacy bindings are retained; retry an assignment or reset this profile."
+                migrated = true
             }
+            if (migrated && !store(values))
+                error = "Migrated HID profiles could not be saved. Original bindings are retained; retry an assignment or reset this profile."
         } catch (_: Exception) {
             error = "Saved HID profiles could not be read. The original records are retained."
         }
@@ -74,7 +77,7 @@ internal class PhoneHidProfiles(
         return PREFIX + Base64.getEncoder().encodeToString(bytes.toByteArray())
     }
 
-    private fun decode(record: String): Map<String, Map<PhoneHidAction, PhoneHidBinding>> {
+    private fun decode(record: String, onMigration: () -> Unit): Map<String, Map<PhoneHidAction, PhoneHidBinding>> {
         require(record.startsWith(PREFIX))
         val bytes = Base64.getDecoder().decode(record.removePrefix(PREFIX))
         return DataInputStream(ByteArrayInputStream(bytes)).use { input ->
@@ -83,7 +86,7 @@ internal class PhoneHidProfiles(
             val result = linkedMapOf<String, Map<PhoneHidAction, PhoneHidBinding>>()
             repeat(count) {
                 val key = input.string()
-                val entries = PhoneHidBindings.decode(input.string())
+                val entries = PhoneHidBindings.decode(input.string(), onMigration)
                 require(key !in result && entries.values.all { profileFor(it.button.device) == key })
                 result[key] = entries
             }
