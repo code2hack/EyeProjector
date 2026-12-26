@@ -20,7 +20,7 @@ open class Activity : Context() {
     open fun onResume() {}
     open fun onStop() {}
     open fun onDestroy() {}
-    fun setContentView(view: Any) {}
+    fun setContentView(view: Any) { window.installDecor() }
     fun startActivity(intent: Intent) { startedActivities.add(intent) }
     fun finish() { finishCalls++ }
     fun getString(id: Int, vararg args: Any) = "resource:$id:" + args.joinToString()

@@ -19,15 +19,16 @@ class ProjectedHomeActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setDecorFitsSystemWindows(false)
-        window.insetsController?.apply {
-            systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            hide(WindowInsets.Type.systemBars())
-        }
         sessions = PhoneSessionController.get(this)
         home = ProjectedHomeView(this)
         savedInstanceState?.let { home.refresh(it.getString(SELECTION)) }
         bindIntent(intent)
         setContentView(home)
+        // PhoneWindow needs the decor installed by setContentView before it can look up the controller.
+        window.insetsController?.apply {
+            systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsets.Type.systemBars())
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
