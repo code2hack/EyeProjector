@@ -42,6 +42,7 @@ import com.code2hack.eyeprojector.protocol.Fit
 import com.code2hack.eyeprojector.protocol.Geometry
 import com.code2hack.eyeprojector.protocol.Navigation
 import com.code2hack.eyeprojector.protocol.Scroll
+import com.code2hack.eyeprojector.protocol.Tap
 import com.code2hack.eyeprojector.protocol.PairingPanel
 import com.code2hack.eyeprojector.protocol.PeerRole
 import com.code2hack.eyeprojector.protocol.ActivationGoal
