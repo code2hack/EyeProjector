@@ -7,6 +7,7 @@ import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Build
+import android.text.TextPaint
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -14,7 +15,9 @@ import android.view.ViewConfiguration
 import android.widget.TextView
 import com.code2hack.eyeprojector.directhost.apps.*
 import java.io.Closeable
+import java.text.BreakIterator
 import kotlin.math.abs
+import kotlin.math.floor
 
 /** One full-screen selection, shared by touch, the pad and Phone wheel input. */
 class ProjectedHomeView @JvmOverloads constructor(
@@ -54,8 +57,35 @@ class ProjectedHomeView @JvmOverloads constructor(
         if (side == 0) return
         val inset = side / 24
         setPadding(inset, inset, inset, inset)
-        // Fit the complete label, including multiline and mixed-direction text, in the actual viewport.
-        setAutoSizeTextTypeUniformWithConfiguration(1, maxOf(2, side / 3), 1, TypedValue.COMPLEX_UNIT_PX)
+        fitLabel(w, h)
+    }
+
+    override fun onTextChanged(text: CharSequence?, start: Int, lengthBefore: Int, lengthAfter: Int) {
+        super.onTextChanged(text, start, lengthBefore, lengthAfter)
+        fitLabel(width, height)
+    }
+
+    private fun fitLabel(w: Int, h: Int) {
+        val side = minOf(w, h)
+        if (side == 0) return
+        val available = w - paddingLeft - paddingRight
+        val largest = maxOf(2, side / 3)
+        val probe = TextPaint(paint).apply { textSize = largest.toFloat() }
+        val label = text.toString()
+        val breaks = BreakIterator.getLineInstance(textLocale).apply { setText(label) }
+        var widest = 0f
+        var start = breaks.first()
+        var end = breaks.next()
+        while (end != BreakIterator.DONE) {
+            val word = label.substring(start, end).trimEnd()
+            widest = maxOf(widest, probe.measureText(word))
+            start = end
+            end = breaks.next()
+        }
+        // Keep ordinary words intact. Let unusually long runs wrap before shrinking them too far.
+        val wordSize = if (widest > available) floor(largest * available / widest).toInt() else largest
+        val maximum = maxOf(2, side / 10, wordSize)
+        setAutoSizeTextTypeUniformWithConfiguration(1, maximum, 1, TypedValue.COMPLEX_UNIT_PX)
     }
 
     override fun onAttachedToWindow() {
