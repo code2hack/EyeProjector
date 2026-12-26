@@ -88,8 +88,9 @@ class PhoneHidV04Test {
                 x, 200f, Fit(0, 0, 480, 640), size))
         }
         init { pointer(); controller.connection(true) }
-        fun down(key: Int = 20, attachment: Int = 7) = PhoneHidController.Event(attachment, binding(key),
-            PhoneHidPhase.DOWN, now, now).also { assertTrue(controller.accept(it)) }
+        fun down(key: Int = 20, attachment: Int = 7, downTime: Long = now) =
+            PhoneHidController.Event(attachment, binding(key), PhoneHidPhase.DOWN, downTime, now)
+                .also { assertTrue(controller.accept(it)) }
         fun up(down: PhoneHidController.Event, after: Long = 20) {
             advance(now + after)
             assertTrue(controller.accept(down.copy(phase = PhoneHidPhase.UP, eventTimeMs = now)))
@@ -103,7 +104,8 @@ class PhoneHidV04Test {
     @Test fun sharedModeAndDoubleResolveTogetherAndSingleOnlyOtherKeyStaysImmediate() {
         val f = Fixture(); f.assign(PhoneHidAction.BACK); f.assign(PhoneHidAction.HOME, PhoneHidGesture.LONG)
         f.clicks(1); assertEquals(listOf(Navigation.BACK), f.navigation)
-        val held = f.down(); f.advance(f.now + 800); assertEquals(1, f.outputs())
+        val held = f.down(); f.advance(f.now + 399); assertEquals(1, f.outputs())
+        f.advance(f.now + 1); assertEquals(listOf(Navigation.BACK, Navigation.CONTEXTUAL_HOME), f.navigation)
         f.up(held, 0); assertEquals(listOf(Navigation.BACK, Navigation.CONTEXTUAL_HOME), f.navigation)
         f.assign(PhoneHidAction.MODE)
         f.assign(PhoneHidAction.BACK, PhoneHidGesture.clicks(2))
@@ -116,7 +118,7 @@ class PhoneHidV04Test {
         f.advance(f.now + 50); f.clicks(1); val at = f.now
         f.advance(at + 499); assertEquals(0, f.modes)
         f.advance(at + 500); assertEquals(listOf(CoordinateOperation.HID_MODE_TAP), f.modeOperations)
-        f.up(f.down(), 800)
+        f.up(f.down(), 400)
         assertEquals(listOf(CoordinateOperation.HID_MODE_TAP, CoordinateOperation.HID_MODE_HOLD), f.modeOperations)
         assertTrue(f.captured.filter { it.keyCode == 20 }.takeLast(3).all { it.bindings.size == 2 })
     }
@@ -144,9 +146,9 @@ class PhoneHidV04Test {
             assertEquals(if (gap < 500) 0 else 2, f.modes)
         }
         val f = Fixture(); f.assign(PhoneHidAction.MODE); f.assign(PhoneHidAction.BACK, PhoneHidGesture.clicks(2))
-        f.clicks(1); f.advance(f.now + 100); f.up(f.down(), 800)
+        f.clicks(1); f.advance(f.now + 100); f.up(f.down(), 400)
         f.advance(f.now + 500); assertEquals(0, f.outputs())
-        f.up(f.down(), 800); assertEquals(listOf(CoordinateOperation.HID_MODE_HOLD), f.modeOperations)
+        f.up(f.down(), 400); assertEquals(listOf(CoordinateOperation.HID_MODE_HOLD), f.modeOperations)
     }
 
     @Test fun originalCandidateSetAndOwnerSurviveDeferredCompletionWithoutRecapture() {
@@ -179,7 +181,7 @@ class PhoneHidV04Test {
     @Test fun learningDistinctRowsPersistsTogetherAndRawLearningMovesEveryVariant() {
         val f = Fixture(); f.controller.openPage()
         f.controller.select(PhoneHidAction.BACK); f.clicks(1); f.advance(f.now + 500)
-        f.controller.select(PhoneHidAction.HOME); f.up(f.down(), 800)
+        f.controller.select(PhoneHidAction.HOME); f.up(f.down(), 400)
         f.controller.select(PhoneHidAction.LOCK); f.clicks(2); f.advance(f.now + 500)
         val key = f.binding().button
         val expected = mapOf(PhoneHidAction.BACK to PhoneHidGesture.SINGLE,
@@ -197,7 +199,7 @@ class PhoneHidV04Test {
         assertEquals(setOf(PhoneHidAction.TAP), f.store.assignments(key).keys)
         f.controller.select(PhoneHidAction.BACK); f.clicks(1); f.advance(f.now + 500)
         assertNull(f.store.binding(PhoneHidAction.TAP))
-        f.controller.select(PhoneHidAction.HOME); f.up(f.down(), 800)
+        f.controller.select(PhoneHidAction.HOME); f.up(f.down(), 400)
         assertEquals(setOf(PhoneHidAction.BACK, PhoneHidAction.HOME), f.store.assignments(key).keys)
         f.controller.closePage(); f.clicks(1); assertEquals(listOf(Navigation.BACK), f.navigation)
     }
@@ -223,7 +225,17 @@ class PhoneHidV04Test {
             for (gesture in allowed) {
                 val f = Fixture(); f.controller.openPage(); f.controller.select(action)
                 when (gesture.kind) {
-                    PhoneHidGesture.Kind.LONG -> f.up(f.down(), 800)
+                    PhoneHidGesture.Kind.LONG -> {
+                        f.now = 1200
+                        val held = f.down(downTime = 1000)
+                        f.advance(1399)
+                        assertNull(f.store.binding(action))
+                        f.advance(1400)
+                        assertEquals(gesture, f.store.binding(action)?.gesture)
+                        assertNull(f.controller.selected)
+                        assertTrue(f.controller.accept(held.copy(repeatCount = 1, eventTimeMs = f.now)))
+                        f.up(held)
+                    }
                     else -> f.clicks(gesture.clicks)
                 }
                 f.advance(f.now + 500)
@@ -237,7 +249,13 @@ class PhoneHidV04Test {
     @Test fun tapScrollAndModeDoNotLearnLongOrMultiAsSingle() {
         for (action in PhoneHidAction.entries.filter { it.learnsSingleOnly }) for (long in listOf(false, true)) {
             val f = Fixture(); f.controller.openPage(); f.controller.select(action)
-            if (long) f.up(f.down(), 900) else f.clicks(2)
+            if (long) {
+                val held = f.down()
+                f.advance(f.now + 400)
+                assertNull(f.store.binding(action))
+                assertEquals(action, f.controller.selected)
+                f.up(held)
+            } else f.clicks(2)
             f.advance(f.now + 500)
             assertNull(f.store.binding(action)); assertEquals(0, f.outputs()); assertTrue(f.captured.isEmpty())
             assertThrows(IllegalArgumentException::class.java) {
@@ -250,8 +268,15 @@ class PhoneHidV04Test {
         for (action in listOf(PhoneHidAction.BACK, PhoneHidAction.HOME, PhoneHidAction.LOCK)) {
             for (gesture in listOf(PhoneHidGesture.SINGLE, PhoneHidGesture.LONG, PhoneHidGesture.clicks(3))) {
                 val f = Fixture(); f.assign(action, gesture)
-                if (gesture == PhoneHidGesture.LONG) f.up(f.down(), 850) else f.clicks(gesture.clicks)
-                assertEquals("$action $gesture completes on its final UP", 1, f.outputs())
+                if (gesture == PhoneHidGesture.LONG) {
+                    val held = f.down()
+                    f.advance(f.now + 399)
+                    assertEquals(0, f.outputs())
+                    f.advance(f.now + 1)
+                    assertEquals(1, f.outputs())
+                    f.up(held)
+                } else f.clicks(gesture.clicks)
+                assertEquals(1, f.outputs())
                 f.advance(f.now + 500)
                 assertEquals("$action $gesture", 1, f.outputs())
                 assertEquals(0, f.modes)
@@ -285,9 +310,20 @@ class PhoneHidV04Test {
         stale(); f.advance(3000); assertEquals(listOf(Navigation.BACK), f.navigation)
     }
 
-    @Test fun modeHoldOnlyDispatchesOnTheOriginalRelease() {
+    @Test fun modeHoldDispatchesOnceAtOriginalDownDeadlineAndConsumesRepeatsAndRelease() {
         val f = Fixture(); f.assign(PhoneHidAction.MODE)
-        val press = f.down(); f.advance(5000); assertEquals(0, f.modes)
+        f.now = 1200
+        val press = f.down(downTime = 1000)
+        val timer = f.jobs.single()
+        assertEquals(1400L, timer.at)
+        f.advance(1399)
+        assertTrue(f.controller.accept(press.copy(repeatCount = 1, eventTimeMs = f.now)))
+        assertEquals(0, f.modes)
+        f.advance(1400)
+        assertEquals(listOf(CoordinateOperation.HID_MODE_HOLD), f.modeOperations)
+        assertTrue(f.controller.accept(press.copy(repeatCount = 2, eventTimeMs = f.now)))
+        timer.action()
+        f.advance(5000); assertEquals(1, f.modes)
         f.up(press, 0); assertEquals(1, f.modes)
         f.controller.accept(press.copy(phase = PhoneHidPhase.UP, eventTimeMs = 5010))
         f.advance(6000); assertEquals(listOf(CoordinateOperation.HID_MODE_HOLD), f.modeOperations)
@@ -327,27 +363,32 @@ class PhoneHidV04Test {
         val f = Fixture(); f.assign(PhoneHidAction.BACK, PhoneHidGesture.clicks(2))
         f.clicks(1); f.advance(f.now + 499)
         val next = f.down(); val stale = f.jobs.first().action
-        f.advance(f.now + 799); stale(); assertEquals(0, f.outputs())
+        f.advance(f.now + 399); stale(); assertEquals(0, f.outputs())
         f.up(next, 0); assertEquals(listOf(Navigation.BACK), f.navigation)
     }
 
-    @Test fun longThresholdAndShortPrefixBehaviorStayOnOriginalRelease() {
-        for (duration in listOf(799L, 800L, 5000L)) {
+    @Test fun releaseBeforeTheDeadlineIsShortAndLateTimerCannotDuplicateACompletedPress() {
+        for (duration in listOf(399L, 400L, 5000L)) {
             val f = Fixture(); f.controller.openPage(); f.controller.select(PhoneHidAction.MODE)
             f.clicks(1); f.advance(f.now + 500); f.controller.closePage()
-            val press = f.down(); f.advance(f.now + duration)
-            f.controller.accept(press.copy(repeatCount = 1, eventTimeMs = f.now))
+            val press = f.down()
+            val timer = f.jobs.last()
+            f.now += duration // Deliver UP before the scheduled callback, even when it is overdue.
             assertEquals(0, f.outputs())
-            f.up(press, 0)
-            val expected = if (duration >= 800) CoordinateOperation.HID_MODE_HOLD else CoordinateOperation.HID_MODE_TAP
+            assertTrue(f.controller.accept(press.copy(phase = PhoneHidPhase.UP, eventTimeMs = f.now)))
+            val expected = if (duration >= 400) CoordinateOperation.HID_MODE_HOLD else CoordinateOperation.HID_MODE_TAP
             assertEquals(listOf(expected), f.modeOperations)
+            timer.action()
             f.advance(f.now + 500); assertEquals(listOf(expected), f.modeOperations)
         }
+    }
+
+    @Test fun mixedShortThenHoldCannotCompleteEitherGesture() {
         for (gesture in listOf(PhoneHidGesture.LONG, PhoneHidGesture.clicks(2))) {
             val f = Fixture(); f.assign(PhoneHidAction.BACK, gesture)
-            f.clicks(1); f.advance(f.now + 100); f.up(f.down(), 800)
+            f.clicks(1); f.advance(f.now + 100); f.up(f.down(), 400)
             f.advance(f.now + 500); assertEquals(0, f.outputs())
-            f.up(f.down(), 800); assertEquals(if (gesture == PhoneHidGesture.LONG) 1 else 0, f.outputs())
+            f.up(f.down(), 400); assertEquals(if (gesture == PhoneHidGesture.LONG) 1 else 0, f.outputs())
         }
     }
 
@@ -357,7 +398,7 @@ class PhoneHidV04Test {
         f.assign(PhoneHidAction.LOCK, PhoneHidGesture.clicks(2))
         val saved = f.record
         f.controller.openPage(); f.controller.select(PhoneHidAction.MODE)
-        f.up(f.down(), 800)
+        f.up(f.down(), 400)
         assertEquals(saved, f.record)
         for (count in listOf(2, 4)) {
             f.clicks(count)
@@ -367,7 +408,7 @@ class PhoneHidV04Test {
             assertEquals(PhoneHidAction.MODE, f.controller.selected)
             assertEquals(f.binding(21), f.store.binding(PhoneHidAction.MODE))
         }
-        f.up(f.down(), 799); f.advance(f.now + 499); assertEquals(saved, f.record)
+        f.up(f.down(), 399); f.advance(f.now + 499); assertEquals(saved, f.record)
         f.advance(f.now + 1)
         val reload = PhoneHidBindings({ f.record }) { error("Unexpected migration") }
         assertEquals(f.binding(), reload.binding(PhoneHidAction.MODE))
@@ -407,7 +448,9 @@ class PhoneHidV04Test {
             val f = Fixture(); f.assign(PhoneHidAction.MODE)
             if (multi) { f.assign(PhoneHidAction.BACK, PhoneHidGesture.clicks(2)); f.clicks(1); f.advance(f.now + 100) }
             val held = f.down(); val callbacks = f.jobs.map { it.action }
-            stop(f); f.up(held); callbacks.forEach { it() }
+            stop(f); f.advance(f.now + 400); callbacks.forEach { it() }
+            assertEquals(0, f.outputs())
+            f.up(held)
             f.advance(4000); assertEquals(0, f.outputs())
         }
     }
@@ -537,6 +580,36 @@ class PhoneHidV04Test {
         assertEquals(0, f.outputs())
     }
 
+    @Test fun heldLockWakesOnceAndItsTailCannotActOnTheNewlyAvailableProjection() {
+        val f = Fixture()
+        var wakes = 0
+        f.controller.activation = object : PhoneHidActivation {
+            override fun needsWake() = wakes == 0
+            override fun request(cause: ActivationCause) { wakes++ }
+        }
+        f.assign(PhoneHidAction.BACK)
+        f.assign(PhoneHidAction.LOCK, PhoneHidGesture.LONG)
+        f.up(f.down(), 399)
+        assertEquals(0, wakes)
+        val canceled = f.down()
+        val stale = f.jobs.last()
+        f.controller.cancelInput()
+        f.advance(f.now + 100)
+        val fresh = f.down()
+        f.advance(f.now + 399)
+        stale.action()
+        f.up(canceled, 0)
+        assertEquals(0, wakes)
+        f.advance(f.now + 1)
+        assertEquals(1, wakes)
+        assertTrue(f.controller.accept(fresh.copy(repeatCount = 1, eventTimeMs = f.now)))
+        f.up(fresh)
+        assertEquals(0, f.outputs())
+        f.clicks(1)
+        assertEquals(listOf(Navigation.BACK), f.navigation)
+        assertEquals(1, wakes)
+    }
+
     @Test fun sleepingModeKeyOnlyWakesForItsSeparateLockMultiClick() {
         val f = Fixture()
         var wakes = 0
@@ -547,7 +620,7 @@ class PhoneHidV04Test {
         f.assign(PhoneHidAction.MODE)
         f.assign(PhoneHidAction.LOCK, PhoneHidGesture.clicks(2))
         f.clicks(1); f.advance(f.now + 500)
-        f.up(f.down(), 800)
+        f.up(f.down(), 400)
         assertEquals(0, wakes)
         f.clicks(2)
         assertEquals(1, wakes)
@@ -582,6 +655,20 @@ class PhoneHidV04Test {
         f.clicks(1, 20); f.advance(1100); f.clicks(1, 21)
         f.advance(2000)
         assertEquals(1, f.modes); assertEquals(listOf(Navigation.BACK), f.navigation)
+    }
+
+    @Test fun overlappingHoldsOnDifferentKeysKeepTheirOwnDeadlines() {
+        val f = Fixture()
+        f.assign(PhoneHidAction.BACK, PhoneHidGesture.LONG, key = 20)
+        f.assign(PhoneHidAction.HOME, PhoneHidGesture.LONG, key = 21)
+        val back = f.down()
+        f.advance(1100)
+        val home = f.down(21)
+        f.advance(1400)
+        assertEquals(listOf(Navigation.BACK), f.navigation)
+        f.advance(1500)
+        f.up(home); f.up(back)
+        assertEquals(listOf(Navigation.BACK, Navigation.CONTEXTUAL_HOME), f.navigation)
     }
 
     @Test fun modeDispatchDoesNotTerminateAnIndependentHeldScroll() {

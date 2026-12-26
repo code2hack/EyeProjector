@@ -55,7 +55,12 @@ class ModeRoutingTest {
         }
         val router=CoordinateInputRouter(::decide,dispatcher::touch,dispatcher::tap,dispatcher::scroll)
         var blockedMode: (() -> Unit)?=null
-        val merger=PhoneInputMerger(lock,{now},{_,_->{}},{size},router::touch,{router.scroll(it)},
+        private val timers=mutableMapOf<Long,()->Unit>()
+        val merger=PhoneInputMerger(lock,{now},{at, action ->
+            timers[at]=action
+            val cancel: () -> Unit = { timers.remove(at, action) }
+            cancel
+        },{size},router::touch,{router.scroll(it)},
             { kind,size->assertFalse(Thread.holdsLock(lock));navigation.add(kind);dispatcher.navigate(Navigate(kind,size)) },
             { router.cancel();dispatcher.cancel() }, {},
             hidMode={ operation->blockedMode?.invoke();decide(operation) },
@@ -80,14 +85,31 @@ class ModeRoutingTest {
             merger.pointer(HeadPointerState(1,1,true,true,120f,230f,Fit(0,0,480,640),size)) }
         fun edge(action: PhoneHidAction,phase: PhoneHidPhase,at: Long=now)=PhoneHidEdge(action,phase,1,
             action.ordinal+10,action.ordinal+10,1000,at,gesture=if(action.learnsSingleOnly) PhoneHidGesture.SINGLE else discreteGesture)
-        fun modeDown()=merger.edge(100,edge(PhoneHidAction.MODE,PhoneHidPhase.DOWN))
-        fun releaseAt()=if(discreteGesture==PhoneHidGesture.LONG) 1800L else 1020L
-        fun modeUp(at: Long=releaseAt())=merger.edge(100,edge(PhoneHidAction.MODE,PhoneHidPhase.UP,at))
+        private lateinit var modePress: PhoneHidEdge
+        fun modeDown() {
+            modePress=edge(PhoneHidAction.MODE,PhoneHidPhase.DOWN).copy(downTimeMs=now)
+            merger.edge(100,modePress)
+        }
+        fun fireModeHold() {
+            now=modePress.downTimeMs+400
+            checkNotNull(timers[now]).invoke()
+        }
+        fun releaseAt()=if(discreteGesture==PhoneHidGesture.LONG) 1400L else 1020L
+        fun modeUp(at: Long=releaseAt()) {
+            now=at
+            merger.edge(100,modePress.copy(phase=PhoneHidPhase.UP,eventTimeMs=at))
+        }
         fun mode(hold: Boolean=false): CoordinateAnchorState {
             val before=states.size
             modeDown()
             assertEquals(before,states.size)
-            modeUp(if(hold) 1800 else 1799)
+            if(hold) {
+                now+=399
+                assertEquals(before,states.size)
+                fireModeHold()
+                assertEquals(before+1,states.size)
+            }
+            modeUp(if(hold) now else now+399)
             assertEquals(before+1,states.size)
             return states.last().state
         }
@@ -110,7 +132,7 @@ class ModeRoutingTest {
         val entered=CountDownLatch(1);val release=CountDownLatch(1)
         f.blockedMode={entered.countDown();check(release.await(4,TimeUnit.SECONDS))}
         f.modeDown()
-        val mode=Thread { f.modeUp() }
+        val mode=Thread { if(gesture==PhoneHidGesture.LONG) f.fireModeHold() else f.modeUp() }
         val later=Thread {
             f.merger.edge(200,f.edge(action,PhoneHidPhase.DOWN))
             if(action==PhoneHidAction.BACK) f.merger.edge(200,f.edge(action,PhoneHidPhase.UP,f.releaseAt()))
@@ -127,6 +149,7 @@ class ModeRoutingTest {
             assertTrue(f.states.isEmpty())
             release.countDown();mode.join(2000);later.join(2000);tapUp.join(2000)
             assertFalse(mode.isAlive || later.isAlive || tapUp.isAlive)
+            if(gesture==PhoneHidGesture.LONG) f.modeUp()
             if(gesture==PhoneHidGesture.SINGLE) {
                 assertTrue(f.states.all { it.state.mode==AnchorInteractionMode.NORMAL })
                 assertEquals(if(action==PhoneHidAction.TAP) 2 else 0,f.touches.size)

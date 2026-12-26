@@ -190,7 +190,7 @@ internal class PhoneInputMerger(
                 presses[routeId] = press
                 if (dedicated) {
                     recognizer(edge).down(token, listOf(edge.attachmentId, edge.keyCode, edge.scanCode),
-                        press, edge.eventTimeMs)
+                        press, edge.downTimeMs)
                     return@transaction
                 }
                 if (!allowsNew(press, position)) {

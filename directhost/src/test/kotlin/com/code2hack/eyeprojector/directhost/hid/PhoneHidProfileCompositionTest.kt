@@ -100,8 +100,9 @@ class PhoneHidProfileCompositionTest {
         assertEquals(PhoneHidGesture.SINGLE, aSaved.binding(PhoneHidAction.MODE)?.gesture)
         assertEquals(PhoneHidGesture.clicks(2), aSaved.binding(PhoneHidAction.LOCK)?.gesture)
         assertEquals(PhoneHidGesture.SINGLE, f.controller.bindings.binding(PhoneHidAction.HOME)?.gesture)
-        val restarted = Fixture(f.record); restarted.select("A"); restarted.up(restarted.down("A"), 800)
+        val restarted = Fixture(f.record); restarted.select("A"); restarted.up(restarted.down("A"), 400)
         assertEquals(1, restarted.modes)
+        assertEquals(listOf(false), restarted.modeDeliveredDuringUp)
         restarted.select("B"); restarted.advance(restarted.now + 50); restarted.click("B")
         assertEquals(listOf(Navigation.CONTEXTUAL_HOME), restarted.navigations)
     }
@@ -158,14 +159,14 @@ class PhoneHidProfileCompositionTest {
             stale.forEach { it() }; f.oldTail(a)
             assertEquals(before, Triple(f.touches.size, f.scrolls.size, f.contactCancels))
             assertEquals(0, f.modes)
-            f.up(b, if (action == PhoneHidAction.MODE) 800 else 20)
+            f.up(b, if (action == PhoneHidAction.MODE) 400 else 20)
             when (action) {
                 PhoneHidAction.TAP -> assertEquals(listOf(Touch.Phase.DOWN, Touch.Phase.DOWN, Touch.Phase.UP), f.touches.map { it.phase })
                 PhoneHidAction.SCROLL_DOWN -> {
                     assertEquals(2, f.scrolls.size)
                     f.advance(f.now + 1000); stale.forEach { it() }; assertEquals(2, f.scrolls.size)
                 }
-                else -> { assertEquals(1, f.modes); assertEquals(listOf(true), f.modeDeliveredDuringUp) }
+                else -> { assertEquals(1, f.modes); assertEquals(listOf(false), f.modeDeliveredDuringUp) }
             }
         }
     }
