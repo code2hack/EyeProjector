@@ -85,23 +85,23 @@ class PhoneHidProfileCompositionTest {
     @Test fun sharedMapsRemainIndependentThroughSwitchReopenAndOriginalQueuedLearning() {
         val f = Fixture()
         f.assign("A", PhoneHidAction.BACK); f.assign("A", PhoneHidAction.HOME, PhoneHidGesture.LONG)
-        f.assign("A", PhoneHidAction.MODE, PhoneHidGesture.clicks(2))
-        f.assign("B", PhoneHidAction.HOME); f.assign("B", PhoneHidAction.MODE, PhoneHidGesture.LONG)
+        f.assign("A", PhoneHidAction.LOCK, PhoneHidGesture.clicks(2))
+        f.assign("B", PhoneHidAction.HOME); f.assign("B", PhoneHidAction.BACK, PhoneHidGesture.LONG)
         f.select("A"); val a = f.down("A"); f.up(a); val stale = f.jobs.map { it.action }
         f.select("B"); f.advance(f.now + 50); f.click("B")
         assertEquals(listOf(Navigation.CONTEXTUAL_HOME), f.navigations)
         stale.forEach { it() }; f.oldTail(a); f.advance(f.now + 500)
         assertEquals(1, f.navigations.size); assertEquals(0, f.modes)
-        f.select("A"); f.controller.openPage(); f.controller.select(PhoneHidAction.LOCK)
+        f.select("A"); f.controller.openPage(); f.controller.select(PhoneHidAction.MODE)
         f.click("A"); f.advance(f.now + 500); f.select("B"); f.flush()
         val aSaved = f.reopen().bindings(f.profile("A"))
-        assertNull(aSaved.binding(PhoneHidAction.BACK)) // Exact SINGLE moved to Lock only.
-        assertEquals(PhoneHidGesture.SINGLE, aSaved.binding(PhoneHidAction.LOCK)?.gesture)
-        assertEquals(PhoneHidGesture.LONG, aSaved.binding(PhoneHidAction.HOME)?.gesture)
-        assertEquals(PhoneHidGesture.clicks(2), aSaved.binding(PhoneHidAction.MODE)?.gesture)
+        assertNull(aSaved.binding(PhoneHidAction.BACK))
+        assertNull(aSaved.binding(PhoneHidAction.HOME))
+        assertEquals(PhoneHidGesture.SINGLE, aSaved.binding(PhoneHidAction.MODE)?.gesture)
+        assertEquals(PhoneHidGesture.clicks(2), aSaved.binding(PhoneHidAction.LOCK)?.gesture)
         assertEquals(PhoneHidGesture.SINGLE, f.controller.bindings.binding(PhoneHidAction.HOME)?.gesture)
-        val restarted = Fixture(f.record); restarted.select("A"); restarted.click("A"); restarted.advance(restarted.now + 50)
-        restarted.click("A"); assertEquals(1, restarted.modes)
+        val restarted = Fixture(f.record); restarted.select("A"); restarted.up(restarted.down("A"), 800)
+        assertEquals(1, restarted.modes)
         restarted.select("B"); restarted.advance(restarted.now + 50); restarted.click("B")
         assertEquals(listOf(Navigation.CONTEXTUAL_HOME), restarted.navigations)
     }
@@ -109,24 +109,27 @@ class PhoneHidProfileCompositionTest {
     @Test fun selectedProfilesDeliverTheirOwnSavedSingleAndNthMultiDuringUp() {
         val f = Fixture()
         f.assign("A", PhoneHidAction.MODE)
-        f.assign("B", PhoneHidAction.MODE, PhoneHidGesture.clicks(2))
+        f.assign("B", PhoneHidAction.BACK, PhoneHidGesture.clicks(2))
         f.select("A"); f.click("A")
         assertEquals(1, f.modes) // No final timer advancement after UP.
         f.select("B"); f.advance(f.now + 50); f.click("B")
         assertEquals(1, f.modes)
-        f.advance(f.now + 50); f.click("B"); assertEquals(2, f.modes)
+        f.advance(f.now + 50); f.click("B"); assertEquals(listOf(Navigation.BACK), f.navigations)
         repeat(2) { f.advance(f.now + 50); f.click("B") }
-        assertEquals(3, f.modes)
+        assertEquals(listOf(Navigation.BACK, Navigation.BACK), f.navigations)
         f.select(null); f.select("A"); f.advance(f.now + 50); f.click("A")
-        assertEquals(4, f.modes)
-        assertEquals(listOf(true, true, true, true), f.modeDeliveredDuringUp)
+        assertEquals(2, f.modes)
+        assertEquals(listOf(true, true), f.modeDeliveredDuringUp)
         assertEquals(PhoneHidGesture.SINGLE, f.reopen().bindings(f.profile("A")).binding(PhoneHidAction.MODE)?.gesture)
-        assertEquals(PhoneHidGesture.clicks(2), f.reopen().bindings(f.profile("B")).binding(PhoneHidAction.MODE)?.gesture)
+        assertEquals(PhoneHidGesture.clicks(2), f.reopen().bindings(f.profile("B")).binding(PhoneHidAction.BACK)?.gesture)
     }
 
     @Test fun switchingCancelsOriginalIncompleteGestureBeforeTheReplacementAndRejectsItsTimer() {
         val f = Fixture()
-        for (device in listOf("A", "B")) f.assign(device, PhoneHidAction.MODE, PhoneHidGesture.clicks(2))
+        for (device in listOf("A", "B")) {
+            f.assign(device, PhoneHidAction.MODE)
+            f.assign(device, PhoneHidAction.BACK, PhoneHidGesture.clicks(2))
+        }
         f.select("A"); val a = f.down("A"); f.up(a)
         val stale = f.jobs.map { it.action }
         f.select("B")
@@ -135,16 +138,16 @@ class PhoneHidProfileCompositionTest {
         stale.forEach { it() }; f.oldTail(a)
         assertEquals(0, f.modes)
         f.advance(f.now + 50); f.click("B")
-        assertEquals(1, f.modes)
+        assertEquals(listOf(Navigation.BACK), f.navigations)
         stale.forEach { it() }; f.advance(f.now + 1000)
-        assertEquals(1, f.modes)
+        assertEquals(0, f.modes)
+        assertEquals(listOf(Navigation.BACK), f.navigations)
     }
 
     @Test fun heldTapScrollAndLongRetireOnSwitchWithoutOldTailAffectingFreshInput() {
         for (action in listOf(PhoneHidAction.TAP, PhoneHidAction.SCROLL_DOWN, PhoneHidAction.MODE)) {
             val f = Fixture()
-            val gesture = if (action == PhoneHidAction.MODE) PhoneHidGesture.LONG else PhoneHidGesture.SINGLE
-            f.assign("A", action, gesture); f.assign("B", action, gesture)
+            f.assign("A", action); f.assign("B", action)
             f.select("A"); val a = f.down("A")
             val stale = f.jobs.map { it.action }
             f.select("B")
@@ -168,16 +171,18 @@ class PhoneHidProfileCompositionTest {
     }
 
     @Test fun queuedLearningAndResetUseOriginalProfileAndDoNotEmitThroughTheMerger() {
-        val f = Fixture(); f.assign("B", PhoneHidAction.MODE, PhoneHidGesture.LONG)
+        val f = Fixture(); f.assign("B", PhoneHidAction.MODE)
+        f.assign("B", PhoneHidAction.HOME, PhoneHidGesture.clicks(3))
         f.select("A"); f.controller.openPage(); f.controller.select(PhoneHidAction.MODE)
         f.click("A"); f.advance(f.now + 500)
         assertEquals(1, f.controller.saving)
         f.select("B"); f.flush()
         assertEquals(PhoneHidGesture.SINGLE, f.profiles.bindings(f.profile("A")).binding(PhoneHidAction.MODE)?.gesture)
-        assertEquals(PhoneHidGesture.LONG, f.controller.bindings.binding(PhoneHidAction.MODE)?.gesture)
+        assertEquals(PhoneHidGesture.SINGLE, f.controller.bindings.binding(PhoneHidAction.MODE)?.gesture)
         f.select("A"); f.controller.resetAll(); f.select("B"); f.flush()
         assertNull(f.reopen().bindings(f.profile("A")).binding(PhoneHidAction.MODE))
-        assertEquals(PhoneHidGesture.LONG, f.reopen().bindings(f.profile("B")).binding(PhoneHidAction.MODE)?.gesture)
+        assertEquals(PhoneHidGesture.SINGLE, f.reopen().bindings(f.profile("B")).binding(PhoneHidAction.MODE)?.gesture)
+        assertEquals(PhoneHidGesture.clicks(3), f.reopen().bindings(f.profile("B")).binding(PhoneHidAction.HOME)?.gesture)
         assertEquals(0L, f.routeId); assertEquals(0, f.modes)
         assertTrue(f.touches.isEmpty()); assertTrue(f.scrolls.isEmpty())
     }

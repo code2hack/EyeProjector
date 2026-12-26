@@ -2,6 +2,7 @@ package com.code2hack.eyeprojector.directrg
 
 import android.content.Context
 import android.graphics.Canvas
+import android.os.SystemClock
 import com.code2hack.eyeprojector.protocol.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -53,6 +54,10 @@ class CoordinateModeRenderingTest {
         val state=CoordinateAnchorState("app",AnchorInteractionMode.ANCHOR,listOf(AnchorPosition(120.0,230.0)),0)
         pointer.coordinateState(state,Geometry(480,640),true)
         assertEquals(PointerPosition(220f,280f,true),pointer.position)
+        val pinned=Canvas();pointer.onDraw(pinned)
+        assertEquals(Triple(220f,280f,16f),pinned.circles.first())
+        assertTrue(pinned.circles.all { it.first==220f && it.second==280f })
+        assertTrue(pinned.labels.isEmpty())
         assertEquals(pointer.position,pointer.inputSnapshot());assertEquals(pointer.position,pointer.inputPosition())
         assertEquals(Long.MAX_VALUE,pointer.expiresAtNs);assertTrue(pointer.anchorMode)
         pointer.reverseHeadMotion(true)
@@ -63,13 +68,48 @@ class CoordinateModeRenderingTest {
         pointer.coordinateState(state,Geometry(480,640),false);assertFalse(pointer.anchorMode)
     }
     @Test fun settingsDrawAllPositionsInCreationOrderAndNormalClearsThem() {
-        val pointer=PointerOverlay(Context());pointer.bounds(0f,0f,480f,640f,0)
+        val pointer=PointerOverlay(Context());pointer.bounds(100f,50f,340f,370f,0)
         val state=CoordinateAnchorState("app",AnchorInteractionMode.ANCHOR_SETTINGS,
             listOf(AnchorPosition(10.0,20.0),AnchorPosition(70.0,80.0)))
         pointer.coordinateState(state,Geometry(480,640),true)
         val settings=Canvas();pointer.onDraw(settings);assertEquals(listOf("1","2"),settings.labels)
+        assertEquals(listOf(105f to 60f,135f to 90f),settings.labelCenters)
+        assertEquals(listOf(Triple(105f,60f,16f),Triple(135f,90f,16f)),settings.circles.filter { it.third==16f }.distinct())
+        assertEquals(Triple(220f,210f,6f),settings.circles[settings.circles.size-2])
         assertFalse(pointer.anchorMode)
         pointer.coordinateState(state.copy(mode=AnchorInteractionMode.NORMAL),Geometry(480,640),true)
         val normal=Canvas();pointer.onDraw(normal);assertTrue(normal.labels.isEmpty())
+        assertEquals(6f,normal.circles.maxOf { it.third })
+    }
+    @Test fun headCursorMovesIndependentlyOfSavedMarkersAndPinnedCoordinates() {
+        val pointer=PointerOverlay(Context());pointer.bounds(0f,0f,480f,640f,0)
+        val geometry=Geometry(480,640)
+        val settings=CoordinateAnchorState("app",AnchorInteractionMode.ANCHOR_SETTINGS,listOf(AnchorPosition(60.0,100.0)))
+        val oldTime=SystemClock.nowMs
+        try {
+            pointer.start()
+            val source=PointerOverlay::class.java.getDeclaredField("source").apply { isAccessible=true }
+                .get(pointer) as SensorHeadPoseSource
+            val sample=checkNotNull(source.consumer)
+            sample(RotationSample(SystemClock.elapsedRealtimeNanos(),0f,0f,0f,1f))
+            pointer.coordinateState(settings,geometry,true)
+            val before=pointer.position
+            SystemClock.nowMs+=20
+            sample(RotationSample(SystemClock.elapsedRealtimeNanos(),0f,0.1f,0f,1f))
+            SystemClock.nowMs+=60
+            val moved=pointer.inputPosition()
+            assertNotEquals(before,moved)
+            val canvas=Canvas();pointer.onDraw(canvas)
+            assertEquals(Triple(60f,100f,16f),canvas.circles.first())
+            assertEquals(Triple(moved.x,moved.y,6f),canvas.circles[canvas.circles.size-2])
+            pointer.coordinateState(settings.copy(mode=AnchorInteractionMode.ANCHOR,selectedIndex=0),geometry,true)
+            SystemClock.nowMs+=20
+            sample(RotationSample(SystemClock.elapsedRealtimeNanos(),0f,0.2f,0f,1f))
+            SystemClock.nowMs+=60
+            assertEquals(PointerPosition(60f,100f,true),pointer.inputPosition())
+            pointer.coordinateState(settings,geometry,true)
+            assertNotEquals(moved,pointer.inputPosition())
+            assertEquals(listOf(AnchorPosition(60.0,100.0)),settings.positions)
+        } finally { pointer.stop();SystemClock.nowMs=oldTime }
     }
 }

@@ -20,7 +20,8 @@ class PointerOverlay(context: Context, attrs: AttributeSet?=null) : View(context
     private var generation=0L
     private var pendingFrame=false
     private val paint=Paint(Paint.ANTI_ALIAS_FLAG)
-    private val radius=6f
+    private val cursorRadius=6f
+    private val anchorRadius=16f
     private var coordinateMode=CoordinateAnchorState()
     private var canvasGeometry: Geometry?=null
     internal val anchorMode get() = coordinateMode.mode == AnchorInteractionMode.ANCHOR
@@ -132,14 +133,19 @@ class PointerOverlay(context: Context, attrs: AttributeSet?=null) : View(context
         if(coordinateMode.mode == AnchorInteractionMode.ANCHOR_SETTINGS) {
             coordinateMode.positions.forEachIndexed { index,saved ->
                 val marker=canvasPosition(saved)
-                paint.style=Paint.Style.FILL;paint.color=Color.YELLOW;paint.textSize=22f
-                canvas.drawCircle(marker.x,marker.y,4f,paint)
-                canvas.drawText((index+1).toString(),marker.x+7f,marker.y-7f,paint)
+                paint.style=Paint.Style.FILL;paint.color=Color.BLACK
+                canvas.drawCircle(marker.x,marker.y,anchorRadius,paint)
+                paint.style=Paint.Style.STROKE;paint.strokeWidth=2f;paint.color=Color.YELLOW
+                canvas.drawCircle(marker.x,marker.y,anchorRadius,paint)
+                paint.style=Paint.Style.FILL;paint.textSize=18f;paint.textAlign=Paint.Align.CENTER
+                val baseline=marker.y-(paint.ascent()+paint.descent())/2f
+                canvas.drawText((index+1).toString(),marker.x,baseline,paint)
             }
         }
         val point=position
         drawCount++;lastDrawElapsedNs=SystemClock.elapsedRealtimeNanos()
         if (!cursorVisible) return
+        val radius=if(anchorMode) anchorRadius else cursorRadius
         paint.style=Paint.Style.STROKE;paint.strokeWidth=3f;paint.color=Color.BLACK
         canvas.drawCircle(point.x,point.y,radius,paint)
         paint.strokeWidth=2f;paint.color=if(point.available) 0xfff2f2f2.toInt() else 0xff8a8a8a.toInt()

@@ -67,10 +67,13 @@ class PhoneInputTest {
     }
 
     @Test fun sharedCandidateCodecRetainsOriginalMapAndRejectsConflictingOrPartialRecords() {
-        val base = PhoneHidEdge(PhoneHidAction.BACK, PhoneHidPhase.DOWN, 7, 66, 23, 1234, 1237)
-        val candidates = linkedMapOf(PhoneHidAction.BACK to PhoneHidGesture.SINGLE,
-            PhoneHidAction.HOME to PhoneHidGesture.LONG, PhoneHidAction.MODE to PhoneHidGesture.clicks(2))
+        val base = PhoneHidEdge(PhoneHidAction.MODE, PhoneHidPhase.DOWN, 7, 66, 23, 1234, 1237)
+        val candidates = linkedMapOf(PhoneHidAction.MODE to PhoneHidGesture.SINGLE,
+            PhoneHidAction.HOME to PhoneHidGesture.clicks(2), PhoneHidAction.BACK to PhoneHidGesture.clicks(3))
         val edge = base.copy(bindings = candidates)
+        assertEquals(PhoneHidAction.MODE,edge.candidates().actionsByGesture()[PhoneHidGesture.LONG])
+        assertEquals(PhoneHidAction.MODE,base.candidates().actionsByGesture()[PhoneHidGesture.LONG])
+        assertThrows(IllegalArgumentException::class.java) { base.copy(bindings = candidates + (PhoneHidAction.LOCK to PhoneHidGesture.LONG)) }
         assertEquals(edge, PhoneHidEdge.from(edge.bytes()))
         assertEquals(base, PhoneHidEdge.from(base.bytes()))
         assertFalse(edge.samePress(base)); assertTrue(edge.samePress(edge.copy(phase = PhoneHidPhase.UP)))

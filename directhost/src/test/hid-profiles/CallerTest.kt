@@ -111,9 +111,8 @@ class CallerTest {
                 sessions.snapshot.publish(SnapshotWord.NONE)
                 sessions.stateChanged(); pump(runtime) // A subsequent snapshot cannot revive blocked inputs.
                 assertTrue(wakes.isEmpty())
-                assertEquals(PhoneHidGesture.LONG, runtime.controller.bindings.binding(PhoneHidAction.MODE)?.gesture)
-                assertNull(runtime.controller.bindings.binding(PhoneHidAction.LOCK))
-                runtime.controller.bindings.assign(PhoneHidAction.MODE, entries.getValue(PhoneHidAction.MODE))
+                assertEquals(entries.getValue(PhoneHidAction.MODE), runtime.controller.bindings.binding(PhoneHidAction.MODE))
+                assertEquals(binding(a, PhoneHidGesture.LONG), runtime.controller.bindings.binding(PhoneHidAction.LOCK))
             }
         } finally { close(runtime, service) }
     }
@@ -306,7 +305,7 @@ class CallerTest {
         val backend = Backend(); Shizuku.binder = backend
         val button = nativeBinding()
         val context = context(mapOf(PhoneHidAction.LOCK to button.copy(gesture = PhoneHidGesture.clicks(2)),
-            PhoneHidAction.BACK to button, PhoneHidAction.MODE to button.copy(gesture = PhoneHidGesture.LONG)))
+            PhoneHidAction.MODE to button))
         val runtime = PhoneHidRuntime.get(context); val service = PhoneHidKeyService()
         try {
             service.onServiceConnected(); pump(runtime)
@@ -342,8 +341,8 @@ class CallerTest {
 
     @Test fun sharedSavedAndroidCandidatesSurviveRealRuntimeKeyServiceAndTypedCodec() {
         Shizuku.binder = Backend()
-        val expected = mapOf(PhoneHidAction.BACK to PhoneHidGesture.SINGLE,
-            PhoneHidAction.HOME to PhoneHidGesture.LONG, PhoneHidAction.MODE to PhoneHidGesture.clicks(2))
+        val expected = mapOf(PhoneHidAction.BACK to PhoneHidGesture.clicks(3),
+            PhoneHidAction.HOME to PhoneHidGesture.clicks(2), PhoneHidAction.MODE to PhoneHidGesture.SINGLE)
         val context = context(expected.mapValues { binding(a, it.value) })
         val legacy = context.getSharedPreferences("phone_hid_bindings", 0).getString("bindings", null)
         val runtime = PhoneHidRuntime.get(context); val service = PhoneHidKeyService()
@@ -360,9 +359,14 @@ class CallerTest {
             assertEquals(expected, runtime.controller.bindings.assignments(binding(a).button).mapValues { it.value.gesture })
             val panel = PhoneHidPanel(context, runtime) {}
             val rows = panel.children.filterIsInstance<Button>().map { it.text.toString() }
-            assertTrue(rows.any { it.startsWith("Back:") && it.endsWith("Short press") })
-            assertTrue(rows.any { it.startsWith("Home:") && it.endsWith("Long press") })
-            assertTrue(rows.any { it.startsWith("Mode:") && it.endsWith("2 clicks") })
+            assertTrue(rows.any { it.startsWith("Back:") && it.endsWith("3 clicks") })
+            assertTrue(rows.any { it.startsWith("Home:") && it.endsWith("2 clicks") })
+            assertTrue(rows.any { it.startsWith("Mode:") && it.contains("Hold for 800 ms") })
+            panel.open()
+            panel.children.filterIsInstance<Button>().single { it.text.toString().startsWith("Mode:") }.performClick()
+            panel.refresh()
+            assertTrue(panel.children.filterIsInstance<TextView>().any { it.text.toString().contains("Tap once briefly to assign Mode") })
+            panel.close()
             assertEquals(legacy, context.getSharedPreferences("phone_hid_bindings", 0).getString("bindings", null))
         } finally { close(runtime, service) }
     }
@@ -527,7 +531,8 @@ class CallerTest {
             val gate = CountDownLatch(1); val entered = CountDownLatch(1)
             executor(runtime, "writer").submit { entered.countDown(); assertTrue(gate.await(2, TimeUnit.SECONDS)) }
             assertTrue(entered.await(2, TimeUnit.SECONDS))
-            press(service, b, 2000); press(service, b, 2800, 2000, true) // Completed original B learning save is queued.
+            press(service, b, 2000); press(service, b, 2010, 2000, true)
+            main.advance(2510) // Completed original B learning save is queued.
             runtime.pin.refresh()
             executor(runtime.pin, "lane").submit {}.get(2, TimeUnit.SECONDS); MainQueue.drain()
             runtime.pin.select("N"); runtime.pin.pinSelected()
@@ -535,7 +540,7 @@ class CallerTest {
             gate.countDown(); pump(runtime)
             runtime.pin.unpin(); pump(runtime)
             assertEquals(profile(b), runtime.controller.profileKey)
-            assertEquals(PhoneHidGesture.LONG, runtime.controller.bindings.binding(PhoneHidAction.MODE)!!.gesture)
+            assertEquals(binding(b).copy(keyLabel = "HOST_KEYCODE_30"), runtime.controller.bindings.binding(PhoneHidAction.MODE))
             runtime.selectAndroidProfile(profile(a)); pump(runtime)
             assertNull(runtime.controller.bindings.binding(PhoneHidAction.MODE))
             assertEquals(binding(a), runtime.controller.bindings.binding(PhoneHidAction.TAP))

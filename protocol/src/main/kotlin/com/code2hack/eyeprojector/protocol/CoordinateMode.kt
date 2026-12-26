@@ -3,7 +3,7 @@ package com.code2hack.eyeprojector.protocol
 import java.io.DataInputStream
 
 /** Semantic operation on the Phone owner. Positions are absolute video/canvas pixels. */
-enum class CoordinateOperation { SNAPSHOT, CYCLE, TAP, BACK, SCROLL_UP, SCROLL_DOWN }
+enum class CoordinateOperation { SNAPSHOT, CYCLE, TAP, BACK, SCROLL_UP, SCROLL_DOWN, HID_MODE_TAP, HID_MODE_HOLD }
 
 data class CoordinateModeResult(val state: CoordinateAnchorState, val consumed: Boolean = false,
     val failure: String? = null) {

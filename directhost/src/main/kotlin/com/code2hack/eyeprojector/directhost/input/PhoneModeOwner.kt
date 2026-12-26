@@ -35,6 +35,8 @@ internal class PhoneModeOwner(context: Context,private val controller: Coordinat
         val action = when (CoordinateOperation.entries[operation]) {
             CoordinateOperation.SNAPSHOT -> null
             CoordinateOperation.CYCLE -> AnchorModeAction.CycleMode
+            CoordinateOperation.HID_MODE_TAP -> AnchorModeAction.HidModeTap
+            CoordinateOperation.HID_MODE_HOLD -> AnchorModeAction.HidModeHold
             CoordinateOperation.TAP -> AnchorModeAction.Tap(AnchorPosition(x,y))
             CoordinateOperation.BACK -> AnchorModeAction.Back
             CoordinateOperation.SCROLL_UP -> AnchorModeAction.ScrollUp

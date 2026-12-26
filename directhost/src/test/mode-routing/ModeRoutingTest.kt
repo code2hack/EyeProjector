@@ -58,7 +58,7 @@ class ModeRoutingTest {
         val merger=PhoneInputMerger(lock,{now},{_,_->{}},{size},router::touch,{router.scroll(it)},
             { kind,size->assertFalse(Thread.holdsLock(lock));navigation.add(kind);dispatcher.navigate(Navigate(kind,size)) },
             { router.cancel();dispatcher.cancel() }, {},
-            hidMode={ blockedMode?.invoke();decide(CoordinateOperation.CYCLE) },
+            hidMode={ operation->blockedMode?.invoke();decide(operation) },
             hidAction={ action,point->
                 val operation=when(action) {
                     PhoneHidAction.TAP->CoordinateOperation.TAP
@@ -79,10 +79,18 @@ class ModeRoutingTest {
             })
             merger.pointer(HeadPointerState(1,1,true,true,120f,230f,Fit(0,0,480,640),size)) }
         fun edge(action: PhoneHidAction,phase: PhoneHidPhase,at: Long=now)=PhoneHidEdge(action,phase,1,
-            action.ordinal+10,action.ordinal+10,1000,at,gesture=discreteGesture)
+            action.ordinal+10,action.ordinal+10,1000,at,gesture=if(action.learnsSingleOnly) PhoneHidGesture.SINGLE else discreteGesture)
         fun modeDown()=merger.edge(100,edge(PhoneHidAction.MODE,PhoneHidPhase.DOWN))
         fun releaseAt()=if(discreteGesture==PhoneHidGesture.LONG) 1800L else 1020L
-        fun modeUp()=merger.edge(100,edge(PhoneHidAction.MODE,PhoneHidPhase.UP,releaseAt()))
+        fun modeUp(at: Long=releaseAt())=merger.edge(100,edge(PhoneHidAction.MODE,PhoneHidPhase.UP,at))
+        fun mode(hold: Boolean=false): CoordinateAnchorState {
+            val before=states.size
+            modeDown()
+            assertEquals(before,states.size)
+            modeUp(if(hold) 1800 else 1799)
+            assertEquals(before+1,states.size)
+            return states.last().state
+        }
         fun committed(): Long=synchronized(lock) {
             merger.javaClass.getDeclaredField("completionSequence").apply { isAccessible=true }.getLong(merger)
         }
@@ -94,6 +102,11 @@ class ModeRoutingTest {
     }
     private fun blockedModeThen(action: PhoneHidAction,gesture: PhoneHidGesture=PhoneHidGesture.LONG) {
         val f=Fixture();f.discreteGesture=gesture
+        if(gesture==PhoneHidGesture.SINGLE) {
+            f.saved["app.one"]=listOf(AnchorPosition(35.0,45.0))
+            f.decide(CoordinateOperation.CYCLE)
+            f.states.clear()
+        }
         val entered=CountDownLatch(1);val release=CountDownLatch(1)
         f.blockedMode={entered.countDown();check(release.await(4,TimeUnit.SECONDS))}
         f.modeDown()
@@ -114,10 +127,17 @@ class ModeRoutingTest {
             assertTrue(f.states.isEmpty())
             release.countDown();mode.join(2000);later.join(2000);tapUp.join(2000)
             assertFalse(mode.isAlive || later.isAlive || tapUp.isAlive)
-            assertEquals(AnchorInteractionMode.ANCHOR_SETTINGS,f.states.first().state.mode)
-            assertTrue(f.states.all { it.state.mode==AnchorInteractionMode.ANCHOR_SETTINGS })
-            assertTrue(f.touches.isEmpty());assertTrue(f.navigation.isEmpty());assertTrue(f.scrolls.isEmpty())
-            assertEquals(if(action==PhoneHidAction.TAP) 1 else 0,f.writes)
+            if(gesture==PhoneHidGesture.SINGLE) {
+                assertTrue(f.states.all { it.state.mode==AnchorInteractionMode.NORMAL })
+                assertEquals(if(action==PhoneHidAction.TAP) 2 else 0,f.touches.size)
+                assertEquals(if(action==PhoneHidAction.BACK) listOf(Navigation.BACK) else emptyList(),f.navigation)
+                assertEquals(if(action==PhoneHidAction.SCROLL_DOWN) 1 else 0,f.scrolls.size)
+                assertEquals(0,f.writes)
+            } else {
+                assertTrue(f.states.all { it.state.mode==AnchorInteractionMode.ANCHOR_SETTINGS })
+                assertTrue(f.touches.isEmpty());assertTrue(f.navigation.isEmpty());assertTrue(f.scrolls.isEmpty())
+                assertEquals(if(action==PhoneHidAction.TAP) 1 else 0,f.writes)
+            }
         } finally { release.countDown();mode.join(2000);later.join(2000);tapUp.join(2000) }
     }
     @Test(timeout=7000) fun blockedModePrecedesWholeTapContact()=blockedModeThen(PhoneHidAction.TAP)
@@ -126,6 +146,40 @@ class ModeRoutingTest {
     @Test(timeout=7000) fun immediateSingleModePrecedesWholeTapContact()=blockedModeThen(PhoneHidAction.TAP,PhoneHidGesture.SINGLE)
     @Test(timeout=7000) fun immediateSingleModePrecedesBackDecision()=blockedModeThen(PhoneHidAction.BACK,PhoneHidGesture.SINGLE)
     @Test(timeout=7000) fun immediateSingleModePrecedesScrollDecision()=blockedModeThen(PhoneHidAction.SCROLL_DOWN,PhoneHidGesture.SINGLE)
+    @Test fun hidModeSwitchesPerAppEditsSettingsAndKeepsProjectedHomeNormal() {
+        val f=Fixture()
+        val first=AnchorPosition(30.0,40.0)
+        val second=AnchorPosition(170.0,240.0)
+        assertEquals(AnchorInteractionMode.NORMAL,f.mode().mode)
+        assertEquals(AnchorInteractionMode.ANCHOR_SETTINGS,f.mode(hold=true).mode)
+        assertTrue(f.router.tap(Tap(30,40,f.size)))
+        assertTrue(f.router.tap(Tap(170,240,f.size)))
+        assertEquals(listOf(first,second),f.saved["app.one"])
+        assertEquals(AnchorInteractionMode.NORMAL,f.mode().mode)
+        assertEquals(first,f.mode().selectedPosition)
+        f.router.scroll(Scroll(Tap(30,40,f.size),160))
+        assertEquals(second,f.states.last().state.selectedPosition)
+        f.app="app.two"
+        assertEquals(AnchorInteractionMode.NORMAL,f.mode().mode)
+        assertEquals(AnchorInteractionMode.ANCHOR_SETTINGS,f.mode(hold=true).mode)
+        f.router.tap(Tap(70,80,f.size))
+        f.app=null
+        assertEquals(CoordinateAnchorState(),f.mode())
+        assertEquals(CoordinateAnchorState(),f.mode(hold=true))
+        f.app="app.one"
+        assertEquals(second,f.decide(CoordinateOperation.SNAPSHOT).state.selectedPosition)
+        assertEquals(AnchorInteractionMode.NORMAL,f.mode().mode)
+        assertEquals(first,f.mode().selectedPosition)
+        assertEquals(AnchorInteractionMode.ANCHOR_SETTINGS,f.mode(hold=true).mode)
+        assertTrue(f.router.back())
+        assertEquals(listOf(first),f.saved["app.one"])
+        f.app="app.two"
+        assertEquals(AnchorInteractionMode.ANCHOR_SETTINGS,f.decide(CoordinateOperation.SNAPSHOT).state.mode)
+        assertEquals(AnchorInteractionMode.NORMAL,f.mode().mode)
+        assertEquals(AnchorPosition(70.0,80.0),f.mode().selectedPosition)
+        assertEquals(4,f.writes)
+        assertTrue(f.taps.isEmpty() && f.touches.isEmpty() && f.scrolls.isEmpty() && f.navigation.isEmpty())
+    }
     @Test fun settingsNativeContactFailureAndLifoNeverInjectAppInput() {
         val f=Fixture();f.decide(CoordinateOperation.CYCLE)
         val down=Touch(Touch.Phase.DOWN,99,Tap(40,50,f.size))
@@ -251,17 +305,18 @@ class ModeRoutingTest {
 
     private fun contactThenImmediateMode(hid: Boolean) {
         val f=Fixture();f.discreteGesture=PhoneHidGesture.SINGLE
+        f.saved["app.one"]=listOf(AnchorPosition(35.0,45.0))
         val native=Touch(Touch.Phase.DOWN,900,Tap(130,230,f.size))
         val tap=f.edge(PhoneHidAction.TAP,PhoneHidPhase.DOWN)
         if(hid) f.merger.edge(200,tap) else assertTrue(f.merger.nativeTouch(native))
         val original=f.touches.single()
         assertTrue(f.dispatcher.holding)
-        f.beforeDecision={ operation -> if(operation==CoordinateOperation.CYCLE) {
+        f.beforeDecision={ operation -> if(operation==CoordinateOperation.HID_MODE_TAP) {
             assertFalse("Original contact ends before immediate Mode",f.dispatcher.holding)
             assertEquals(listOf(original,original.copy(phase=Touch.Phase.CANCEL)),f.touches)
         } }
         f.modeDown();f.modeUp()
-        assertEquals(AnchorInteractionMode.ANCHOR_SETTINGS,f.states.last().state.mode)
+        assertEquals(AnchorInteractionMode.ANCHOR,f.states.last().state.mode)
         assertFalse(f.dispatcher.holding)
         for(phase in listOf(PhoneHidPhase.UP,PhoneHidPhase.CANCEL)) {
             if(hid) f.merger.edge(200,tap.copy(phase=phase,eventTimeMs=1030))
@@ -269,7 +324,7 @@ class ModeRoutingTest {
         }
         assertEquals(2,f.touches.size)
         // A fresh ordinary contact still owns its terminal; stale tails cannot release it.
-        f.beforeDecision=null;f.decide(CoordinateOperation.CYCLE)
+        f.beforeDecision=null;f.mode()
         val fresh=native.copy(contactId=901)
         assertTrue(f.merger.nativeTouch(fresh))
         if(hid) f.merger.edge(200,tap.copy(phase=PhoneHidPhase.UP,eventTimeMs=1040))

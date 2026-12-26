@@ -4,7 +4,12 @@ import java.io.DataInputStream
 
 /** Semantic HID operations; native physical Function is a separate source. */
 enum class PhoneHidAction { TAP, SCROLL_DOWN, SCROLL_UP, BACK, HOME, LOCK, MODE;
-    val learnsSingleOnly: Boolean get() = this == TAP || this == SCROLL_DOWN || this == SCROLL_UP
+    val isRaw: Boolean get() = this == TAP || this == SCROLL_DOWN || this == SCROLL_UP
+    val learnsSingleOnly: Boolean get() = isRaw || this == MODE
+
+    /** A single learned Mode row owns both releases on its key. */
+    fun gestures(assigned: PhoneHidGesture): Set<PhoneHidGesture> =
+        if (this == MODE) setOf(PhoneHidGesture.SINGLE, PhoneHidGesture.LONG) else setOf(assigned)
 }
 
 /** A binding identifies the complete gesture, never a prefix of a multi-click. */
@@ -19,6 +24,12 @@ data class PhoneHidGesture(val kind: Kind, val clicks: Int = 1) {
 }
 enum class PhoneHidPhase { DOWN, UP, CANCEL }
 
+fun Map<PhoneHidAction, PhoneHidGesture>.actionsByGesture(): Map<PhoneHidGesture, PhoneHidAction> = buildMap {
+    for ((action, assigned) in this@actionsByGesture) {
+        for (gesture in action.gestures(assigned)) require(put(gesture, action) == null)
+    }
+}
+
 /** Actual Phone-local facts. This record is Binder-local, never forwarded over LAN. */
 data class PhoneHidEdge(
     val action: PhoneHidAction, val phase: PhoneHidPhase, val attachmentId: Int,
@@ -31,9 +42,9 @@ data class PhoneHidEdge(
         require(downTimeMs >= 0 && eventTimeMs >= downTimeMs && repeatCount >= 0)
         if (bindings.isNotEmpty()) {
             require(bindings[action] == gesture)
-            require(bindings.values.toSet().size == bindings.size)
-            require(bindings.size == 1 || bindings.keys.none { it.learnsSingleOnly })
+            require(bindings.size == 1 || bindings.keys.none { it.isRaw })
             require(bindings.all { (role, value) -> !role.learnsSingleOnly || value == PhoneHidGesture.SINGLE })
+            bindings.actionsByGesture()
         }
     }
     fun candidates(): Map<PhoneHidAction, PhoneHidGesture> = bindings.ifEmpty { mapOf(action to gesture) }
