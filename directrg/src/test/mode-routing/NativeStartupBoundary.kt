@@ -41,6 +41,7 @@ internal class ReceiverSessionOwner(private val context:Context):AutoCloseable {
     private var uiUsable=false
     private var displayed=false
     private var window:Surface?=null
+    private val windowAuthority=Any()
     private val windowGeneration=AtomicLong()
     private val output:Output?=Output()
     private class Output { fun attach(surface:Surface?,generation:Long) {} }
@@ -52,7 +53,9 @@ internal class ReceiverSessionOwner(private val context:Context):AutoCloseable {
     data class Snapshot(val session:ProjectionSession?,val epoch:String?)
     fun snapshot()=Snapshot(session,attachment.epoch)
     fun launch(scope:ReceiverLaunchScope) {}
-    private class Attachment(val epoch:String?="owner")
+    private class Attachment(val epoch:String?="owner") {
+        val targetEpoch get()=epoch
+    }
     private val attachment=Attachment()
     private class Peer(val epoch:String,val phase:Phase)
     private class Phase(val active:Boolean)

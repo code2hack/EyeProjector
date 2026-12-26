@@ -37,10 +37,10 @@ internal class PhoneHidBindings(read: () -> String?, private val write: (String)
     init {
         try {
             read()?.let { record ->
-                val decoded = decode(record)
-                bindings = decoded
+                var migrated = false
+                bindings = decode(record) { migrated = true }
                 // Only this bindings record is rewritten. Pin and unrelated preferences are separate.
-                if (record.startsWith(LEGACY_PREFIX) && !write(encode(decoded)))
+                if (migrated && !write(encode(bindings)))
                     error = "Migrated HID bindings could not be saved. Try assigning again."
             }
         } catch (_: Exception) {
@@ -86,7 +86,8 @@ internal class PhoneHidBindings(read: () -> String?, private val write: (String)
         const val LEGACY_PREFIX = "eyeprojector.hid-bindings.1:"
         const val PREFIX = "eyeprojector.hid-bindings.2:"
         private fun conflicts(a: PhoneHidAction, first: PhoneHidBinding, b: PhoneHidAction, second: PhoneHidBinding) =
-            first.button == second.button && (a.learnsSingleOnly || b.learnsSingleOnly || first.gesture == second.gesture)
+            first.button == second.button && (a.isRaw || b.isRaw ||
+                a.gestures(first.gesture).any { it in b.gestures(second.gesture) })
 
         internal fun encode(values: Map<PhoneHidAction, PhoneHidBinding>): String {
             val entries = values.entries.toList()
@@ -114,7 +115,7 @@ internal class PhoneHidBindings(read: () -> String?, private val write: (String)
             return PREFIX + Base64.getEncoder().encodeToString(bytes.toByteArray())
         }
 
-        internal fun decode(record: String): Map<PhoneHidAction, PhoneHidBinding> {
+        internal fun decode(record: String, onMigration: () -> Unit = {}): Map<PhoneHidAction, PhoneHidBinding> {
             val legacy = record.startsWith(LEGACY_PREFIX)
             require(legacy || record.startsWith(PREFIX))
             val bytes = Base64.getDecoder().decode(record.substring(if (legacy) LEGACY_PREFIX.length else PREFIX.length))
@@ -140,12 +141,23 @@ internal class PhoneHidBindings(read: () -> String?, private val write: (String)
                         if (legacy) PhoneHidGesture.SINGLE else PhoneHidGesture(
                             PhoneHidGesture.Kind.valueOf(input.readString()), input.readInt()))
                     if (action != null) {
-                        require(action !in result && (!action.learnsSingleOnly || binding.gesture == PhoneHidGesture.SINGLE))
-                        require(result.none { (other, value) -> conflicts(action, binding, other, value) })
+                        // Validate the recorded gestures before expanding Mode's ownership.
+                        require(action !in result && (!action.isRaw || binding.gesture == PhoneHidGesture.SINGLE))
+                        require(result.none { (other, value) ->
+                            value.button == button && (action.isRaw || other.isRaw || value.gesture == binding.gesture)
+                        })
                         result[action] = binding
                     }
                 }
                 require(input.available() == 0)
+                val mode = result.remove(PhoneHidAction.MODE)
+                if (mode != null) {
+                    val single = mode.copy(gesture = PhoneHidGesture.SINGLE)
+                    // Existing single and long actions take priority during migration.
+                    if (result.none { (other, value) -> conflicts(PhoneHidAction.MODE, single, other, value) })
+                        result[PhoneHidAction.MODE] = single
+                }
+                if (legacy || result[PhoneHidAction.MODE] != mode) onMigration()
                 result
             }
         }

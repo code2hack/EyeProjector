@@ -11,6 +11,7 @@ import com.code2hack.eyeprojector.protocol.PhoneHidEdge
 import com.code2hack.eyeprojector.protocol.PhoneHidPhase
 import com.code2hack.eyeprojector.protocol.PhoneHidGesture
 import com.code2hack.eyeprojector.protocol.PhoneHidGestureRecognizer
+import com.code2hack.eyeprojector.protocol.actionsByGesture
 
 /** Capturing a route submits the original DOWN once. The returned route is never resolved again. */
 internal interface PhoneHidRoutes {
@@ -394,7 +395,7 @@ internal class PhoneHidController(
                 }, matches = { it.candidates })
             }
             recognizer.down(raw, key, WakeGesture(activation, qualification, lock,
-                assignments.values.map { it.gesture }.toSet()), event.eventTimeMs)
+                assignments.mapValues { it.value.gesture }.actionsByGesture().keys), event.eventTimeMs)
         } else wakeGestures.remove(key)?.cancel()
         press.admitting = false
         if (unavailablePresses[raw] === press) press.terminal?.let { finishUnavailable(raw, press, it) }
@@ -478,7 +479,7 @@ internal class PhoneHidController(
         try { routes.submit(route, event) } catch (_: Exception) { /* A failed route is never retargeted. */ }
     }
     private fun rememberReleasedRoute(press: Press) {
-        if (!press.action.learnsSingleOnly && press.route != null)
+        if (!press.action.isRaw && press.route != null)
             releasedGestures[Key(press.event.attachmentId, press.event.binding.button)] = press
     }
 

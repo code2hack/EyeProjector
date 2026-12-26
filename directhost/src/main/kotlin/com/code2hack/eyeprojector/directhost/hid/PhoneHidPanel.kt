@@ -152,6 +152,7 @@ internal class PhoneHidPanel(context: Context, private val runtime: PhoneHidRunt
             !owner.intercepted && !runtime.androidControlsActive ->
                 "Pin a physical device, or enable Accessibility and select a saved Android key profile. Unpin keeps every profile; Reset clears only the selected profile."
             input.capturing -> "Complete the gesture, then wait briefly to assign it."
+            input.selected == PhoneHidAction.MODE -> "Tap once briefly to assign Mode. This button will also handle a hold."
             input.selected != null -> if (input.selected!!.learnsSingleOnly)
                 "Use one short click to assign ${label(input.selected!!)}."
                 else "Use a short press, long press, or multi-click to assign ${label(input.selected!!)}."
@@ -163,7 +164,12 @@ internal class PhoneHidPanel(context: Context, private val runtime: PhoneHidRunt
             val binding = saved?.takeIf { value ->
                 owner.savedKey?.let { PhoneHidPinRuntime.bindingMatchesDevice(value, it) } ?: true
             }
-            val assignment = binding?.let { "${it.deviceName}: ${it.keyLabel} · ${gestureLabel(it.gesture)}" }
+            val assignment = binding?.let {
+                val usage = if (action == PhoneHidAction.MODE)
+                    "Tap to switch Normal and Anchor. Hold for 800 ms and release for Anchor Settings."
+                else gestureLabel(it.gesture)
+                "${it.deviceName}: ${it.keyLabel} · $usage"
+            }
                 ?: if (owner.savedKey == null) "Unassigned" else "Unassigned for this device"
             row.text = "${label(action)}: $assignment"
             row.isSelected = input.selected == action

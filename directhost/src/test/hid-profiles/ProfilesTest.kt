@@ -36,8 +36,8 @@ class ProfilesTest {
     @Test fun independentRolesGesturesCollectionsAndHandlesSurviveReload() {
         val d = Disk(); val store = d.open()
         val a = store.bindings(profile("A")); val b = store.bindings(profile("B"))
-        val first = binding("A", gesture = PhoneHidGesture.LONG)
-        val second = binding("B", gesture = PhoneHidGesture.clicks(3))
+        val first = binding("A")
+        val second = binding("B", key = 31)
         assertTrue(a.assign(PhoneHidAction.MODE, first))
         assertTrue(b.assign(PhoneHidAction.MODE, second))
         assertTrue(a.assign(PhoneHidAction.TAP, binding("A", collection = "touch", key = 900)))
@@ -53,7 +53,7 @@ class ProfilesTest {
     }
 
     @Test fun migrationGroupsEveryRecordedIdentityAndRetainsExactLegacyBytes() {
-        val a = binding("A", gesture = PhoneHidGesture.LONG)
+        val a = binding("A")
         val b = binding("B", "touch", 400, PhoneHidGesture.clicks(2))
         val android = a.copy(button = a.button.copy(device = PhoneHidDeviceIdentity("actual Android descriptor", 98, 76)))
         val legacy = PhoneHidBindings.encode(mapOf(PhoneHidAction.MODE to a, PhoneHidAction.BACK to b, PhoneHidAction.HOME to android))
@@ -161,18 +161,18 @@ class ProfilesTest {
 
     @Test fun queuedLearningSaveAndResetAlwaysTargetOriginalProfileAcrossSwitches() {
         val d = Disk(); val s = d.open(); val r = Rig(s); val c = r.controller
-        s.bindings(profile("B")).assign(PhoneHidAction.MODE, binding("B", gesture = PhoneHidGesture.LONG))
+        s.bindings(profile("B")).assign(PhoneHidAction.MODE, binding("B", key = 31))
         c.selectProfile(profile("A")); c.openPage(); c.select(PhoneHidAction.MODE)
         assertTrue(c.accept(r.event("A", 1000)))
         assertTrue(c.accept(r.event("A", 1010, PhoneHidPhase.UP, 1000)))
         r.tick(1510); assertEquals(1, c.saving)
         c.selectProfile(profile("B")); r.flush()
-        assertEquals(PhoneHidGesture.LONG, c.bindings.binding(PhoneHidAction.MODE)!!.gesture)
+        assertEquals(binding("B", key = 31), c.bindings.binding(PhoneHidAction.MODE))
         assertEquals(PhoneHidGesture.SINGLE, s.bindings(profile("A")).binding(PhoneHidAction.MODE)!!.gesture)
         c.selectProfile(profile("A")); c.resetAll(); c.selectProfile(profile("B")); r.flush()
         assertNull(s.bindings(profile("A")).binding(PhoneHidAction.MODE))
-        assertEquals(PhoneHidGesture.LONG, c.bindings.binding(PhoneHidAction.MODE)!!.gesture)
-        assertEquals(PhoneHidGesture.LONG, d.open().bindings(profile("B")).binding(PhoneHidAction.MODE)!!.gesture)
+        assertEquals(binding("B", key = 31), c.bindings.binding(PhoneHidAction.MODE))
+        assertEquals(binding("B", key = 31), d.open().bindings(profile("B")).binding(PhoneHidAction.MODE))
     }
 
     @Test fun pendingLearningTimersAndHeldOrReleasedRoutesRetireBeforeReplacement() {
@@ -262,7 +262,7 @@ class ProfilesTest {
         context.getSharedPreferences("pairing", 0).values["identity"] = "keep pairing"
         fun openStore() = PhoneHidProfiles({ prefs.getString("profiles", null) }, { prefs.getString("bindings", null) },
             { prefs.edit().putString("profiles", it).commit() }, PhoneHidPinRuntime::profileForDevice)
-        val store = openStore(); store.bindings(profile("B")).assign(PhoneHidAction.MODE, binding("B", gesture = PhoneHidGesture.LONG))
+        val store = openStore(); store.bindings(profile("B")).assign(PhoneHidAction.MODE, binding("B", key = 31))
         val rig = Rig(store); val pin = newPin(context, rig); val backend = Backend(); Shizuku.binder = backend
         try {
             pin.restore(); pump(pin); pin.refresh(); pump(pin)
@@ -290,7 +290,11 @@ class ProfilesTest {
             rig.controller.openPage(); rig.controller.select(PhoneHidAction.MODE)
             backend.listener.onInput(backend.input("B", 2000)); pump(pin)
             backend.listener.onInput(backend.input("B", 2800, PhoneHidPhase.UP, 2000)); pump(pin); rig.flush()
-            assertEquals(PhoneHidGesture.LONG, store.bindings(profile("B")).binding(PhoneHidAction.MODE)!!.gesture)
+            assertEquals(binding("B", key = 31), store.bindings(profile("B")).binding(PhoneHidAction.MODE))
+            backend.listener.onInput(backend.input("B", 3000)); pump(pin)
+            backend.listener.onInput(backend.input("B", 3020, PhoneHidPhase.UP, 3000)); pump(pin)
+            rig.tick(3520); rig.flush()
+            assertEquals(binding("B"), store.bindings(profile("B")).binding(PhoneHidAction.MODE))
             assertEquals(binding("A"), store.bindings(profile("A")).binding(PhoneHidAction.TAP))
             pin.resetSelectedProfile(); rig.flush()
             assertNull(store.bindings(profile("B")).binding(PhoneHidAction.MODE))
@@ -319,19 +323,19 @@ class ProfilesTest {
         val context = Context(); val store = Disk().open(); val r = Rig(store)
         r.controller.selectProfile(profile("A"))
         val a = store.bindings(profile("A"))
-        a.assign(PhoneHidAction.BACK, binding("A"))
-        a.assign(PhoneHidAction.HOME, binding("A", gesture = PhoneHidGesture.LONG))
-        a.assign(PhoneHidAction.MODE, binding("A", gesture = PhoneHidGesture.clicks(2)))
+        a.assign(PhoneHidAction.BACK, binding("A", gesture = PhoneHidGesture.clicks(3)))
+        a.assign(PhoneHidAction.HOME, binding("A", gesture = PhoneHidGesture.clicks(2)))
+        a.assign(PhoneHidAction.MODE, binding("A"))
         val pin = newPin(context, r)
         try {
             val panel = PhoneHidPanel(context, PhoneHidRuntime(r.controller, pin, store)) {}
             fun row(label: String) = panel.children.filterIsInstance<Button>().single { it.text.toString().startsWith("$label:") }.text.toString()
-            assertEquals("Back: Remote A: Key 30 · Short press", row("Back"))
-            assertEquals("Home: Remote A: Key 30 · Long press", row("Home"))
-            assertEquals("Mode: Remote A: Key 30 · 2 clicks", row("Mode"))
+            assertEquals("Back: Remote A: Key 30 · 3 clicks", row("Back"))
+            assertEquals("Home: Remote A: Key 30 · 2 clicks", row("Home"))
+            assertEquals("Mode: Remote A: Key 30 · Tap to switch Normal and Anchor. Hold for 800 ms and release for Anchor Settings.", row("Mode"))
             a.assign(PhoneHidAction.LOCK, binding("A", gesture = PhoneHidGesture.LONG)); panel.refresh()
-            assertEquals("Home: Unassigned", row("Home")); assertTrue(row("Back").endsWith("Short press"))
-            assertTrue(row("Mode").endsWith("2 clicks")); assertTrue(row("Lock/Wake").endsWith("Long press"))
+            assertEquals("Mode: Unassigned", row("Mode")); assertTrue(row("Back").endsWith("3 clicks"))
+            assertTrue(row("Home").endsWith("2 clicks")); assertTrue(row("Lock/Wake").endsWith("Long press"))
             a.assign(PhoneHidAction.TAP, binding("A")); panel.refresh()
             for (label in listOf("Back", "Home", "Mode", "Lock/Wake")) assertEquals("$label: Unassigned", row(label))
             assertEquals("Tap: Remote A: Key 30 · Short press", row("Tap"))
