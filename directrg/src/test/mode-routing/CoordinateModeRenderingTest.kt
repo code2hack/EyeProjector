@@ -112,4 +112,56 @@ class CoordinateModeRenderingTest {
             assertEquals(listOf(AnchorPosition(60.0,100.0)),settings.positions)
         } finally { pointer.stop();SystemClock.nowMs=oldTime }
     }
+
+    @Test fun projectedHomeIgnoresOldPoseAndAgeThenResumesPanelAndAppTracking() {
+        val pointer=PointerOverlay(Context())
+        val geometry=Geometry(480,640)
+        val home=CoordinateAnchorState()
+        val oldTime=SystemClock.nowMs
+        try {
+            pointer.bounds(100f,40f,340f,360f,0)
+            pointer.coordinateState(home,geometry,true)
+            pointer.start()
+            val center=PointerPosition(220f,200f,true)
+            assertEquals(center,pointer.inputSnapshot())
+            assertFalse(pointer.sourceRegistered)
+            assertFalse(pointer.cursorVisible)
+            assertEquals(Long.MAX_VALUE,pointer.expiresAtNs)
+            pointer.coordinateState(home,geometry,false)
+            assertTrue(pointer.sourceRegistered)
+            val source=PointerOverlay::class.java.getDeclaredField("source").apply { isAccessible=true }
+                .get(pointer) as SensorHeadPoseSource
+            val oldSample=checkNotNull(source.consumer)
+            oldSample(RotationSample(SystemClock.elapsedRealtimeNanos(),0f,0f,0f,1f))
+            SystemClock.nowMs+=20
+            oldSample(RotationSample(SystemClock.elapsedRealtimeNanos(),0.9f,0f,0f,0.1f))
+            repeat(5) { SystemClock.nowMs+=40;pointer.inputPosition() }
+            assertNotEquals(center,pointer.position)
+            val oldCount=pointer.acceptedSamples
+            val oldDraws=pointer.drawCount
+            pointer.coordinateState(home,geometry,true)
+            assertFalse(pointer.sourceRegistered)
+            SystemClock.nowMs+=5000
+            oldSample(RotationSample(SystemClock.elapsedRealtimeNanos(),0f,0.9f,0f,0.1f))
+            assertEquals(oldCount,pointer.acceptedSamples)
+            assertEquals(center,pointer.inputPosition())
+            val canvas=Canvas();pointer.onDraw(canvas)
+            assertTrue(canvas.circles.isEmpty() && canvas.labels.isEmpty())
+            assertEquals(oldDraws,pointer.drawCount)
+            pointer.stop()
+            assertFalse(pointer.inputSnapshot().available)
+            pointer.start()
+            assertEquals(center,pointer.inputPosition())
+            pointer.coordinateState(CoordinateAnchorState("app"),geometry,true)
+            assertTrue(pointer.sourceRegistered)
+            assertFalse(pointer.inputPosition().available)
+            checkNotNull(source.consumer)(RotationSample(SystemClock.elapsedRealtimeNanos(),0f,0.9f,0f,0.1f))
+            assertEquals(center,pointer.inputPosition())
+            val app=Canvas();pointer.onDraw(app)
+            assertEquals(6f,app.circles.maxOf { it.third })
+            pointer.coordinateState(home,geometry,true)
+            pointer.bounds(40f,20f,520f,660f,0)
+            assertEquals(PointerPosition(280f,340f,true),pointer.inputPosition())
+        } finally { pointer.stop();SystemClock.nowMs=oldTime }
+    }
 }

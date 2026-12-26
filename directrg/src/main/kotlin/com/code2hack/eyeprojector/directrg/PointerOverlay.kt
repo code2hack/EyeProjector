@@ -24,12 +24,25 @@ class PointerOverlay(context: Context, attrs: AttributeSet?=null) : View(context
     private val anchorRadius=16f
     private var coordinateMode=CoordinateAnchorState()
     private var canvasGeometry: Geometry?=null
+    internal var projectedHome=false
+        private set
     internal val anchorMode get() = coordinateMode.mode == AnchorInteractionMode.ANCHOR
-    val position get() = coordinateMode.selectedPosition?.let(::canvasPosition) ?: model.position
+    val position get() = if (projectedHome) {
+        val bounds=visibleBounds
+        PointerPosition((bounds.left+bounds.right)/2f,(bounds.top+bounds.bottom)/2f,
+            running && canvasGeometry!=null && bounds.width>0 && bounds.height>0)
+    } else coordinateMode.selectedPosition?.let(::canvasPosition) ?: model.position
     internal fun coordinateState(state: CoordinateAnchorState,geometry: Geometry?,projected: Boolean) {
         val next=if(projected) state else CoordinateAnchorState()
-        if(next == coordinateMode && geometry == canvasGeometry) return
+        val home=projected && state.packageName==null
+        if(next == coordinateMode && geometry == canvasGeometry && home==projectedHome) return
         coordinateMode=next;canvasGeometry=geometry
+        if(home!=projectedHome) {
+            projectedHome=home
+            if(running) {
+                if(home) stopTracking() else startTracking()
+            }
+        }
         publish();invalidate()
     }
     private fun canvasPosition(point: AnchorPosition): PointerPosition {
@@ -39,8 +52,8 @@ class PointerOverlay(context: Context, attrs: AttributeSet?=null) : View(context
     }
     internal var visibleBounds = PointerBounds(0f,0f,0f,0f)
         private set
-    internal val cursorVisible get() = position.y>=visibleBounds.top && position.y<visibleBounds.bottom
-    internal val expiresAtNs get() = if(anchorMode) Long.MAX_VALUE else model.expiresAtNs
+    internal val cursorVisible get() = !projectedHome && position.y>=visibleBounds.top && position.y<visibleBounds.bottom
+    internal val expiresAtNs get() = if(anchorMode || projectedHome) Long.MAX_VALUE else model.expiresAtNs
     internal var onPositionChanged: (() -> Unit)? = null
     internal fun sensitivity(xGain: Double, yGain: Double) {
         model.sensitivity(xGain,yGain,SystemClock.elapsedRealtimeNanos());publish();requestFrame()
@@ -73,11 +86,17 @@ class PointerOverlay(context: Context, attrs: AttributeSet?=null) : View(context
     fun start() {
         check(Looper.myLooper()==Looper.getMainLooper())
         if (running) return
-        running=true;model.start()
+        running=true
+        if (!projectedHome) startTracking()
+        publish();requestFrame()
+    }
+
+    private fun startTracking() {
+        model.start()
         val registration=++generation
         source.start onSample@{ sample ->
             check(Looper.myLooper()==Looper.getMainLooper())
-            if (!running || registration!=generation) return@onSample
+            if (!running || projectedHome || registration!=generation) return@onSample
             val receipt=SystemClock.elapsedRealtimeNanos()
             val before=position
             if (model.sample(sample,receipt)) {
@@ -87,38 +106,47 @@ class PointerOverlay(context: Context, attrs: AttributeSet?=null) : View(context
                 scheduleExpiry()
             }
         }
-        publish();requestFrame()
     }
 
     fun stop() {
         check(Looper.myLooper()==Looper.getMainLooper())
-        running=false;generation++
+        running=false
+        stopTracking()
+        publish();invalidate()
+    }
+
+    private fun stopTracking() {
+        generation++
         source.stop();removeCallbacks(frame);removeCallbacks(expire);pendingFrame=false
-        model.stop();publish();invalidate()
+        model.stop()
     }
 
     /** Capture the same current model/age without publishing callbacks before a user-control decision. */
-    internal fun inputSnapshot(): PointerPosition { model.advance(SystemClock.elapsedRealtimeNanos());return position }
+    internal fun inputSnapshot(): PointerPosition {
+        if (!projectedHome) model.advance(SystemClock.elapsedRealtimeNanos())
+        return position
+    }
 
     /** Recheck age at admission even if the stale Handler callback has been delayed. */
     internal fun inputPosition(): PointerPosition {
-        model.advance(SystemClock.elapsedRealtimeNanos());publish()
+        inputSnapshot()
+        publish()
         return position
     }
 
     private fun publish() { onPositionChanged?.invoke() }
     private fun requestFrame() {
-        if (running && !pendingFrame) { pendingFrame=true;postOnAnimation(frame) }
+        if (running && !projectedHome && !pendingFrame) { pendingFrame=true;postOnAnimation(frame) }
     }
     private val frame=Runnable {
         pendingFrame=false
-        if (running) {
+        if (running && !projectedHome) {
             model.advance(SystemClock.elapsedRealtimeNanos());publish();invalidate()
             if (model.settling) requestFrame()
         }
     }
     private val expire=Runnable {
-        if (running) {
+        if (running && !projectedHome) {
             model.advance(SystemClock.elapsedRealtimeNanos());publish();invalidate()
             if (position.available) scheduleExpiry()
         }
@@ -142,6 +170,7 @@ class PointerOverlay(context: Context, attrs: AttributeSet?=null) : View(context
                 canvas.drawText((index+1).toString(),marker.x,baseline,paint)
             }
         }
+        if (projectedHome) return
         val point=position
         drawCount++;lastDrawElapsedNs=SystemClock.elapsedRealtimeNanos()
         if (!cursorVisible) return
