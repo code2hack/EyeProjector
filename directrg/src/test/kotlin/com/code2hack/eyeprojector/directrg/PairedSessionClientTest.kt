@@ -1,5 +1,9 @@
 package com.code2hack.eyeprojector.directrg
 
+import com.code2hack.eyeprojector.protocol.ActivationDirective
+import com.code2hack.eyeprojector.protocol.ActivationReply
+import com.code2hack.eyeprojector.protocol.TriggerDisposition
+import com.code2hack.eyeprojector.protocol.TriggerReceipt
 import com.code2hack.eyeprojector.protocol.AttemptReceipt
 import com.code2hack.eyeprojector.protocol.AttemptDisposition
 import com.code2hack.eyeprojector.protocol.SessionControl
@@ -17,6 +21,50 @@ import java.util.concurrent.LinkedBlockingQueue
 
 /** Real client executor/cancellation with modeled network admission; TLS is tested in protocol. */
 class PairedSessionClientTest {
+    @Test fun reconciledScopeExitWaitsForItsActivationAcknowledgment() = controlLogs { logs ->
+        val directory = java.nio.file.Files.createTempDirectory("reconciled-exit").toFile()
+        val store = ReceiverActivationStore(directory.resolve("feature"))
+        val original = ReceiverLaunchScope("original", "first", 1)
+        val current = ReceiverLaunchScope("current", "second", 2)
+        store.startIncarnation()
+        store.launch(original, store.newAdmission())
+        val first = store.intent()!!.triggerId
+        store.launch(current, store.newAdmission())
+        val second = store.intent()!!.triggerId
+        val directive = ActivationDirective("H", true, 1, "owner")
+        store.accept(ActivationReply(directive, TriggerReceipt(second, "H", TriggerDisposition.MAPPED)))
+        val newer = directive.copy(wakeRevision = 2)
+        assertTrue(store.acceptStreamWake(newer, "owner"))
+        store.accept(ActivationReply(directive, TriggerReceipt(first, "H", TriggerDisposition.MAPPED)))
+        assertEquals(newer, store.directive)
+        assertTrue(store.cancellationTargetsCurrent(original, null))
+        val completed = CountDownLatch(1)
+        val lost = CountDownLatch(1)
+        var allowAck = false
+        val client = PairedSessionClient(directory, {}, {}, { request, _ ->
+            val cancel = request.cancelTrigger
+            when {
+                cancel != null -> SessionState("owner", SessionPhase.AVAILABLE, activation =
+                    ActivationReply(directive, TriggerReceipt(cancel.triggerId, null, TriggerDisposition.CANCELED)))
+                request.cancelActivation != null && !allowAck -> { lost.countDown(); null }
+                request.cancelActivation != null -> SessionState("owner", SessionPhase.STOPPING, activation =
+                    ActivationReply(directive.copy(desired = false), cancelAcknowledged = request.cancelActivation!!.activationId))
+                else -> SessionState("owner", SessionPhase.INACTIVE)
+            }
+        }, feature = store)
+        try {
+            client.disconnect(null, scope = original, activationId = null, complete = { completed.countDown() })
+            assertTrue(lost.await(2, TimeUnit.SECONDS))
+            assertTrue(store.pendingTriggers().isEmpty())
+            assertEquals(setOf("H"), store.state.pendingCancel)
+            assertFalse(completed.await(100, TimeUnit.MILLISECONDS))
+            allowAck = true
+            client.presentationChanged()
+            assertTrue(completed.await(2, TimeUnit.SECONDS))
+            assertTrue(store.state.pendingCancel.isEmpty())
+        } finally { closeObserved(client, logs); directory.deleteRecursively() }
+    }
+
     @Test fun networkReturnCoalescesQueuedPollsWithoutDiscardingTheOriginalStop() = controlLogs { logs ->
         val directory = java.nio.file.Files.createTempDirectory("paired-reobserve-stop-").toFile()
         val feature = ReceiverActivationStore(directory.resolve("feature"))
