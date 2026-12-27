@@ -305,6 +305,23 @@ internal class ReceiverSessionOwner(
         requested = true; mediaState = "CONNECTING"; publish(); client.connect()
     }
 
+    /** A radio packet can advance only the admitted wake of this receiver incarnation.
+     * The paired control exchange still owns connection, activation and cancellation. */
+    fun acceptBluetoothWake(directive: ActivationDirective, incarnation: ReceiverIncarnation): Boolean {
+        val store = feature ?: return false
+        if (closed || store.incarnation != incarnation || !connectionDesired()) return false
+        val epoch = store.directive?.ownerEpoch?.takeIf { it.isNotEmpty() } ?: return false
+        return acceptWake(directive, epoch, typed = true)
+    }
+
+    private fun acceptWake(directive: ActivationDirective, epoch: String, typed: Boolean): Boolean {
+        val store = feature ?: return false
+        if (!store.acceptStreamWake(directive, epoch)) return false
+        wakeIfPending(typed)
+        publish()
+        return store.permits(directive)
+    }
+
     private fun wakeIfPending(typed: Boolean) {
         val store = feature ?: return
         val directive = store.directive ?: return
@@ -484,11 +501,8 @@ internal class ReceiverSessionOwner(
                         listener?.mode(source,result)
                     }
                 } }, onWake = { source, directive -> deliver {
-                    if (!closed && session === source && source.transportActive() && attachment.epoch == epoch &&
-                        feature?.acceptStreamWake(directive, epoch) == true) {
-                        wakeIfPending(source.usesStreamAttachment)
-                        publish()
-                    }
+                    if (!closed && session === source && source.transportActive() && attachment.epoch == epoch)
+                        acceptWake(directive, epoch, source.usesStreamAttachment)
                 } }, interactiveState = interactiveState, deliverState = deliver, attachmentRequest = request)
             // This source record exists even with the optional window observer disabled.
             // A synchronous camera callback can retire it before attachProjection returns.

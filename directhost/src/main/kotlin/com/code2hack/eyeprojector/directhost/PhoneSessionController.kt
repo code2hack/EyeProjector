@@ -30,6 +30,7 @@ class PhoneSessionController private constructor(context: Context) {
     private val inputInvalidators = CopyOnWriteArraySet<(Boolean) -> Unit>()
     val bootstrap = HostBootstrap.get(context)
     val store = PeerStore(File(context.filesDir, "session"))
+    internal val bluetoothWake = PhoneBluetoothWake(context, store, ::currentWake)
     private val featureLane = Executors.newSingleThreadScheduledExecutor()
     private val pendingBackend = AtomicReference<HostBootstrap.Status?>()
     private data class LocalRequest(val handle: ActivationHandle, val cause: ActivationCause, val expectedEpoch: String? = null,
@@ -355,6 +356,7 @@ class PhoneSessionController private constructor(context: Context) {
             if (cancel) {
                 NotificationPolicy.process.retireLocked()
                 currentHandle.set(null); currentDemand = null; localRevision.incrementAndGet()
+                bluetoothWake.retire()
                 pendingRequest.get()?.takeIf { (aliases[it.handle.id] ?: it.handle.id) == id }?.let { pendingRequest.set(null) }
             }
             FastRetirement(localRevision.get(),notify)
@@ -445,26 +447,42 @@ class PhoneSessionController private constructor(context: Context) {
         try {
             val wake = synchronized(fastLock) { request.hidWake?.takeIf(::validHidWakeLocked) }
             val requestCurrent = synchronized(fastLock) { currentLocked(request.handle) }
-            val priorWakeRevision = activation.journal.current?.wakeRevision
+            val previous = activation.journal.current
             if (request.handle.id !in activation.journal.canceled && requestCurrent &&
                 (request.expectedEpoch == null || controller.acceptsStartCaller(request.expectedEpoch)) &&
                 (request.hidWake == null || wake != null || request.cause != ActivationCause.HID_PRESS))
                 activation.request(request.cause, request.handle.id, request.handle.demandId)
             // Superseding D alone cannot discard valid original H-scoped loss.
-            wake?.let {
+            val hidApplied = wake?.let {
                 val applied = activation.observeHidWake(it,
-                    wakeAlreadyIssued = activation.journal.current?.wakeRevision != priorWakeRevision)
-                if (applied && synchronized(fastLock) { validHidWakeLocked(it) }) {
-                    val current = activation.journal.current!!
-                    request.wakeRoute?.wake(ActivationDirective(current.id, current.desired,
-                        current.wakeRevision, current.ownerEpoch, current.goal))
-                }
+                    wakeAlreadyIssued = activation.journal.current?.wakeRevision != previous?.wakeRevision)
+                applied && synchronized(fastLock) { validHidWakeLocked(it) }
+            } == true
+            val current = activation.journal.current ?: return
+            if (previous != null && previous.id == current.id && previous.ownerEpoch == current.ownerEpoch &&
+                current.ownerEpoch.isNotEmpty() && current.desired && current.wakeRevision > previous.wakeRevision) {
+                val before = ActivationDirective(previous.id, previous.desired, previous.wakeRevision, previous.ownerEpoch, previous.goal)
+                val next = ActivationDirective(current.id, current.desired, current.wakeRevision, current.ownerEpoch, current.goal)
+                val route = if (hidApplied) request.wakeRoute else bootstrap.modeOwner.captureOriginal()
+                val incarnation = activation.journal.incarnation
+                if (incarnation != null && currentWake(next, incarnation)) {
+                    bluetoothWake.deliver(before, next, incarnation) { route?.wake(next) }
+                } else if (hidApplied) request.wakeRoute?.wake(next)
             }
         } catch (error: Exception) {
             synchronized(fastLock) { enqueueLocalRequestLocked(request) }
             throw error
         }
     }
+    private fun currentWake(directive: ActivationDirective, incarnation: ReceiverIncarnation): Boolean = synchronized(fastLock) {
+        val handle = currentHandle.get() ?: return@synchronized false
+        val journal = activation.journal
+        val c = journal.current ?: return@synchronized false
+        (aliases[handle.id] ?: handle.id) == directive.activationId && c.desired &&
+            c.id == directive.activationId && c.ownerEpoch == directive.ownerEpoch &&
+            c.wakeRevision == directive.wakeRevision && c.goal == directive.goal && journal.incarnation == incarnation
+    }
+
     private fun publishActivation(revision: Long) {
         published = activation.state()
         val actual = activation.handle
@@ -492,6 +510,7 @@ class PhoneSessionController private constructor(context: Context) {
             val h = currentHandle.get()
             val fact = contextAuthority.fact
             val matches = h != null && (mapped[h.id] ?: h.id) == actual?.id && c?.desired == true
+            bluetoothWake.update(published.activation?.directive?.takeIf { matches }, journal.incarnation)
             val wasUsable = usable
             inputOwner = actual?.id; inputTarget = backend.projectionContext
             usable = matches && inputAvailable && inputTarget.available && fact?.eligible == true && fact.context == inputTarget
@@ -560,6 +579,7 @@ class PhoneSessionController private constructor(context: Context) {
             synchronized(fastLock) {
                 localRevision.incrementAndGet()
                 val original = currentHandle.getAndSet(null)
+                bluetoothWake.retire()
                 if (original == null && !initialized) stopInitialOwner = true
                 original?.let {
                     synchronized(pendingStops) { pendingStops.add(original.id) }
@@ -600,6 +620,7 @@ class PhoneSessionController private constructor(context: Context) {
                 val original = currentHandle.get()
                 if (original != null && (aliases[original.id] ?: original.id) == (aliases[id] ?: id)) {
                     NotificationPolicy.process.retireLocked()
+                    bluetoothWake.retire()
                     currentHandle.set(null); currentDemand = null; localRevision.incrementAndGet(); clearReadyLocked(); usable = false; true
                 } else false
             }
@@ -624,6 +645,15 @@ class PhoneSessionController private constructor(context: Context) {
     fun launchApp(packageName: String, expected: ProjectionContext, complete: (ProjectionDisplayState?) -> Unit) {
         if (!userControl(expected)) return
         NotificationPolicy.process.explicitChoice()
+        val requested = synchronized(fastLock) {
+            if (currentHandle.get() == null || usable || !expected.available ||
+                contextAuthority.fact?.context != expected) false
+            else {
+                requestIdentityLocked(ActivationCause.PHONE_START)
+                true
+            }
+        }
+        if (requested) scheduleDrain()
         appScales.launch(packageName, expected, complete)
     }
     fun launchAppForScale(packageName: String, expected: ProjectionContext, complete: (ProjectionDisplayState?) -> Unit): AppScaleTarget {
@@ -662,7 +692,7 @@ class PhoneSessionController private constructor(context: Context) {
             val result = drain(request, original, presentationSource) ?: state().copy(detail = "ACTIVATION_STORAGE_PENDING")
             if (key != null && original != null && ::activation.isInitialized && activation.remoteControlRecorded(request))
                 remoteControls.remove(key, original)
-            result
+            bluetoothWake.wifiReply(result)
         }.get(4, TimeUnit.SECONDS)
     }
 

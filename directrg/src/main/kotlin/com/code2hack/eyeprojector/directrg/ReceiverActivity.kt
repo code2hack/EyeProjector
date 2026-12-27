@@ -44,6 +44,7 @@ import com.code2hack.eyeprojector.protocol.Navigation
 import com.code2hack.eyeprojector.protocol.Scroll
 import com.code2hack.eyeprojector.protocol.Tap
 import com.code2hack.eyeprojector.protocol.PairingPanel
+import com.code2hack.eyeprojector.protocol.BluetoothWakeButton
 import com.code2hack.eyeprojector.protocol.PeerRole
 import com.code2hack.eyeprojector.protocol.ActivationGoal
 import com.code2hack.eyeprojector.protocol.ReceiverDemand
@@ -79,6 +80,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var connectionView: FrameLayout
     private lateinit var connectionScroll: ScrollView
     private lateinit var pairingPanel: PairingPanel
+    private lateinit var bluetoothWake: BluetoothWakeButton
     private lateinit var connectButton: Button
     private val presentation = SessionPresentation()
     private var owner: ReceiverSessionOwner? = null
@@ -108,6 +110,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
                 return
             }
             if (!bindingValid) return
+            bluetoothWake.bind(local.bluetoothWake.radio)
             val requestedWake = intent.getStringExtra(ReceiverWake.ACTIVATION)
             if (requestedWake != null && !validWake(local, intent)) {
                 bindingValid = false; finish(); return
@@ -127,6 +130,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
             if (!canceledBeforeBinding && requestedWake != null) ReceiverWake.readIntent(intent)?.let(::applyReceiverDemand)
         }
         override fun onServiceDisconnected(name: ComponentName) {
+            bluetoothWake.bind(null)
             serviceBinder?.detachCameraPermissionHost(cameraPermissionHost)
             owner = null; serviceBinder = null
             showSnapshot(ReceiverSessionOwner.Snapshot(null, null, null, false, "DISCONNECTED", null))
@@ -180,6 +184,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (bluetoothWake.permissionResult(requestCode)) return
         val captured = cameraPermissionRequests.remove(requestCode) ?: return
         val index = permissions.indexOf(Manifest.permission.CAMERA)
         val granted = index >= 0 && index < grantResults.size && grantResults[index] == PackageManager.PERMISSION_GRANTED
@@ -305,14 +310,18 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
             } }
         }
         localButtons.add(connectButton)
+        bluetoothWake = BluetoothWakeButton(this, phone = false).apply { visibility = View.GONE }
+        localButtons.add(bluetoothWake)
         pairingPanel = PairingPanel(this, PeerRole.GLASSES, { paired ->
             connectButton.visibility = if (paired) View.VISIBLE else View.GONE
+            bluetoothWake.visibility = if (paired) View.VISIBLE else View.GONE
         }, { complete ->
             if (!cancelInput()) return@PairingPanel
             val source = owner
             if (source == null) pendingForget = complete else source.disconnect(complete = complete, scope = launchScope, activationId = visibleActivation)
         }, ReceiverPairingOwner.get(this).pairing, { action -> localControl(ReceiverControlSource.LOCAL_UI, action) })
         pairingPanel.addView(connectButton, 2)
+        pairingPanel.addView(bluetoothWake, 3)
         localButtons.add(pairingPanel.forgetButton)
         val settingsPanel = LocalInputSettingsPanel(this, settings, changed = {
             pointer.sensitivity(settings.pointerXGain, settings.pointerYGain)
@@ -1185,6 +1194,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
     }
     override fun onResume() {
         super.onResume(); resumed = true; pointer.start(); longTouch.start(); padContact.start()
+        serviceBinder?.bluetoothWake?.refresh()
         if (hasWindowFocus()) { if (owner != null) functionInput.start(); nativeSwipeInput.start() }
         attachCameraPermissionHost()
         attachPresentation()

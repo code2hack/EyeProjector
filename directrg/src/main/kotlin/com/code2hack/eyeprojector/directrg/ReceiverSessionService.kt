@@ -31,6 +31,7 @@ class ReceiverSessionService : Service() {
     internal inner class LocalBinder : Binder() {
         val owner get() = this@ReceiverSessionService.owner
         val feature get() = this@ReceiverSessionService.feature
+        val bluetoothWake get() = this@ReceiverSessionService.bluetoothWake
         fun attachCameraPermissionHost(identity: Any, request: (ReceiverCameraPermissionRequest) -> Unit) =
             cameras.attachPermissionHost(identity, request)
         fun detachCameraPermissionHost(identity: Any) = cameras.detachPermissionHost(identity)
@@ -57,6 +58,7 @@ class ReceiverSessionService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private lateinit var feature: ReceiverActivationStore
     private lateinit var wake: ReceiverWake
+    private lateinit var bluetoothWake: ReceiverBluetoothWake
     private lateinit var pairingOwner: ReceiverPairingOwner
     private lateinit var tasks: ReceiverTaskRegistry
     private var mediaActive = false
@@ -84,7 +86,11 @@ class ReceiverSessionService : Service() {
         }
     }
     @Volatile private var cameraForeground = false
-    private val pairingChanged: () -> Unit = { main.post { updateResources(); updateNotification() } }
+    private val pairingChanged: () -> Unit = { main.post {
+        if (!destroying) bluetoothWake.pairingChanged()
+        updateResources()
+        updateNotification()
+    } }
     private val reconcile = object : Runnable {
         override fun run() {
             reconcilePower()
@@ -125,6 +131,7 @@ class ReceiverSessionService : Service() {
                     pairedControl(directory, request, opened, adbSetup)
                 }, { action -> originalMain.post { action() } }, feature)
             }, interactiveState = ::interactiveState)
+        bluetoothWake = ReceiverBluetoothWake(this, pairingOwner.pairing.store, main, owner)
         @Suppress("UnspecifiedRegisterReceiverFlag")
         registerReceiver(powerReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON)
@@ -259,6 +266,7 @@ class ReceiverSessionService : Service() {
     }
     override fun onDestroy() {
         destroying = true
+        if (::bluetoothWake.isInitialized) bluetoothWake.close()
         if (networkRegistered) {
             getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkCallback)
             networkRegistered = false
