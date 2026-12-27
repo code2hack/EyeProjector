@@ -155,6 +155,14 @@ internal class ReceiverSessionOwner(
 
     fun openWirelessDebugging(): Boolean = listener?.openWirelessDebugging() == true
     fun start() = client.start()
+    fun bindPeer(id: String) {
+        if (client.bindPeer(id)) {
+            lastWake = null
+            lastAttachedDemand = null
+            peer = null
+            disconnect(notifyPeer = false)
+        }
+    }
     fun networkRestored(routeChanged: Boolean) {
         if (closed) return
         if (routeChanged) {

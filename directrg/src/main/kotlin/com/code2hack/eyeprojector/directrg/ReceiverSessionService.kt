@@ -84,7 +84,17 @@ class ReceiverSessionService : Service() {
         }
     }
     @Volatile private var cameraForeground = false
-    private val pairingChanged: () -> Unit = { main.post { updateResources(); updateNotification() } }
+    private val pairingChanged: () -> Unit = { main.post {
+        bindPairedPhone()
+        updateResources()
+        updateNotification()
+    } }
+
+    private fun bindPairedPhone() {
+        val peer = pairingOwner.pairing.store.pairedPeer() ?: return
+        if (::owner.isInitialized) owner.bindPeer(peer.identityId)
+        else feature.bindPeer(peer.identityId)
+    }
     private val reconcile = object : Runnable {
         override fun run() {
             reconcilePower()
@@ -107,6 +117,7 @@ class ReceiverSessionService : Service() {
         adbSetup = RokidAdbSetup(applicationContext) { owner.openWirelessDebugging() }
         wake = ReceiverWake(this, feature) { adbSetup.pairingPageRequested }
         pairingOwner = ReceiverPairingOwner.get(this)
+        bindPairedPhone()
         pairingOwner.observe(pairingChanged); pairingOwner.start()
         val originalService = WeakReference(this)
         val originalMain = main

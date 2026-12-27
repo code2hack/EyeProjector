@@ -32,7 +32,7 @@ internal class PhoneActivationEngine(
         val c = journal.current ?: return false
         val report = inputPresentation ?: return false
         val actual = core.ownership()
-        return c.desired && c.id !in journal.canceled && report.presented && report.activationId == c.id &&
+        return c.desired && report.presented && report.activationId == c.id &&
             report.incarnation == journal.incarnation && report.ownerEpoch == c.ownerEpoch &&
             actual.resourceOwner == c.ownerEpoch && !actual.releasing && actual.state.phase.active &&
             lastContext.available && lastContext.ownerEpoch == c.ownerEpoch
@@ -70,6 +70,19 @@ internal class PhoneActivationEngine(
         return if (WakeRevision.isRebase(next)) current.copy(revisionBase = next, wakeRevision = next + 1)
         else current.copy(wakeRevision = next)
     }
+
+    fun bindPeer(id: String) {
+        if (journal.peerId != null && journal.peerId != id) {
+            journal.current?.takeIf { it.desired }?.let { cancel(it.id) }
+            save(journal.copy(peerId = id, incarnation = null, triggerGeneration = 0, legacyReceiverSequence = null,
+                triggers = emptyMap(), consumedControls = emptySet()))
+            presentation = null
+            inputPresentation = null
+            presentationRevision = -1
+        } else if (journal.peerId == null) save(journal.copy(peerId = id))
+        if (!core.bindPeer(id)) throw java.io.IOException("Could not retain receiver identity")
+    }
+
     fun resolve(id: String) = journal.aliases[id] ?: id
     fun activationForOwner(owner: String) = journal.current?.takeIf { it.attempt == owner }?.id
     private fun retireLocal(id: String) {
@@ -116,7 +129,7 @@ internal class PhoneActivationEngine(
     fun observeHidWake(wake: HidWakeRequest, wakeAlreadyIssued: Boolean = false): Boolean {
         if (wake.disposition != PhoneHidDisposition.NONE) return false
         val original = wake.authority; val c = journal.current ?: return false
-        if (!c.desired || c.id in journal.canceled || original.handle == null ||
+        if (!c.desired || original.handle == null ||
             resolve(original.handle.id) != c.id || original.attemptId != c.attempt ||
             original.context != context() || original.context.ownerEpoch != c.ownerEpoch ||
             wake.regionId == null || wake.word == null || (wake.word ushr 2) == 0L || (wake.word and 3L) != 0L) return false
@@ -249,7 +262,10 @@ internal class PhoneActivationEngine(
             }
             else -> Unit
         }
-        save(next.copy(consumedControls = consumed))
+        save(next.copy(consumedControls = consumed.filterTo(mutableSetOf()) {
+            it.id == next.current?.id || it.id == next.current?.attempt || it.id in next.triggers ||
+                it.id == core.ownership().state.epoch
+        }))
         pendingConsumedControls.clear()
         pendingConsumedAdmissions.clear()
         val result = reply(core.state(), request.cancelTrigger?.triggerId ?: request.intent?.triggerId)
@@ -259,14 +275,26 @@ internal class PhoneActivationEngine(
     private fun isFreshTrigger(id: String): Boolean {
         if (id in journal.triggers) return false
         val generation = ReceiverGeneration.sequence(id)
-        return if (generation == null) journal.triggerGeneration == 0L else generation > journal.triggerGeneration
+        return if (generation == null) {
+            journal.triggerGeneration == 0L && journal.legacyReceiverSequence?.let {
+                (journal.incarnation?.sequence ?: 0L) > it
+            } != false
+        } else generation > journal.triggerGeneration
     }
 
     private fun bindTrigger(value: ActivationJournal, id: String, binding: TriggerBinding): ActivationJournal {
         val generation = ReceiverGeneration.sequence(id) ?: 0L
         // Only the current activation can still be canceled by a lost trigger reply.
-        val active = value.triggers.filterValues { it.activation != null && it.activation == value.current?.id }
-        return value.copy(triggers = active + (id to binding), triggerGeneration = maxOf(generation, value.triggerGeneration))
+        val acknowledged = ReceiverGeneration.acknowledged(id)
+        val active = value.triggers.filter { (trigger, previous) ->
+            previous.activation != null && previous.activation == value.current?.id &&
+                (ReceiverGeneration.sequence(trigger)?.let { it > acknowledged } ?: (generation == 0L))
+        }
+        val bindings = active + (id to binding)
+        return value.copy(triggers = bindings, triggerGeneration = maxOf(generation, value.triggerGeneration),
+            consumedControls = value.consumedControls.filterTo(mutableSetOf()) {
+                it.id == value.current?.id || it.id == value.current?.attempt || it.id in bindings
+            })
     }
 
     fun command(request: SessionControl.Request, presentationSource: Long? = null): SessionState {
@@ -322,8 +350,8 @@ internal class PhoneActivationEngine(
     }
 
     fun tick() {
-        journal.current?.takeIf { !it.desired || it.id in journal.canceled }?.let { retireLocal(it.id) }
-        if (handle == null) journal.current?.takeIf { it.desired && it.id !in journal.canceled }?.let {
+        journal.current?.takeUnless { it.desired }?.let { retireLocal(it.id) }
+        if (handle == null) journal.current?.takeIf { it.desired }?.let {
             handle = local.restoreActivation(it.id, ActivationCause.GLASSES_LAUNCH)
         }
         core.state() // Explicit ledger reconciliation on this writer lane, never in HID snapshot reads.
@@ -332,7 +360,7 @@ internal class PhoneActivationEngine(
             canceledLocalAttempts.values.forEach(local::released); canceledLocalAttempts.clear()
         }
         var c = journal.current ?: return
-        if (!c.desired || c.id in journal.canceled) return
+        if (!c.desired) return
         val actual = core.ownership()
         val contextNow = reconcilePresentationContext()
         inputPresentation?.let {
@@ -385,21 +413,16 @@ internal class PhoneActivationEngine(
         if (now != lastContext || changedSource) {
             lastContext = now; lastContextRevision = revision; presentation = null; inputPresentation = null
             localAttempt?.let(local::invalidatePresentation)
-            // Typed reattachment already publishes fresh Receiver presentation for this workspace.
-            // Only explicit wake demand should advance its wake revision.
-            if (changedSource) journal.current?.takeIf {
-                it.desired && it.attempt != null && !retainsWorkspace(it.ownerEpoch)
-            }?.let { c ->
-                save(journal.copy(current = advanceWake(c)))
-                demandPending = true
-            }
+            // Binder reattachment can publish an empty context before the actual retained
+            // workspace is known. It invalidates presentation only. The receiver reports
+            // a new attachment for the existing demand without waking a sleeping display.
         }
         return now
     }
 
     fun acceptsPresentation(report: PresentationReport): Boolean {
         val c = journal.current ?: return false
-        return c.desired && c.id !in journal.canceled && report.incarnation == journal.incarnation &&
+        return c.desired && report.incarnation == journal.incarnation &&
             report.revision > presentationRevision && report.activationId == c.id && report.ownerEpoch == c.ownerEpoch &&
             report.wakeRevision in c.revisionBase..c.wakeRevision && admitsPresentation(context(), report)
     }

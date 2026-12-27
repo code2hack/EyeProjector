@@ -411,6 +411,24 @@ class PairedMediaRecoveryTest {
         }
     }
 
+    @Test fun phoneProcessRebaseStaysAsleepUntilFreshWake() {
+        Fixture().use { f ->
+            val old = f.attachment(1)
+            f.sleep()
+            val rebase = WakeRevision.nextBase(f.wakeRevision)
+            f.wakeRevision = rebase
+            f.await("rebased demand received") { f.owner.snapshot().peer?.activation?.directive?.wakeRevision == rebase }
+            assertEquals(1, f.wakes.get())
+            old.close()
+            f.await("old media released") { f.owner.session == null }
+            val replacement = f.attachment(2)
+            assertFalse(f.power(replacement).interactive)
+            assertEquals(1, f.wakes.get())
+            f.wakeRevision = rebase + 1
+            f.await("explicit wake after clean rebase") { f.wakes.get() == 2 }
+        }
+    }
+
     @Test fun cleanEndWaitsForAuthoritativeFreshOwnerAndDoesNotWakeSameDemand() {
         Fixture().use { f ->
             val old = f.attachment(1)
