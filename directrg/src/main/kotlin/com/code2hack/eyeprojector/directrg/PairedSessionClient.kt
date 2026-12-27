@@ -51,7 +51,7 @@ internal class PairedSessionClient(
     private var pollQueued = false
     private var recoveryQueued = false
     private var controlUnavailable = false
-    private data class FeatureCompletion(val trigger: String?, val activation: String?, val complete: () -> Unit)
+    private data class FeatureCompletion(val trigger: String?, val activations: Set<String>, val complete: () -> Unit)
     private val featureCompletions = mutableListOf<FeatureCompletion>()
 
     fun start() { executor.scheduleWithFixedDelay(::poll, 0, POLL_INTERVAL_SECONDS, TimeUnit.SECONDS) }
@@ -180,7 +180,7 @@ internal class PairedSessionClient(
         val completed = synchronized(lock) {
             featureCompletions.filter { c ->
                 (c.trigger == null || feature?.pendingTriggers()?.none { it.scope.trigger == c.trigger } == true) &&
-                    (c.activation == null || c.activation !in feature?.state?.pendingCancel.orEmpty())
+                    c.activations.none { it in feature?.state?.pendingCancel.orEmpty() }
             }.also { featureCompletions.removeAll(it.toSet()) }
         }
         completed.forEach { it.complete() }
@@ -193,7 +193,7 @@ internal class PairedSessionClient(
         if (feature != null) {
             // Persist original T/H before closing transport or releasing media, including first-reply loss.
             val current = feature.cancellationTargetsCurrent(scope, activationId)
-            feature.cancel(scope, activationId, synchronized(lock) { admission?.id.orEmpty() })
+            val activations = feature.cancel(scope, activationId, synchronized(lock) { admission?.id.orEmpty() })
             synchronized(lock) {
                 // The owner validated this captured local Session/epoch before calling us.
                 // A newer peer observation cannot lend its admission to the old Stop.
@@ -203,7 +203,7 @@ internal class PairedSessionClient(
                 }
                 epoch?.let(canceledOwners::add)
                 if (originalCurrent) command(SessionControl.Operation.STOP, epoch!!)
-                complete?.let { featureCompletions.add(FeatureCompletion(scope?.trigger, activationId, it)) }
+                complete?.let { featureCompletions.add(FeatureCompletion(scope?.trigger, activations, it)) }
                 if (!closed.get()) executor.execute { reconcile() }
             }
             return listOfNotNull(epoch)

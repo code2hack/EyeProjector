@@ -19,7 +19,8 @@ internal data class ReceiverLaunchScope(val id: String, val trigger: String, val
     }
 }
 internal data class ReceiverTrigger(val scope: ReceiverLaunchScope, val admission: String, val activation: String? = null,
-    val canceled: Boolean = false, val acknowledged: Boolean = false, val wireId: String = scope.trigger)
+    val canceled: Boolean = false, val acknowledged: Boolean = false, val wireId: String = scope.trigger,
+    val reconciled: Boolean = false)
 internal data class ReceiverTaskBinding(val scope: ReceiverLaunchScope, val activation: String?)
 internal data class ReceiverFeatureState(val triggers: Map<String, ReceiverTrigger> = emptyMap(),
     val pendingCancel: Set<String> = emptySet(), val canceled: Set<String> = emptySet(),
@@ -92,7 +93,7 @@ internal class ReceiverActivationStore(private val file: File) {
         return if (current != null) current == activation || current == mapped
             else scope?.trigger != null && scope.trigger == state.currentTrigger
     }
-    @Synchronized fun cancel(scope: ReceiverLaunchScope?, activation: String?, admission: String = "") {
+    @Synchronized fun cancel(scope: ReceiverLaunchScope?, activation: String?, admission: String = ""): Set<String> {
         val current = cancellationTargetsCurrent(scope, activation)
         val old = scope?.takeIf { it.trigger.isNotEmpty() && it.trigger != state.retiredTrigger }
             ?.let { state.triggers[it.trigger] ?: if (it.issued) null else ReceiverTrigger(it, admission) }
@@ -103,24 +104,39 @@ internal class ReceiverActivationStore(private val file: File) {
             activation = state.activation?.takeUnless { it in ids }))
         scope?.markIssued()
         if (current) presentation = null
+        return ids
     }
     @Synchronized fun accept(reply: ActivationReply?) {
         if (reply == null) return
         var next = state
         reply.trigger?.let { receipt ->
             val old = next.triggers.values.firstOrNull { it.wireId == receipt.triggerId }
-            if (old != null) next = next.copy(triggers = next.triggers + (old.scope.trigger to old.copy(
-                activation = old.activation ?: receipt.activationId,
-                canceled = old.canceled || receipt.disposition == TriggerDisposition.CANCELED,
-                acknowledged = receipt.disposition == TriggerDisposition.CANCELED)))
+            if (old != null) {
+                // A background receipt resolves the wire request but never gives the original
+                // Activity its activation ID. Its captured scope still owns the exit.
+                val reconciled = old.activation == null && old.scope.trigger != next.currentTrigger &&
+                    receipt.disposition == TriggerDisposition.MAPPED && receipt.activationId != null
+                val mapped = old.copy(activation = old.activation ?: receipt.activationId,
+                    canceled = old.canceled || receipt.disposition == TriggerDisposition.CANCELED,
+                    acknowledged = receipt.disposition == TriggerDisposition.CANCELED,
+                    reconciled = old.reconciled || reconciled)
+                next = next.copy(triggers = next.triggers + (old.scope.trigger to mapped))
+                if (reconciled && old.canceled && !old.acknowledged) {
+                    next = next.copy(pendingCancel = next.pendingCancel + mapped.activation!!)
+                }
+            }
         }
         reply.cancelAcknowledged?.let { next = next.copy(pendingCancel = next.pendingCancel - it) }
-        val d = reply.directive
         val current = directive
+        val d = reply.directive ?: current
         // A poll started before a push may complete after it. Its older revision is not a new wake.
         if (d?.desired == true && current != null && permits(current) &&
             d.activationId == current.activationId && d.ownerEpoch == current.ownerEpoch &&
-            d.wakeRevision < current.wakeRevision) return
+            d.wakeRevision < current.wakeRevision) {
+            // The older STATUS cannot replace the push, but its original receipt is independent.
+            if (next != state) save(next)
+            return
+        }
         val accepted = d?.takeIf { it.desired && it.activationId !in next.canceled }
         val trigger = next.triggers[next.currentTrigger]
         val retired = trigger?.canceled == true || trigger?.activation != null && trigger.activation != accepted?.activationId
@@ -168,7 +184,7 @@ internal class ReceiverActivationStore(private val file: File) {
             val t = p.getProperty("t.$i.id")
             t to ReceiverTrigger(ReceiverLaunchScope(p.getProperty("t.$i.scope"), t, p.getProperty("t.$i.task").toInt()).also { it.markIssued() },
                 p.getProperty("t.$i.a"), p.getProperty("t.$i.h"), p.getProperty("t.$i.cancel").toBoolean(), p.getProperty("t.$i.ack").toBoolean(),
-                p.getProperty("t.$i.wire", t)) }
+                p.getProperty("t.$i.wire", t), p.getProperty("t.$i.reconciled").toBoolean()) }
         fun set(name: String) = (0 until p.getProperty(name,"0").toInt()).map { p.getProperty("$name.$it") }.toSet()
         val tasks = (0 until p.getProperty("tasks", "0").toInt()).associate { i ->
             val scope = ReceiverLaunchScope(p.getProperty("task.$i.id"), p.getProperty("task.$i.t", ""), p.getProperty("task.$i.task").toInt())
@@ -188,7 +204,8 @@ internal class ReceiverActivationStore(private val file: File) {
         val active = value.activation ?: current?.activation
         val triggers = value.triggers.filterValues {
             it.scope.trigger == value.currentTrigger || it.scope.trigger == value.retiredTrigger ||
-                it.canceled && !it.acknowledged || !it.canceled && it.activation == null
+                it.canceled && !it.acknowledged || !it.canceled && it.activation == null ||
+                it.reconciled && !it.canceled && it.activation == active
         }
         val tasks = value.tasks.filterValues {
             it.scope.trigger in triggers || it.activation != null && it.activation == active ||
@@ -221,7 +238,8 @@ internal class ReceiverActivationStore(private val file: File) {
         value.triggers.values.forEachIndexed { i,t -> p.setProperty("t.$i.id",t.scope.trigger); p.setProperty("t.$i.scope",t.scope.id)
             p.setProperty("t.$i.task",t.scope.taskId.toString()); p.setProperty("t.$i.a",t.admission); t.activation?.let { p.setProperty("t.$i.h",it) }
             p.setProperty("t.$i.cancel",t.canceled.toString()); p.setProperty("t.$i.ack",t.acknowledged.toString())
-            p.setProperty("t.$i.wire", t.wireId) }
+            p.setProperty("t.$i.wire", t.wireId)
+            if (t.reconciled) p.setProperty("t.$i.reconciled", "true") }
         p.setProperty("tasks",value.tasks.size.toString())
         value.tasks.values.forEachIndexed { i,t ->
             p.setProperty("task.$i.id",t.scope.id); p.setProperty("task.$i.t",t.scope.trigger); p.setProperty("task.$i.task",t.scope.taskId.toString())
