@@ -25,7 +25,7 @@ receiver = root / 'directrg/src/main/kotlin/com/code2hack/eyeprojector/directrg'
 pt = root / 'protocol/src/test/kotlin/com/code2hack/eyeprojector/protocol'
 ht = root / 'directhost/src/test/kotlin/com/code2hack/eyeprojector/directhost'
 rt = root / 'directrg/src/test/kotlin/com/code2hack/eyeprojector/directrg'
-files = [f for f in sorted(protocol.glob('*.kt')) if f.name != 'PairingPanel.kt']
+files = [f for f in sorted(protocol.glob('*.kt')) if f.name not in ['PairingPanel.kt', 'BluetoothWakeButton.kt', 'AndroidBluetoothWake.kt']]
 classes = []
 annotation = root / 'directhost/src/test/adapter/doubles/Annotation.kt'
 files.append(annotation)

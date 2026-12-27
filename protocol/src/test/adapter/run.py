@@ -9,7 +9,7 @@ a=p.parse_args(); out=a.output_dir.resolve();out.mkdir(parents=True,exist_ok=Fal
 root=Path(__file__).resolve().parents[4]; suite=Path(__file__).resolve().parent
 protocol=root/'protocol/src/main/kotlin/com/code2hack/eyeprojector/protocol'
 tests=root/'protocol/src/test/kotlin'
-files=[f for f in sorted(protocol.glob('*.kt')) if f.name!='PairingPanel.kt']
+files=[f for f in sorted(protocol.glob('*.kt')) if f.name not in ['PairingPanel.kt','BluetoothWakeButton.kt','AndroidBluetoothWake.kt']]
 classes=['SessionControlTest','TlsTest','WireTest','LayoutScaleTest','TouchTest','PhoneInputTest']
 files += [tests/'com/code2hack/eyeprojector/protocol'/(n+'.kt') for n in classes]
 files += [tests/'com/code2hack/eyeprojector/protocol/DelayedTlsContext.kt',tests/'android/os/SystemClock.kt',root/'directhost/src/test/adapter/doubles/Annotation.kt']

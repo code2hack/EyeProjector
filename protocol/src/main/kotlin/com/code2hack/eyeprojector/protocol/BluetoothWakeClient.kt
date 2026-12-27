@@ -21,7 +21,8 @@ class BluetoothWakeClient(
     private class Link {
         var socket: BluetoothWakeSocket? = null
         var channel: BluetoothWakeChannel? = null
-        var deadline: ScheduledFuture<*>? = null
+        var setupDeadline: ScheduledFuture<*>? = null
+        var wakeDeadline: ScheduledFuture<*>? = null
         var request: Request? = null
     }
 
@@ -33,7 +34,7 @@ class BluetoothWakeClient(
     )
 
     @Synchronized fun prepare() {
-        if (!closed && link == null) start(null)
+        if (!closed && link == null) start()
     }
 
     @Synchronized fun wake(
@@ -45,20 +46,22 @@ class BluetoothWakeClient(
         if (closed) return
         val request = Request(directive, incarnation, current, complete)
         // A later original demand replaces an unanswered one. Its receipt must use its own connection.
-        if (link?.request != null) reset()
-        val active = link
-        if (active == null) start(request)
-        else {
-            active.request = request
-            if (active.channel != null) send(active, request)
-        }
+        if (link?.request != null && link?.channel != null) reset()
+        val active = link ?: start()
+        active.wakeDeadline?.cancel(false)
+        active.request = request
+        active.wakeDeadline = deadlines.schedule({ expireWake(active, request) }, timeoutMs, TimeUnit.MILLISECONDS)
+        if (active.channel != null) send(active, request)
     }
 
-    private fun start(request: Request?) {
+    private fun start(): Link {
         val original = Link()
         link = original
-        original.request = request
-        deadline(original)
+        original.setupDeadline = deadlines.schedule({
+            synchronized(this) {
+                if (original.channel == null) fail(original, "CONNECT_TIMEOUT")
+            }
+        }, 8, TimeUnit.SECONDS)
         io.execute {
             try {
                 val socket = open()
@@ -77,7 +80,7 @@ class BluetoothWakeClient(
                 synchronized(this) {
                     if (link !== original) return@execute
                     original.channel = channel
-                    original.deadline?.cancel(false)
+                    original.setupDeadline?.cancel(false)
                     event("CONNECTED")
                     original.request?.let { send(original, it) }
                 }
@@ -85,10 +88,10 @@ class BluetoothWakeClient(
                 fail(original, "CONNECT_FAILED")
             }
         }
+        return original
     }
 
     private fun send(original: Link, request: Request) {
-        deadline(original)
         io.execute {
             try {
                 val channel = original.channel!!
@@ -101,7 +104,7 @@ class BluetoothWakeClient(
                 check(channel.current() && original.socket!!.bonded())
                 synchronized(this) {
                     if (link !== original) return@execute
-                    original.deadline?.cancel(false)
+                    original.wakeDeadline?.cancel(false)
                     original.request = null
                 }
                 if (request.current()) event("BT_ACK")
@@ -112,14 +115,13 @@ class BluetoothWakeClient(
         }
     }
 
-    private fun deadline(original: Link) {
-        val channel = original.channel
-        original.deadline = deadlines.schedule({
-            synchronized(this) {
-                if (original.channel === channel && (channel == null || original.request != null))
-                    fail(original, "TIMEOUT")
-            }
-        }, timeoutMs, TimeUnit.MILLISECONDS)
+    /** A slow connection may benefit the next press. Never send this expired request after fallback. */
+    @Synchronized private fun expireWake(original: Link, request: Request) {
+        if (link !== original || original.request !== request) return
+        original.request = null
+        if (original.channel != null) reset()
+        event("TIMEOUT")
+        io.execute { request.complete(false) }
     }
 
     @Synchronized private fun fail(original: Link, reason: String) {
@@ -134,8 +136,14 @@ class BluetoothWakeClient(
     @Synchronized fun reset() {
         val original = link ?: return
         link = null
-        original.deadline?.cancel(false)
+        original.setupDeadline?.cancel(false)
+        original.wakeDeadline?.cancel(false)
         original.socket?.let { io.execute { runCatching { it.close() } } }
+    }
+
+    @Synchronized fun disconnected() {
+        val original = link ?: return
+        fail(original, "LINK_LOST")
     }
 
     @Synchronized override fun close() {

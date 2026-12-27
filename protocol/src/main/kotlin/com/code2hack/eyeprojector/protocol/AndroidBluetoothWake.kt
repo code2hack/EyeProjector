@@ -13,6 +13,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
+import android.os.Build
 import android.util.Log
 import java.io.Closeable
 import java.util.UUID
@@ -29,13 +30,27 @@ class AndroidBluetoothWake(context: Context, private val store: PeerStore) : Clo
     private val observers = CopyOnWriteArraySet<() -> Unit>()
     private val changes = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED)
+            if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
                 enabled = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR) == BluetoothAdapter.STATE_ON
-            changed()
+                changed()
+                return
+            }
+            if (!permitted()) return
+            @Suppress("DEPRECATION") // The receiver also runs on API 32.
+            val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+            if (device.address != preferences.getString("address", null)) return
+            if (intent.action == BluetoothDevice.ACTION_BOND_STATE_CHANGED) {
+                changed()
+                return
+            }
+            if (Build.VERSION.SDK_INT >= 33 &&
+                intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_BREDR) == BluetoothDevice.TRANSPORT_LE) return
+            aclChanged(intent.action == BluetoothDevice.ACTION_ACL_CONNECTED)
         }
     }
 
     var changed: () -> Unit = {}
+    var aclChanged: (Boolean) -> Unit = {}
     var enabled = true
         private set
     private var registered = false
@@ -46,6 +61,8 @@ class AndroidBluetoothWake(context: Context, private val store: PeerStore) : Clo
         if (registered) return
         val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED).apply {
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
         }
         registered = runCatching { app.registerReceiver(changes, filter, Context.RECEIVER_EXPORTED) }.isSuccess
     }
@@ -69,7 +86,7 @@ class AndroidBluetoothWake(context: Context, private val store: PeerStore) : Clo
             "BOND_REQUIRED" -> "Choose paired glasses for Bluetooth wake"
             "LISTENING" -> "Bluetooth wake · Waiting for Phone"
             "CONNECTED", "BT_ACK", "BT_ACCEPTED" -> "Bluetooth wake · Connected"
-            "CONNECT_FAILED", "WAKE_FAILED", "TIMEOUT" -> "Bluetooth unavailable · Wi-Fi wake"
+            "CONNECT_FAILED", "WAKE_FAILED", "TIMEOUT", "CONNECT_TIMEOUT", "LINK_LOST" -> "Bluetooth unavailable · Wi-Fi wake"
             "LISTEN_FAILED" -> "Bluetooth unavailable · Tap to retry"
             "DISCONNECTED" -> "Bluetooth wake · Waiting for Phone"
             "SELECTED" -> "Bluetooth wake · Glasses selected"
