@@ -4,6 +4,7 @@ import java.io.File
 import java.lang.ref.WeakReference
 import java.math.BigInteger
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
 import java.security.KeyPairGenerator
@@ -35,22 +36,25 @@ data class PeerEndpoint(val host: String, val pairingPort: Int, val projectionPo
 }
 
 data class RememberedPeer(val certificate: X509Certificate, val endpoint: PeerEndpoint) {
-    val identityId: String get() = PeerStore.fingerprint(certificate)
+    val identityId: String by lazy { PeerStore.fingerprint(certificate) }
     val tlsName: String get() = PeerStore.tlsName(certificate)
 }
 
 /** One app-private directory, also consumed by the explicitly bootstrapped host. */
 class PeerStore(val directory: File) {
     private class DirectoryState {
-        var identity = WeakReference<IdentityCache>(null)
+        var cache = WeakReference<DirectoryCache>(null)
         var revision = 0L
     }
 
-    private class IdentityCache {
-        var loaded: LoadedIdentity? = null
+    private class DirectoryCache {
+        val identityLock = Any()
+        var identity: LoadedIdentity? = null
+        var peer: LoadedPeer? = null
     }
 
     private data class FileVersion(val key: Any?, val size: Long, val modified: FileTime)
+    private class LoadedPeer(val file: FileVersion, val peer: RememberedPeer)
 
     private class LoadedIdentity(
         val files: Pair<FileVersion, FileVersion>,
@@ -61,12 +65,12 @@ class PeerStore(val directory: File) {
 
     private val state = states.computeIfAbsent(directory.canonicalPath) { DirectoryState() }
     private fun <T> locked(block: () -> T): T = synchronized(state, block)
-    // Live stores share one identity, while the directory registry retains only the pairing revision.
-    private val identity = locked {
-        state.identity.get() ?: IdentityCache().also { state.identity = WeakReference(it) }
+    // Live stores share loaded material, while the directory registry retains only the pairing revision.
+    private val cache = locked {
+        state.cache.get() ?: DirectoryCache().also { state.cache = WeakReference(it) }
     }
     // Identity files are independent of peer trust; PKCS12 work must not hold the peer-state monitor.
-    private fun <T> identityLocked(block: () -> T): T = synchronized(identity, block)
+    private fun <T> identityLocked(block: () -> T): T = synchronized(cache.identityLock, block)
     fun pairingRevision(): Long = locked { state.revision }
     fun cancelPendingPairing(): Unit = locked { state.revision++ }
 
@@ -111,9 +115,13 @@ class PeerStore(val directory: File) {
     }
 
     private fun localIdentity(): LoadedIdentity = identityLocked {
+        val previous = cache.identity
+        cache.identity = null
         val files = fileVersion("identity.p12") to fileVersion("password")
-        identity.loaded?.takeIf { it.files == files }?.let { return@identityLocked it }
-        identity.loaded = null
+        if (previous?.files == files) {
+            cache.identity = previous
+            return@identityLocked previous
+        }
         val password = File(directory, "password").readText().trimEnd().toCharArray()
         try {
             val store = KeyStore.getInstance("PKCS12")
@@ -123,7 +131,7 @@ class PeerStore(val directory: File) {
             val key = store.getKey(alias, password) as PrivateKey
             val managers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
             managers.init(store, password)
-            LoadedIdentity(files, certificate, key, managers.keyManagers).also { identity.loaded = it }
+            LoadedIdentity(files, certificate, key, managers.keyManagers).also { cache.identity = it }
         } finally { password.fill('\u0000') }
     }
 
@@ -131,11 +139,20 @@ class PeerStore(val directory: File) {
 
     fun pairedPeer(): RememberedPeer? = locked {
         val file = File(directory, "paired-peer.properties")
-        if (!file.exists()) return@locked null
+        val version = try {
+            fileVersion(file.name)
+        } catch (_: NoSuchFileException) {
+            cache.peer = null
+            return@locked null
+        }
+        cache.peer?.takeIf { it.file == version }?.let { return@locked it.peer }
+        cache.peer = null
         val p = Properties().apply { file.inputStream().use(::load) }
         val certificate = decodeCertificate(Base64.getDecoder().decode(p.getProperty("certificate")))
-        require(fingerprint(certificate) == p.getProperty("identity"))
-        return@locked RememberedPeer(certificate, PeerEndpoint(p.getProperty("host"), p.getProperty("pairingPort").toInt(), p.getProperty("projectionPort").toInt()))
+        val peer = RememberedPeer(certificate, PeerEndpoint(p.getProperty("host"), p.getProperty("pairingPort").toInt(), p.getProperty("projectionPort").toInt()))
+        require(peer.identityId == p.getProperty("identity"))
+        cache.peer = LoadedPeer(version, peer)
+        return@locked peer
     }
 
     fun remember(peer: RememberedPeer): Unit = locked {
@@ -147,6 +164,7 @@ class PeerStore(val directory: File) {
             setProperty("projectionPort", peer.endpoint.projectionPort.toString())
         }
         atomicFile("paired-peer.properties") { file -> file.outputStream().use { p.store(it, "EyeProjector peer") } }
+        cache.peer = null
     }
 
     /** A discovery announcement can move an existing pin, never create or replace one. */
@@ -178,6 +196,7 @@ class PeerStore(val directory: File) {
 
     fun forget(): Unit = locked {
         state.revision++
+        cache.peer = null
         for (name in listOf("paired-peer.properties", "peer.crt", "endpoint.properties")) {
             val file = File(directory, name)
             check(!file.exists() || file.delete()) { "Could not remove peer trust" }
