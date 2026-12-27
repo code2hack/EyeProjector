@@ -6,15 +6,20 @@ import android.bluetooth.Radio
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import com.code2hack.eyeprojector.directhost.PhoneBluetoothWake
+import com.code2hack.eyeprojector.directhost.*
+import com.code2hack.eyeprojector.directhost.input.PhoneHidOriginal
 import com.code2hack.eyeprojector.protocol.*
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 internal class ReceiverActivity
 
@@ -39,13 +44,35 @@ class BluetoothWakeTest {
         val feature = ReceiverActivationStore(folder.newFile().also { it.delete() })
         val incarnation = feature.startIncarnation()
         val wake = ReceiverWake(glasses, feature) { false }
-        val owner: ReceiverSessionOwner
+        lateinit var owner: ReceiverSessionOwner
         val sender: PhoneBluetoothWake
         val receiver: ReceiverBluetoothWake
         val phoneButton: BluetoothWakeButton
         val glassesButton: BluetoothWakeButton
         @Volatile var current = initial
         lateinit var status: (SessionState) -> Unit
+        val media = ByteArrayOutputStream()
+        val stream = StreamWakeDelivery()
+        val power = ProjectionVideoPower()
+        var bindingCurrent = true
+        val sent = mutableListOf<ActivationDirective>()
+        var onSend: (Frame) -> Unit = { owner.session!!.receive(it) }
+        val route = PhoneHidOriginal(object : IPhoneInputSession {
+            override fun asBinder(): android.os.IBinder? = null
+            override fun active() = bindingCurrent
+            override fun edge(routeId: Long, typedEdge: ByteArray, regionId: String, word: Long) = error("Unexpected input")
+            override fun wake(directive: ByteArray) = error("Expected original incarnation")
+            override fun wakeWithResult(directive: ByteArray, incarnationId: String, incarnationSequence: Long,
+                result: IPhoneWakeResult) {
+                val request = StreamWake.decode(directive)
+                val source = ReceiverIncarnation(incarnationId, incarnationSequence)
+                assertEquals(incarnation, source)
+                stream.send(request, source, result) {
+                    sent.add(request)
+                    onSend(Frame(Wire.RECEIVER_WAKE, payload = directive))
+                }
+            }
+        }, ProjectionContext(initial.ownerEpoch, "media")) { bindingCurrent }
 
         init {
             Log.wake.clear()
@@ -55,7 +82,14 @@ class BluetoothWakeTest {
             feature.accept(ActivationReply(initial))
             wake.sleepObserved()
             owner = ReceiverSessionOwner(receiverStore.directory, glasses, { it() }, {}, {}, { _, _ -> },
-                feature = feature, wake = wake::request, interactiveState = { false },
+                feature = feature, wake = wake::request, interactiveState = { glasses.power.isInteractive },
+                startSession = { source ->
+                    // The actual media writer and owner run over a captured byte stream, without a decoder.
+                    source.javaClass.getDeclaredField("output").apply { isAccessible = true }
+                        .set(source, DataOutputStream(media))
+                    source.javaClass.getDeclaredField("controlReady").apply { isAccessible = true }.set(source, true)
+                    source.power(false)
+                },
                 clientFactory = { state, unavailable ->
                     status = state
                     PairedSessionClient(receiverStore.directory, state, unavailable, { _, _ -> null }, feature = feature)
@@ -96,11 +130,11 @@ class BluetoothWakeTest {
         fun state(directive: ActivationDirective = current) = SessionState(directive.ownerEpoch,
             SessionPhase.STREAMING, activation = ActivationReply(directive), supportsStreamAttachment = true)
 
-        fun issue(goal: ActivationGoal = current.goal) {
+        fun issue(goal: ActivationGoal = current.goal, route: PhoneHidOriginal? = null) {
             val previous = current
             val next = previous.copy(wakeRevision = previous.wakeRevision + 1, goal = goal)
             current = next
-            sender.deliver(next, incarnation) { false }
+            sender.deliver(next, incarnation, route)
             sender.update(next, incarnation)
         }
 
@@ -108,6 +142,29 @@ class BluetoothWakeTest {
             val reply = state()
             feature.accept(reply.activation)
             status(reply)
+        }
+
+        fun frames(): List<Frame> = DataInputStream(media.toByteArray().inputStream()).use { input ->
+            buildList { while (input.available() > 0) add(Wire.readFrame(input)) }
+        }
+
+        fun attach() {
+            wifi()
+            await { frames().any { it.channel == Wire.RECEIVER_USABILITY } }
+            assertEquals(Wire.STREAM_WAKE_CAPABILITY, frames().first { it.channel == Wire.RECEIVER_USABILITY }.stamp)
+            wake.sleepObserved()
+            glasses.launches.clear()
+        }
+
+        fun observe(frame: Frame) {
+            when (frame.channel) {
+                Wire.RECEIVER_POWER -> {
+                    assertEquals(0L, frame.stamp)
+                    power.observe(ReceiverPower.from(frame.payload))
+                }
+                Wire.RECEIVER_USABILITY -> if (power.interactive)
+                    stream.observe(ReceiverUsability.from(frame.payload), frame.stamp)
+            }
         }
 
         fun expectFallback() {
@@ -118,9 +175,125 @@ class BluetoothWakeTest {
         override fun close() {
             radio.stall?.countDown()
             sender.close()
+            stream.retire()
             receiver.close()
             owner.close()
         }
+    }
+
+    @Test fun wifiConfirmsFromAndroidBeforeAnyVideoAndKeepsThePreparedLink() = Pair().use { pair ->
+        pair.grant()
+        pair.prepare()
+        pair.attach()
+        pair.issue(route = pair.route)
+        assertEquals(listOf(pair.current), pair.sent)
+        assertEquals(1, pair.glasses.launches.size)
+        assertFalse(pair.owner.session!!.projectedVideoReady())
+        pair.glasses.power.isInteractive = true
+        pair.owner.powerChanged(true)
+        await { pair.frames().any { it.channel == Wire.RECEIVER_USABILITY && it.stamp == -pair.current.wakeRevision } }
+        val frames = pair.frames()
+        val report = frames.last { it.channel == Wire.RECEIVER_USABILITY }
+        assertEquals(ReceiverUsabilityMode.NONE, ReceiverUsability.from(report.payload).mode)
+        frames.forEach(pair::observe)
+        assertEquals(1, Log.wake.count { it == "WIFI_AWAKE" })
+        assertFalse(pair.owner.session!!.projectedVideoReady())
+        Thread.sleep(350)
+        assertFalse("BT_SENT" in Log.wake)
+        assertEquals(1, pair.radio.connects.get())
+        assertEquals(4, pair.radio.writes.get())
+        assertTrue(pair.glasses.power.locks.none { it.isHeld })
+    }
+
+    @Test fun slowWifiFallsBackOnceAndLateDeliveryCannotWakeAfterSleep() = Pair().use { pair ->
+        pair.grant()
+        pair.prepare()
+        pair.attach()
+        val delayed = AtomicReference<Frame>()
+        pair.onSend = { delayed.set(it) }
+        val start = System.nanoTime()
+        pair.issue(route = pair.route)
+        assertEquals(pair.current, StreamWake.decode(delayed.get().payload))
+        assertFalse("BT_SENT" in Log.wake)
+        await { "BT_SENT" in Log.wake }
+        assertTrue(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(300))
+        await { "BT_ACK" in Log.wake }
+        pair.wake.sleepObserved()
+        pair.owner.session!!.receive(delayed.get())
+        pair.wifi()
+        pair.wake.retryPending()
+        assertEquals(1, pair.glasses.launches.size)
+        assertEquals(1, Log.wake.count { it == "BT_FALLBACK" })
+        assertEquals(1, pair.radio.connects.get())
+    }
+
+    @Test fun wifiFirstThenSleepThenBluetoothDuplicateKeepsTheAuthenticatedSocket() = Pair().use { pair ->
+        pair.grant()
+        pair.prepare()
+        pair.attach()
+        pair.issue(route = pair.route)
+        assertEquals(1, pair.glasses.launches.size)
+        pair.wake.sleepObserved()
+        await { "BT_ACK" in Log.wake }
+        pair.wake.retryPending()
+        assertEquals(1, pair.glasses.launches.size)
+        pair.issue(ActivationGoal.PROJECTED)
+        await { Log.wake.count { it == "BT_ACK" } == 2 }
+        assertEquals(2, pair.glasses.launches.size)
+        assertEquals(1, pair.radio.connects.get())
+    }
+
+    @Test fun oldFramesAndOldReportsCannotConfirmTheNewWake() = Pair().use { pair ->
+        pair.grant()
+        pair.prepare()
+        pair.onSend = {}
+        pair.issue(route = pair.route)
+        val original = pair.current
+        pair.issue(ActivationGoal.PROJECTED, pair.route)
+        val current = pair.current
+        val fact = ReceiverUsability(current.ownerEpoch, pair.incarnation, 11, 1, ReceiverUsabilityMode.PROJECTED)
+        pair.stream.observe(fact, Wire.STREAM_WAKE_CAPABILITY) // Old receiver capability only.
+        pair.stream.observe(fact, -original.wakeRevision)
+        pair.stream.observe(fact.copy(ownerEpoch = "old"), -current.wakeRevision)
+        pair.stream.observe(fact.copy(incarnation = pair.incarnation.copy(sequence = 0)), -current.wakeRevision)
+        val report = PresentationReport(current.activationId, current.ownerEpoch, current.wakeRevision, pair.incarnation,
+            1, ReceiverUsabilityMode.LOCAL_PANEL)
+        pair.sender.observed(report.copy(wakeRevision = original.wakeRevision))
+        pair.sender.observed(report.copy(mode = ReceiverUsabilityMode.NONE))
+        pair.sender.observed(report.copy(incarnation = pair.incarnation.copy(sequence = 0)))
+        await { "BT_ACK" in Log.wake }
+        assertEquals(1, Log.wake.count { it == "BT_FALLBACK" })
+        assertEquals(current, pair.feature.directive)
+        assertEquals(1, pair.glasses.launches.size)
+        assertFalse("WIFI_AWAKE" in Log.wake)
+    }
+
+    @Test fun failedWifiImmediatelyStartsBluetoothAndRejectsLateSuccess() = Pair().use { pair ->
+        pair.grant()
+        pair.prepare()
+        pair.onSend = { throw IOException("Dropped transport") }
+        pair.issue(route = pair.route)
+        assertEquals(1, Log.wake.count { it == "BT_FALLBACK" })
+        await { "BT_ACK" in Log.wake }
+        assertEquals(1, pair.glasses.launches.size)
+        assertFalse("WIFI_AWAKE" in Log.wake)
+    }
+
+    @Test fun stopAndReplacementRetireTheOriginalDeadlineAndCallback() = Pair().use { pair ->
+        pair.grant()
+        pair.prepare()
+        pair.onSend = {}
+        pair.issue(route = pair.route)
+        val original = pair.current
+        pair.sender.retire()
+        pair.bindingCurrent = false
+        pair.sender.update(original.copy(ownerEpoch = "replacement"), pair.incarnation)
+        pair.stream.observe(ReceiverUsability(original.ownerEpoch, pair.incarnation, 5, 1, ReceiverUsabilityMode.NONE),
+            -original.wakeRevision)
+        Thread.sleep(350)
+        assertFalse("BT_FALLBACK" in Log.wake)
+        assertFalse("WIFI_AWAKE" in Log.wake)
+        assertTrue(pair.glasses.launches.isEmpty())
     }
 
     @Test fun adbSetupPreparesOnlyThePreviouslyFailedSelectedLinkWithoutWaking() = Pair().use { pair ->

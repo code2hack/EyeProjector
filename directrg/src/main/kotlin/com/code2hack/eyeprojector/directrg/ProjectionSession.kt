@@ -66,6 +66,7 @@ class ProjectionSession(
     @Volatile private var controlReady = false
     @Volatile private var sourceUsability: ReceiverUsability? = null
     @Volatile private var interactiveWake: Pair<ReceiverUsability, Long>? = null
+    private var confirmedWakeRevision: Long? = null // outputLock
     private var serializedUsability: ReceiverUsability? = null
     private var ownerUsabilityRevision = -1L
     // Separate from native timed input cancellation; both use the existing serialized stream writer.
@@ -76,8 +77,11 @@ class ProjectionSession(
             // Selection of latest mode and latest point is atomic after output-lock waits.
             var mode = sourceUsability
             if (point != null && mode != null && point.revision > mode.inputRevision) {
-                mode = mode.copy(inputRevision = point.revision, revision = nextUsabilityRevision())
-                sourceUsability = mode
+                val awake = interactiveWake?.takeIf { it.first === mode }
+                val next = mode.copy(inputRevision = point.revision, revision = nextUsabilityRevision())
+                interactiveWake = awake?.let { next to it.second }
+                sourceUsability = next
+                mode = next
             }
             val selectedMode = mode
             val selectedPoint = point?.let { p ->
@@ -120,7 +124,10 @@ class ProjectionSession(
         presentationActive = active
         if (!active) {
             sourceUsability?.let { fact ->
-                usability(fact.copy(mode = ReceiverUsabilityMode.NONE, revision = nextUsabilityRevision())) }
+                // Presentation can still be unavailable after a real screen-on observation.
+                val awake = interactiveWake?.takeIf { it.first === fact }?.second
+                usability(fact.copy(mode = ReceiverUsabilityMode.NONE, revision = nextUsabilityRevision()), awake)
+            }
 
             cancelPendingInput()
             lastHeadPointer?.let {
@@ -239,9 +246,10 @@ class ProjectionSession(
             // The first advertisement and all power frames retain their original format.
             // Older Phones ignore the optional stamp on subsequent usability observations.
             val awake = interactiveWake?.takeIf { it.first === fact && serializedUsability != null &&
-                sourcePower.interactive && interactiveState() }
+                it.second != confirmedWakeRevision && sourcePower.interactive && interactiveState() }
             val stamp = awake?.let { -it.second } ?: Wire.STREAM_WAKE_CAPABILITY
             writeFrameLocked(Frame(Wire.RECEIVER_USABILITY, stamp, fact.bytes()))
+            if (awake != null) confirmedWakeRevision = awake.second
             serializedUsability = fact
         }
     }

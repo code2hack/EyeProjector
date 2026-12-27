@@ -252,7 +252,7 @@ internal class ReceiverSessionOwner(
                 lastPublishedInputRevision = inputRevision
                 attachment.epoch?.let { originalEpoch ->
                     val awake = d?.takeIf { it == lastWake && it.ownerEpoch == originalEpoch && androidInteractive &&
-                        feature?.directive?.let(feature::permits) == true && interactiveState() }
+                        feature?.directive?.let(feature::permits) == true }
                     current?.usability(ReceiverUsability(originalEpoch, incarnation, sourceRevision, inputRevision, mode),
                         awake?.wakeRevision)
                 }
