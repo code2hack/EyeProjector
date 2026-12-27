@@ -9,7 +9,6 @@ import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.Properties
-import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManagerFactory
@@ -18,35 +17,30 @@ import javax.net.ssl.X509TrustManager
 /** App-private identities and exact remembered peer pins; never modifies system trust. */
 object Tls {
     fun context(directory: File): SSLContext {
-        val password = File(directory, "password").readText().trimEnd().toCharArray()
-        try {
-            val keys = KeyStore.getInstance("PKCS12")
-            File(directory, "identity.p12").inputStream().use { keys.load(it, password) }
-            val km = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
-            km.init(keys, password)
-            fun peer(): X509Certificate = PeerStore(directory).pairedPeer()?.certificate
-                ?: File(directory, "peer.crt").inputStream().use {
-                    CertificateFactory.getInstance("X.509").generateCertificate(it) as X509Certificate
-                }
-            // Resolve trust again at admission: Forget also revokes new handshakes
-            // on an already-created SSLContext using this same private directory.
-            @SuppressLint("CustomX509TrustManager") // Delegates to default PKIX validation and additionally requires the exact leaf pin.
-            val pin = object : X509TrustManager {
-                override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf(peer())
-                private fun validate(chain: Array<X509Certificate>, authType: String, client: Boolean) {
-                    val remembered = peer()
-                    require(chain.isNotEmpty() && MessageDigest.isEqual(chain[0].encoded, remembered.encoded)) { "Untrusted peer identity" }
-                    remembered.checkValidity()
-                    val trust = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null); setCertificateEntry("peer", remembered) }
-                    val managers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(trust) }
-                    val validator = managers.trustManagers.filterIsInstance<X509TrustManager>().single()
-                    if (client) validator.checkClientTrusted(chain, authType) else validator.checkServerTrusted(chain, authType)
-                }
-                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = validate(chain, authType, true)
-                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) = validate(chain, authType, false)
+        val store = PeerStore(directory)
+        val keyManagers = store.keyManagers()
+        fun peer(): X509Certificate = store.pairedPeer()?.certificate
+            ?: File(directory, "peer.crt").inputStream().use {
+                CertificateFactory.getInstance("X.509").generateCertificate(it) as X509Certificate
             }
-            return SSLContext.getInstance("TLS").apply { init(km.keyManagers, arrayOf(pin), null) }
-        } finally { password.fill('\u0000') }
+        // Resolve trust again at admission: Forget also revokes new handshakes
+        // on an already-created SSLContext using this same private directory.
+        @SuppressLint("CustomX509TrustManager") // Delegates to default PKIX validation and additionally requires the exact leaf pin.
+        val pin = object : X509TrustManager {
+            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf(peer())
+            private fun validate(chain: Array<X509Certificate>, authType: String, client: Boolean) {
+                val remembered = peer()
+                require(chain.isNotEmpty() && MessageDigest.isEqual(chain[0].encoded, remembered.encoded)) { "Untrusted peer identity" }
+                remembered.checkValidity()
+                val trust = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null); setCertificateEntry("peer", remembered) }
+                val managers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(trust) }
+                val validator = managers.trustManagers.filterIsInstance<X509TrustManager>().single()
+                if (client) validator.checkClientTrusted(chain, authType) else validator.checkServerTrusted(chain, authType)
+            }
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) = validate(chain, authType, true)
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) = validate(chain, authType, false)
+        }
+        return SSLContext.getInstance("TLS").apply { init(keyManagers, arrayOf(pin), null) }
     }
 
     fun settings(directory: File): Properties = Properties().apply {
