@@ -20,6 +20,16 @@ The Owner superseded full activation history retention and approved Bluetooth as
 
 The Owner requested that the Phone handle Bluetooth wake permission on the glasses. [#204](https://github.com/code2hack/EyeProjector/issues/204) adds this step to the existing ADB button. After connecting to the paired Rokid and verifying its identity, grant the Rokid app Nearby devices access for Bluetooth connections and refresh its listener. Report the result on the Phone. Keep manual ADB pairing available when Android requires it, and keep Wi-Fi wake and the other ADB actions available when the permission cannot be granted.
 
+## Persistent connections and Wi-Fi first
+
+On December 27 the Owner asked to retain authentication and reuse established connections and loaded identities. The Owner also moved Wi-Fi ahead of Bluetooth for wake. This supersedes the wake order in #201.
+
+- [#206](https://github.com/code2hack/EyeProjector/issues/206) reuses the loaded EyeProjector identity across connections without changing what either app authenticates. A new Bluetooth channel still authenticates both peers.
+- [#207](https://github.com/code2hack/EyeProjector/issues/207) reuses the authenticated Wi-Fi control connection for recurring status requests. An actual disconnect requires a new authenticated connection. Existing clients can keep their single-request exchanges.
+- [#208](https://github.com/code2hack/EyeProjector/issues/208) sends the wake over Wi-Fi immediately. Use Bluetooth immediately if Wi-Fi is unavailable, or after an initial 300 ms wait for wake confirmation. Both paths carry the same wake request. Late replies cannot wake a replacement session or repeat the action.
+
+The three changes can proceed concurrently. Preserve pairing, session ownership, the sleeping video pause and battery priority. Check credential reuse, connection counts and wake timing on the assembled version. Keep emulator and hardware evidence separate.
+
 ## Verification and delivery
 
-The two issues can proceed independently. Each receives an independent source and evidence review. Verify the assembled branch with Android builds, tests, synthetic long-history upgrades and paired Android connection loss and recovery checks. Distinguish application recovery from the firmware waking the CPU. Record evidence and limits in the [run record](../../runs/v0.4.6.md). Personal device updates and final publication to main follow Owner direction.
+Each issue receives an independent source and evidence review. Verify the assembled branch with Android builds, tests, synthetic long-history upgrades and paired Android connection loss and recovery checks. Distinguish application recovery from the firmware waking the CPU. Record evidence and limits in the [run record](../../runs/v0.4.6.md). Personal device updates and final publication to main follow Owner direction.
