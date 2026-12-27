@@ -70,6 +70,8 @@ internal class PairedSessionClient(
             observedActiveEpoch = null
             failedOwners.clear()
             canceledOwners.clear()
+            canceling.clear()
+            featureCompletions.clear()
             retireControl()
             queuePoll()
         }
@@ -160,7 +162,7 @@ internal class PairedSessionClient(
             generation
         }
         try { feature?.startIncarnation() } catch (_: Exception) { deliver(onUnavailable); return }
-        reconcile()
+        reconcile(synchronized(lock) { boundPeer })
         val attempt = try {
             synchronized(lock) {
                 if (closed.get() || original != generation) return
@@ -182,21 +184,23 @@ internal class PairedSessionClient(
         exchange(SessionControl.Request(SessionControl.Operation.START, state.epoch, attempt.id), generation = original)
     }
 
-    private fun reconcile() {
+    private fun reconcile(peer: String?) {
         feature?.pendingTriggers()?.forEach { t ->
             exchange(SessionControl.Request(SessionControl.Operation.STATUS,
-                cancelTrigger = CancelTrigger(t.wireId, t.admission)), notify = false)
+                cancelTrigger = CancelTrigger(t.wireId, t.admission)), notify = false, expectedPeer = peer)
         }
         feature?.state?.pendingCancel?.toList()?.forEach { h ->
-            exchange(SessionControl.Request(SessionControl.Operation.STATUS, cancelActivation = CancelActivation(h)), notify = false)
+            exchange(SessionControl.Request(SessionControl.Operation.STATUS, cancelActivation = CancelActivation(h)),
+                notify = false, expectedPeer = peer)
         }
         feature?.unresolvedLaunches()?.forEach { original ->
             // The newer launch has already been accepted. An older trigger may only return
             // its original mapping or a terminal stale receipt.
             exchange(SessionControl.Request(SessionControl.Operation.STATUS, startEpoch = original.admission,
-                intent = ActivationIntent(original.wireId)), notify = false)
+                intent = ActivationIntent(original.wireId)), notify = false, expectedPeer = peer)
         }
         val completed = synchronized(lock) {
+            if (peer != boundPeer) return
             featureCompletions.filter { c ->
                 (c.trigger == null || feature?.pendingTriggers()?.none { it.scope.trigger == c.trigger } == true) &&
                     c.activations.none { it in feature?.state?.pendingCancel.orEmpty() }
@@ -204,7 +208,9 @@ internal class PairedSessionClient(
         }
         completed.forEach { it.complete() }
         val attempts = synchronized(lock) { canceling.values.toList() }
-        attempts.forEach { attempt -> exchange(SessionControl.Request.cancelStart(attempt.baseline, attempt.id), notify = false) }
+        attempts.forEach { attempt ->
+            exchange(SessionControl.Request.cancelStart(attempt.baseline, attempt.id), notify = false, expectedPeer = peer)
+        }
     }
 
     fun disconnect(epoch: String?, complete: (() -> Unit)? = null, scope: ReceiverLaunchScope? = feature?.currentScope(),
@@ -223,12 +229,15 @@ internal class PairedSessionClient(
                 epoch?.let(canceledOwners::add)
                 if (originalCurrent) command(SessionControl.Operation.STOP, epoch!!)
                 complete?.let { featureCompletions.add(FeatureCompletion(scope?.trigger, activations, it)) }
-                if (!closed.get()) executor.execute { reconcile() }
+                val peer = boundPeer
+                if (!closed.get()) executor.execute { reconcile(peer) }
             }
             return listOfNotNull(epoch)
         }
+        val peer: String?
         val targets = synchronized(lock) {
             advanceActivation()
+            peer = boundPeer
             connectWanted = false
             runCatching { active?.close() }
             admission?.let { canceling[it.id] = it }
@@ -241,9 +250,9 @@ internal class PairedSessionClient(
             if (!closed.get()) executor.execute {
                 try {
                     targets.filterNot { synchronized(lock) { it in canceling } }.forEach {
-                        exchange(SessionControl.Request(SessionControl.Operation.STOP, it), notify = false)
+                        exchange(SessionControl.Request(SessionControl.Operation.STOP, it), notify = false, expectedPeer = peer)
                     }
-                    reconcile()
+                    reconcile(peer)
                 } finally { complete?.invoke() }
             } else complete?.invoke()
         }
@@ -296,9 +305,10 @@ internal class PairedSessionClient(
                 feature != null && original.request.operation == SessionControl.Operation.STOP)
 
     private fun exchange(request: SessionControl.Request, notify: Boolean = true, original: OwnerCommand? = null,
-        generation: Generation = original?.generation ?: synchronized(lock) { this.generation }): SessionState? {
+        generation: Generation = original?.generation ?: synchronized(lock) { this.generation },
+        expectedPeer: String? = synchronized(lock) { boundPeer }): SessionState? {
         val peerId = synchronized(lock) {
-            if (!canSend(generation, original)) return null
+            if (!canSend(generation, original) || expectedPeer != boundPeer) return null
             boundPeer
         }
         val actualRequest = if (feature == null) request else request.copy(incarnation = feature.incarnation,

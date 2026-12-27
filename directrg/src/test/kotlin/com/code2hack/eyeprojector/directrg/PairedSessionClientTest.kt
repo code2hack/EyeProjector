@@ -40,8 +40,9 @@ class PairedSessionClientTest {
         assertTrue(store.cancellationTargetsCurrent(original, null))
         val completed = CountDownLatch(1)
         val lost = CountDownLatch(1)
+        val observed = CountDownLatch(1)
         var allowAck = false
-        val client = PairedSessionClient(directory, {}, {}, { request, _ ->
+        val client = PairedSessionClient(directory, { observed.countDown() }, {}, { request, _ ->
             val cancel = request.cancelTrigger
             when {
                 cancel != null -> SessionState("owner", SessionPhase.AVAILABLE, activation =
@@ -62,6 +63,9 @@ class PairedSessionClientTest {
             client.presentationChanged()
             assertTrue(completed.await(2, TimeUnit.SECONDS))
             assertTrue(store.state.pendingCancel.isEmpty())
+            // Reconciliation completes before poll() allocates the next admission.
+            // Wait for that admission before checking its final STOP in closeObserved.
+            assertTrue(observed.await(2, TimeUnit.SECONDS))
         } finally { closeObserved(client, logs); directory.deleteRecursively() }
     }
 
