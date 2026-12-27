@@ -93,7 +93,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var launchScope: ReceiverLaunchScope
     private var visibleActivation: String? = null
     private var bindingValid = true
-    private val registeredActivations = mutableSetOf<String>()
+    private var registeredActivation: String? = null
     private var connectRequested = false
     private var disconnectBeforeBinding = false
     private var connectBeforeBinding = false
@@ -277,6 +277,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         launchScope = ReceiverLaunchScope(restored ?: UUID.randomUUID().toString(),
             savedInstanceState?.getString("activationTrigger") ?: if (intent.hasExtra(ReceiverWake.ACTIVATION)) "" else UUID.randomUUID().toString(),
             if (restored != null) savedInstanceState.getInt("activationTask") else taskId)
+        if (restored != null) launchScope.markIssued()
         visibleActivation = savedInstanceState?.getString("visibleActivation")
         if (savedInstanceState != null) {
             presentation.restoreSelection(savedInstanceState.getBoolean("panelVisible", true), savedInstanceState.getBoolean("hadLive", false))
@@ -1147,8 +1148,10 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
     private fun showSnapshot(snapshot: ReceiverSessionOwner.Snapshot) {
         if (usable() && snapshot.activationId != null) {
             visibleActivation = snapshot.activationId
-            if (registeredActivations.add(snapshot.activationId)) registerTask(
-                ReceiverLaunchScope(UUID.randomUUID().toString(), "", taskId), snapshot.activationId)
+            if (registeredActivation != snapshot.activationId) {
+                registerTask(ReceiverLaunchScope(UUID.randomUUID().toString(), "", taskId), snapshot.activationId)
+                registeredActivation = snapshot.activationId
+            }
         }
         val oldSession = session
         val oldGeometry = currentGeometry
