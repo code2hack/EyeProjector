@@ -19,6 +19,8 @@ internal data class ActivationJournal(
     val incarnation: ReceiverIncarnation? = null,
     val triggerGeneration: Long = 0,
     val stoppingOwner: String? = null,
+    val peerId: String? = null,
+    val legacyReceiverSequence: Long? = null,
     val aliases: Map<String, String> = emptyMap(),
     val consumedControls: Set<RemoteControlKey> = emptySet(),
 ) {
@@ -88,8 +90,10 @@ internal class ActivationStore(file: File) {
         val pending = head.getProperty("stoppingOwner") ?: active?.takeUnless { it.desired }?.attempt
         val relevant = triggers.filterValues { it.activation != null && it.activation == active?.id }
         val generation = head.getProperty("triggerGeneration", "0").toLong()
+        val legacyReceiverSequence = if (source.legacy) incarnation?.sequence ?: 0L
+            else head.getProperty("legacyReceiverSequence")?.toLong()
         val value = ActivationJournal(active, if (source.legacy) relevant else triggers, incarnation, generation,
-            pending, consumedControls = consumed.filterTo(mutableSetOf()) {
+            pending, head.getProperty("peerId"), legacyReceiverSequence, consumedControls = consumed.filterTo(mutableSetOf()) {
                 it.id == active?.id || it.id == active?.attempt || it.id in relevant
             }).durable()
         store.finishRead(source) { write(value) }
@@ -113,6 +117,8 @@ internal class ActivationStore(file: File) {
                 setProperty("receiverSequence", it.sequence.toString())
             }
             durable.stoppingOwner?.let { setProperty("stoppingOwner", it) }
+            durable.peerId?.let { setProperty("peerId", it) }
+            durable.legacyReceiverSequence?.let { setProperty("legacyReceiverSequence", it.toString()) }
             setProperty("triggerGeneration", durable.triggerGeneration.toString())
             setProperty("attempts", "0")
             setProperty("triggers", durable.triggers.size.toString())

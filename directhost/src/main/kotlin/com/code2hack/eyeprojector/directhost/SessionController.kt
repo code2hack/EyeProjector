@@ -21,6 +21,7 @@ class SessionController(
         val owner: String? = null, val baseline: String? = null, val attempts: Map<String, Binding> = emptyMap(),
         val stopOwner: String? = null, val stopUnresolved: Boolean = false,
         val generation: Long = 0, val retiredAdmission: String? = null, val retiredCanceled: Boolean = false,
+        val peerId: String? = null,
     )
     private var current = SessionState(newEpoch(), initialPhase)
     private var backendStarted = false
@@ -31,6 +32,7 @@ class SessionController(
     private var terminalFailure: String? = null
     private var attempts = initialCorrelation.attempts.filterValues { !it.retired }
     private var generation = initialCorrelation.generation
+    private var peerId = initialCorrelation.peerId
     private var retiredAdmission = initialCorrelation.retiredAdmission
     private var retiredCanceled = initialCorrelation.retiredCanceled
     private var lastRefresh: RefreshContext? = null
@@ -41,7 +43,7 @@ class SessionController(
     private var retentionFailed = false
 
     private fun correlation() = Correlation(actualOwner(), ownerBase, attempts, stopOwner, stopUnresolved,
-        generation, retiredAdmission, retiredCanceled)
+        generation, retiredAdmission, retiredCanceled, peerId)
 
     /** The desired state remains retryable after an irreversible backend observation. */
     private fun retain(): Boolean = try {
@@ -55,6 +57,19 @@ class SessionController(
     } catch (_: IOException) {
         retentionFailed = true
         false
+    }
+
+    @Synchronized fun bindPeer(id: String): Boolean {
+        if (peerId != null && peerId != id) {
+            // A new pairing has an independent receiver sequence. Owner release and any
+            // in-flight cancellation remain scoped to the original backend.
+            generation = 0
+            retiredAdmission = null
+            retiredCanceled = false
+            attempts = attempts.filter { (key, binding) -> binding.canceled || key == actualOwner() }
+        }
+        peerId = id
+        return retain()
     }
 
     private fun actualOwner() = backendEpoch ?: recoveredOwner
@@ -111,7 +126,8 @@ class SessionController(
         val existing = attempts[id]
         if (existing != null) return record(id, refresh(existing))
         val incoming = ReceiverGeneration.sequence(id)
-        if (id == retiredAdmission || incoming != null && incoming <= generation) {
+        if (id == retiredAdmission || incoming != null && incoming <= generation ||
+            incoming == null && generation > 0 && baseline.isEmpty()) {
             return Binding(baseline, null, canceled = id == retiredAdmission && retiredCanceled, retired = true)
         }
         if (incoming != null) {
@@ -119,7 +135,7 @@ class SessionController(
             // A newer observation supersedes the older receiver admission. Keep pending
             // cancellation and the backend itself until verified release.
             for ((previous, binding) in attempts) {
-                if (previous != actualOwner() && !binding.canceled && ReceiverGeneration.sequence(previous) != null)
+                if (previous != actualOwner() && !binding.canceled)
                     record(previous, binding.copy(owner = null, retired = true))
             }
         }
@@ -178,7 +194,7 @@ class SessionController(
 
     @Synchronized fun cancelStart(expected: String, proposal: String): SessionState {
         val binding = observe(proposal, expected)
-        if (binding.retired && proposal !in attempts && ReceiverGeneration.sequence(proposal)?.let { it < generation } == true)
+        if (binding.retired && ReceiverGeneration.sequence(proposal)?.let { it < generation } == true)
             return reply(proposal, canceled = true)
         if (!binding.retired && expected.isNotEmpty() && binding.baseline != expected && binding.owner != expected) return reply(proposal)
         record(proposal, binding.copy(canceled = true, retired = binding.retired || (!binding.unresolved && binding.owner == null)))

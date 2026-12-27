@@ -39,6 +39,71 @@ private class Rig(val directory: File = Files.createTempDirectory("activation-so
 
 fun main() {
     val tests=linkedMapOf<String,()->Unit>(
+        "new pairing starts its own generation while reconnect and retirement preserve original scope" to {
+            val phone = Rig()
+            val old = ReceiverActivationStore(File(phone.directory, "receiver-old"))
+            phone.engine.bindPeer("old-glasses")
+            old.bindPeer("phone")
+            val inc = old.startIncarnation()
+            val scope = ReceiverLaunchScope("original", "old", 1)
+            val admission = old.newAdmission()
+            old.launch(scope, admission)
+            val request = SessionControl.Request(SessionControl.Operation.STATUS, startEpoch = admission,
+                intent = old.intent(), incarnation = inc)
+            old.accept(phone.codec(request).activation)
+            val original = phone.owner()
+            phone.core.backend(original, "READY")
+            phone.engine.bindPeer("old-glasses")
+            check(phone.owner() == original && phone.stops.isEmpty())
+            phone.engine.cancel(phone.engine.handle!!.id)
+            phone.release()
+            phone.engine.bindPeer("new-glasses")
+            val fresh = ReceiverActivationStore(File(phone.directory, "receiver-new"))
+            fresh.bindPeer("phone")
+            val newInc = fresh.startIncarnation()
+            val newAdmission = fresh.newAdmission()
+            fresh.launch(ReceiverLaunchScope("fresh", "new", 2), newAdmission)
+            val next = phone.codec(SessionControl.Request(SessionControl.Operation.STATUS, startEpoch = newAdmission,
+                intent = fresh.intent(), incarnation = newInc))
+            fresh.accept(next.activation)
+            check(phone.owner() != original && phone.engine.desired && phone.starts.size == 2)
+            fresh.bindPeer("phone")
+            check(fresh.directive != null)
+            fresh.bindPeer("replacement-phone")
+            check(fresh.directive == null && fresh.intent() == null && fresh.incarnation == null)
+            check(fresh.startIncarnation().sequence > newInc.sequence)
+            check(fresh.state.tasks.isEmpty() && fresh.state.triggers.isEmpty())
+        },
+        "successive acknowledged launches and receiver process restarts on one owner stay compact" to {
+            val phone = Rig()
+            val file = File(phone.directory, "receiver-activation.properties")
+            var first: SessionControl.Request? = null
+            var owner: String? = null
+            repeat(150) { index ->
+                val glass = ReceiverActivationStore(file)
+                val inc = glass.startIncarnation()
+                val scope = ReceiverLaunchScope("scope-$index", "trigger-$index", index)
+                val admission = glass.newAdmission()
+                glass.launch(scope, admission)
+                glass.registerTask(ReceiverTaskBinding(scope, null))
+                val request = SessionControl.Request(SessionControl.Operation.STATUS, startEpoch = admission,
+                    intent = glass.intent(), incarnation = inc)
+                val result = phone.codec(request)
+                if (index == 0) {
+                    first = request
+                    owner = phone.owner()
+                    phone.core.backend(owner!!, "READY")
+                }
+                glass.accept(result.activation)
+                check(result.activation!!.trigger!!.disposition == TriggerDisposition.MAPPED)
+                check(phone.owner() == owner && phone.starts.size == 1 && phone.stops.isEmpty())
+                check(phone.store.read().triggers.size == 1 && glass.state.triggers.size == 1)
+                check(glass.state.tasks.size == 1)
+                check(phone.directory.listFiles()!!.all { it.length() < 1024 })
+            }
+            phone.codec(first!!)
+            check(phone.owner() == owner && phone.starts.size == 1 && phone.stops.isEmpty())
+        },
         "repeated session turnover bounds both peers and rejects old launches, admissions and cancellations" to {
             val phone = Rig()
             val file = File(phone.directory, "receiver-activation.properties")

@@ -15,7 +15,7 @@ internal data class ReceiverTaskBinding(val scope: ReceiverLaunchScope, val acti
 internal data class ReceiverFeatureState(val triggers: Map<String, ReceiverTrigger> = emptyMap(),
     val pendingCancel: Set<String> = emptySet(), val canceled: Set<String> = emptySet(),
     val currentTrigger: String? = null, val sequence: Long = 0, val tasks: Map<String, ReceiverTaskBinding> = emptyMap(),
-    val activation: String? = null, val retiredTrigger: String? = null)
+    val activation: String? = null, val retiredTrigger: String? = null, val peerId: String? = null)
 
 /** Separate from credentials. Local trigger/cancellation is saved before any corresponding transport effect. */
 internal class ReceiverActivationStore(private val file: File) {
@@ -23,6 +23,18 @@ internal class ReceiverActivationStore(private val file: File) {
     @Volatile var state = read(); private set
     @Volatile var incarnation: ReceiverIncarnation? = null; private set
     @Volatile var presentation: PresentationReport? = null; private set
+
+    @Synchronized fun bindPeer(id: String) {
+        if (state.peerId == id) return
+        if (state.peerId == null) save(state.copy(peerId = id))
+        else {
+            // The former peer's activation, scopes and replies have no authority over this pairing.
+            save(ReceiverFeatureState(sequence = state.sequence, peerId = id))
+            directive = null
+            presentation = null
+            incarnation = null
+        }
+    }
 
     @Synchronized fun startIncarnation(): ReceiverIncarnation {
         incarnation?.let { return it }
@@ -37,12 +49,18 @@ internal class ReceiverActivationStore(private val file: File) {
 
     @Synchronized fun registerTask(binding: ReceiverTaskBinding) {
         if (binding.scope.id in state.tasks) return
+        if (binding.scope.trigger.isEmpty() && binding.activation == null) return
+        if (binding.activation != null && state.tasks.values.any {
+                it.activation == binding.activation && it.scope.taskId == binding.scope.taskId
+            }) return
         save(state.copy(tasks = state.tasks + (binding.scope.id to binding)))
     }
     @Synchronized fun launch(scope: ReceiverLaunchScope, admission: String) {
         if (scope.trigger in state.triggers || scope.trigger == state.retiredTrigger) return
         val next = Math.addExact(state.sequence, 1)
-        val wireId = ReceiverGeneration.id(next, UUID.randomUUID().toString())
+        val acknowledged = state.triggers.values.filter { it.activation != null || it.acknowledged }
+            .maxOfOrNull { ReceiverGeneration.sequence(it.wireId) ?: 0 } ?: 0
+        val wireId = ReceiverGeneration.launch(next, acknowledged)
         save(state.copy(currentTrigger = scope.trigger, sequence = next,
             triggers = state.triggers + (scope.trigger to ReceiverTrigger(scope, admission, wireId = wireId))))
     }
@@ -96,7 +114,7 @@ internal class ReceiverActivationStore(private val file: File) {
         val current = directive ?: return false
         if (!permits(current) || !next.desired || current.ownerEpoch != ownerEpoch || next.ownerEpoch != ownerEpoch ||
             next.activationId != current.activationId || next.wakeRevision <= current.wakeRevision ||
-            next.goal.ordinal < current.goal.ordinal && next.wakeRevision ushr 32 == current.wakeRevision ushr 32) return false
+            next.goal.ordinal < current.goal.ordinal && WakeRevision.base(next.wakeRevision) == WakeRevision.base(current.wakeRevision)) return false
         directive = next
         presentation = null
         return true
@@ -108,6 +126,13 @@ internal class ReceiverActivationStore(private val file: File) {
             original.incarnation, revision, mode, detail, attachmentAttempt = attachmentAttempt)
     }
     fun pendingTriggers() = state.triggers.values.filter { it.canceled && !it.acknowledged }
+    fun unresolvedLaunches(): List<ReceiverTrigger> {
+        val snapshot = state
+        if (snapshot.triggers[snapshot.currentTrigger]?.activation == null) return emptyList()
+        return snapshot.triggers.values.filter {
+            it.scope.trigger != snapshot.currentTrigger && !it.canceled && it.activation == null
+        }
+    }
     fun intent(): ActivationIntent? = state.currentTrigger?.let { state.triggers[it] }?.takeIf { !it.canceled }?.let { ActivationIntent(it.wireId) }
     fun currentScope(): ReceiverLaunchScope? = state.currentTrigger?.let { state.triggers[it]?.scope }
     @Synchronized fun demand(expected: ActivationDirective? = directive): ReceiverDemand? = directive?.takeIf { it == expected }?.let { d -> incarnation?.let { ReceiverDemand(d.activationId,d.ownerEpoch,d.wakeRevision,it,d.goal) } }
@@ -129,7 +154,7 @@ internal class ReceiverActivationStore(private val file: File) {
         val current = p.getProperty("current")
         val loaded = ReceiverFeatureState(triggers, set("pending"), set("canceled"), current,
             p.getProperty("sequence", "0").toLong(), tasks, p.getProperty("activation") ?: triggers[current]?.activation,
-            p.getProperty("retiredTrigger"))
+            p.getProperty("retiredTrigger"), p.getProperty("peerId"))
         val compact = compact(loaded)
         if (compact != loaded) write(compact)
         return compact
@@ -139,8 +164,7 @@ internal class ReceiverActivationStore(private val file: File) {
         val active = value.activation ?: current?.activation
         val triggers = value.triggers.filterValues {
             it.scope.trigger == value.currentTrigger || it.scope.trigger == value.retiredTrigger ||
-                it.canceled && !it.acknowledged ||
-                !it.canceled && it.activation != null && it.activation == active
+                it.canceled && !it.acknowledged || !it.canceled && it.activation == null
         }
         val tasks = value.tasks.filterValues {
             it.scope.trigger in triggers || it.activation != null && it.activation == active ||
@@ -160,6 +184,7 @@ internal class ReceiverActivationStore(private val file: File) {
     private fun write(value: ReceiverFeatureState) {
         val p = Properties()
         p.setProperty("sequence", value.sequence.toString()); value.currentTrigger?.let { p.setProperty("current",it) }
+        value.peerId?.let { p.setProperty("peerId", it) }
         value.activation?.let { p.setProperty("activation", it) }
         value.retiredTrigger?.let { p.setProperty("retiredTrigger", it) }
         p.setProperty("triggers",value.triggers.size.toString())

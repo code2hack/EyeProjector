@@ -409,6 +409,7 @@ class PhoneSessionController private constructor(context: Context) {
             stopped.forEach { id ->
                 try { activation.cancel(id, initialOfferOrigin?.takeIf { it.first == id }?.second) } catch (error: Exception) { synchronized(pendingStops) { pendingStops.add(id) }; throw error }
             }
+            if (control != null) store.pairedPeer()?.let { activation.bindPeer(it.identityId) }
             val consumed = control?.let { activation.remoteControlConsumed(it, receipt) } == true
             // Retire fast authority only for an accepted original, never a consumed control tail.
             control?.takeUnless { consumed }?.let { request ->

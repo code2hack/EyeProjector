@@ -6,6 +6,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RetainedWorkspaceActivationTest {
+    @Test fun processRestartDuringSleepDoesNotWakeOnUnknownThenRecoveredWorkspace() {
+        val core = SessionController({ fail("Owner is already running") }, {}, initialPhase = SessionPhase.UNKNOWN,
+            initialCorrelation = SessionController.Correlation("owner", "baseline"))
+        var stored = ActivationJournal(current = DesiredActivation("activation", wakeRevision = 4,
+            attempt = "owner", ownerEpoch = "owner", baseline = "baseline"))
+        var context = ProjectionContext()
+        var revision = 0L
+        val engine = PhoneActivationEngine(core, { stored }, { stored = it }, { null }, { context },
+            contextRevision = { revision }, retainsWorkspace = { context.available })
+        val restored = engine.journal.current!!.wakeRevision
+        assertTrue(WakeRevision.isRebase(restored))
+        revision++
+        engine.tick()
+        assertEquals(restored, engine.state().activation!!.directive!!.wakeRevision)
+        core.restore("owner", "READY")
+        revision++
+        engine.tick()
+        assertEquals(restored, engine.state().activation!!.directive!!.wakeRevision)
+        context = ProjectionContext("owner", "reattached")
+        revision++
+        engine.tick()
+        assertEquals(restored, engine.state().activation!!.directive!!.wakeRevision)
+        engine.request(ActivationCause.HID_PRESS, "activation")
+        assertEquals(restored + 1, engine.state().activation!!.directive!!.wakeRevision)
+    }
+
     @Test fun replacementRetiresOldPresentationWithoutRequestingWake() {
         val core = SessionController({}, {}, newEpoch = { "baseline" })
         core.start(startEpoch = "owner")

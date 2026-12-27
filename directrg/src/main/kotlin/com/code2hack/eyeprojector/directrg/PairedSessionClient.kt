@@ -58,6 +58,23 @@ internal class PairedSessionClient(
 
     fun mediaLost() = synchronized(lock) { reobserve() }
 
+    fun bindPeer(id: String): Boolean = synchronized(lock) {
+        val store = feature ?: return false
+        val changed = store.state.peerId != null && store.state.peerId != id
+        store.bindPeer(id)
+        if (changed) {
+            advanceActivation()
+            admission = null
+            connectWanted = false
+            observedActiveEpoch = null
+            failedOwners.clear()
+            canceledOwners.clear()
+            runCatching { active?.close() }
+            queuePoll()
+        }
+        changed
+    }
+
     fun connectivityReturned(routeChanged: Boolean) = synchronized(lock) {
         val overdue = active != null && SystemClock.elapsedRealtimeNanos() - openedAtNs >= 2 * POLL_INTERVAL_NS
         if (routeChanged || controlUnavailable || overdue) reobserve()
@@ -152,6 +169,12 @@ internal class PairedSessionClient(
         }
         feature?.state?.pendingCancel?.toList()?.forEach { h ->
             exchange(SessionControl.Request(SessionControl.Operation.STATUS, cancelActivation = CancelActivation(h)), notify = false)
+        }
+        feature?.unresolvedLaunches()?.forEach { original ->
+            // The newer launch has already been accepted. An older trigger may only return
+            // its original mapping or a terminal stale receipt.
+            exchange(SessionControl.Request(SessionControl.Operation.STATUS, startEpoch = original.admission,
+                intent = ActivationIntent(original.wireId)), notify = false)
         }
         val completed = synchronized(lock) {
             featureCompletions.filter { c ->
@@ -257,7 +280,7 @@ internal class PairedSessionClient(
         if (!synchronized(lock) { canSend(generation, original) }) return null
         val actualRequest = if (feature == null) request else request.copy(incarnation = feature.incarnation,
             intent = if (request.operation in setOf(SessionControl.Operation.STATUS, SessionControl.Operation.START) &&
-                request.cancelTrigger == null && request.cancelActivation == null) feature.intent() else null,
+                request.cancelTrigger == null && request.cancelActivation == null) request.intent ?: feature.intent() else null,
             presentation = feature.presentation)
         val observation = controlObservation(request.operation)
         return try {
