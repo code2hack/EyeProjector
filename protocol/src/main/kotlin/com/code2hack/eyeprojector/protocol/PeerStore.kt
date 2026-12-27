@@ -1,10 +1,15 @@
 package com.code2hack.eyeprojector.protocol
 
 import java.io.File
+import java.lang.ref.WeakReference
 import java.math.BigInteger
+import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
@@ -13,6 +18,8 @@ import java.util.Date
 import java.util.Properties
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.KeyManager
+import javax.net.ssl.KeyManagerFactory
 import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.asn1.x509.Extension
 import org.bouncycastle.asn1.x509.GeneralName
@@ -35,13 +42,31 @@ data class RememberedPeer(val certificate: X509Certificate, val endpoint: PeerEn
 /** One app-private directory, also consumed by the explicitly bootstrapped host. */
 class PeerStore(val directory: File) {
     private class DirectoryState {
-        val identityLock = Any()
+        var identity = WeakReference<IdentityCache>(null)
         var revision = 0L
     }
+
+    private class IdentityCache {
+        var loaded: LoadedIdentity? = null
+    }
+
+    private data class FileVersion(val key: Any?, val size: Long, val modified: FileTime)
+
+    private class LoadedIdentity(
+        val files: Pair<FileVersion, FileVersion>,
+        val certificate: X509Certificate,
+        val privateKey: PrivateKey,
+        val keyManagers: Array<KeyManager>,
+    )
+
     private val state = states.computeIfAbsent(directory.canonicalPath) { DirectoryState() }
     private fun <T> locked(block: () -> T): T = synchronized(state, block)
+    // Live stores share one identity, while the directory registry retains only the pairing revision.
+    private val identity = locked {
+        state.identity.get() ?: IdentityCache().also { state.identity = WeakReference(it) }
+    }
     // Identity files are independent of peer trust; PKCS12 work must not hold the peer-state monitor.
-    private fun <T> identityLocked(block: () -> T): T = synchronized(state.identityLock, block)
+    private fun <T> identityLocked(block: () -> T): T = synchronized(identity, block)
     fun pairingRevision(): Long = locked { state.revision }
     fun cancelPendingPairing(): Unit = locked { state.revision++ }
 
@@ -76,12 +101,29 @@ class PeerStore(val directory: File) {
         } finally { password.fill('\u0000') }
     }
 
-    fun identityCertificate(): X509Certificate = identityLocked {
+    fun identityCertificate(): X509Certificate = localIdentity().certificate
+    internal fun privateKey(): PrivateKey = localIdentity().privateKey
+    internal fun keyManagers(): Array<KeyManager> = localIdentity().keyManagers
+
+    private fun fileVersion(name: String): FileVersion {
+        val attributes = Files.readAttributes(File(directory, name).toPath(), BasicFileAttributes::class.java)
+        return FileVersion(attributes.fileKey(), attributes.size(), attributes.lastModifiedTime())
+    }
+
+    private fun localIdentity(): LoadedIdentity = identityLocked {
+        val files = fileVersion("identity.p12") to fileVersion("password")
+        identity.loaded?.takeIf { it.files == files }?.let { return@identityLocked it }
+        identity.loaded = null
         val password = File(directory, "password").readText().trimEnd().toCharArray()
         try {
             val store = KeyStore.getInstance("PKCS12")
             File(directory, "identity.p12").inputStream().use { store.load(it, password) }
-            return@identityLocked store.getCertificate(store.aliases().nextElement()) as X509Certificate
+            val alias = store.aliases().nextElement()
+            val certificate = store.getCertificate(alias) as X509Certificate
+            val key = store.getKey(alias, password) as PrivateKey
+            val managers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+            managers.init(store, password)
+            LoadedIdentity(files, certificate, key, managers.keyManagers).also { identity.loaded = it }
         } finally { password.fill('\u0000') }
     }
 

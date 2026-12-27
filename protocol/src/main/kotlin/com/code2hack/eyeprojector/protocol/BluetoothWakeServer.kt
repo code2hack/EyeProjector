@@ -29,6 +29,8 @@ class BluetoothWakeServer(
         running = original
         listener.execute {
             try {
+                // Prepare the local key before accepting a socket, including after a paired restart.
+                PeerProof.privateKey(store)
                 listen().use { server ->
                     synchronized(this) {
                         if (running !== original) return@execute
