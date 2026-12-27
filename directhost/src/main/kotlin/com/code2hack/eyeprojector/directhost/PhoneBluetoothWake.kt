@@ -82,15 +82,17 @@ internal class PhoneBluetoothWake(
     ) {
         val original = Pending(directive, incarnation)
         synchronized(this) {
-            replaceOwner(Owner(directive.activationId, directive.ownerEpoch, incarnation))
+            val changed = replaceOwner(Owner(directive.activationId, directive.ownerEpoch, incarnation))
+            if (changed && route != null) client.prepare()
             clearPending()
             pending = original
             original.timeout = deadlines.schedule({ fallback(original) }, 300, TimeUnit.MILLISECONDS)
         }
         // Binder dispatch only submits the original request. A stalled stream writer cannot delay the timer.
-        if (route?.wake(directive, incarnation) { awake ->
-                if (awake) confirmed(original) else fallback(original)
-            } != true) fallback(original)
+        val submitted = route?.wake(directive, incarnation) { awake ->
+            if (awake) confirmed(original) else fallback(original)
+        }
+        if (submitted != true) fallback(original)
     }
 
     /** Only the presentation already admitted by the activation engine on this control turn. */

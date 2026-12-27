@@ -9,6 +9,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 open class Context(val adapter: BluetoothAdapter) {
+    lateinit var filesDir: java.io.File
     val applicationContext get() = this
     val packageName = "fixture"
     val power = PowerManager()

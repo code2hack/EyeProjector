@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicReference
 internal class ReceiverActivity
 
 /** Real endpoints, certificates, activation store and screen-wake route. Android radio, UI and power
- * are modeled. The media connection is deliberately absent so delivery cannot depend on its progress. */
+ * are modeled. The media writer runs on a captured stream without a video decoder. */
 class BluetoothWakeTest {
     @get:Rule val folder = TemporaryFolder()
 
@@ -44,7 +44,7 @@ class BluetoothWakeTest {
         val feature = ReceiverActivationStore(folder.newFile().also { it.delete() })
         val incarnation = feature.startIncarnation()
         val wake = ReceiverWake(glasses, feature) { false }
-        lateinit var owner: ReceiverSessionOwner
+        val owner: ReceiverSessionOwner
         val sender: PhoneBluetoothWake
         val receiver: ReceiverBluetoothWake
         val phoneButton: BluetoothWakeButton
@@ -56,7 +56,8 @@ class BluetoothWakeTest {
         val power = ProjectionVideoPower()
         var bindingCurrent = true
         val sent = mutableListOf<ActivationDirective>()
-        var onSend: (Frame) -> Unit = { owner.session!!.receive(it) }
+        var onSend: (Frame) -> Unit = ::receive
+        private fun receive(frame: Frame) = owner.session!!.receive(frame)
         val route = PhoneHidOriginal(object : IPhoneInputSession {
             override fun asBinder(): android.os.IBinder? = null
             override fun active() = bindingCurrent
@@ -277,6 +278,33 @@ class BluetoothWakeTest {
         await { "BT_ACK" in Log.wake }
         assertEquals(1, pair.glasses.launches.size)
         assertFalse("WIFI_AWAKE" in Log.wake)
+    }
+
+    @Test fun blockedWriteCannotBlockTheTimerOrRepeatTheWakeAfterRelease() = Pair().use { pair ->
+        pair.grant()
+        pair.prepare()
+        pair.attach()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        pair.onSend = { frame ->
+            entered.countDown()
+            check(release.await(5, TimeUnit.SECONDS))
+            pair.owner.session!!.receive(frame)
+        }
+        val writer = Thread { pair.issue(route = pair.route) }.apply { start() }
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            await { "BT_ACK" in Log.wake }
+            assertTrue(writer.isAlive)
+            pair.wake.sleepObserved()
+        } finally {
+            release.countDown()
+            writer.join(2000)
+        }
+        assertFalse(writer.isAlive)
+        assertEquals(1, Log.wake.count { it == "BT_FALLBACK" })
+        assertEquals(1, pair.glasses.launches.size)
+        assertEquals(pair.current, pair.feature.directive)
     }
 
     @Test fun stopAndReplacementRetireTheOriginalDeadlineAndCallback() = Pair().use { pair ->

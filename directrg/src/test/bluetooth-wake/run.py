@@ -23,16 +23,19 @@ protocol = root / 'protocol/src/main/kotlin/com/code2hack/eyeprojector/protocol'
 phone = root / 'directhost/src/main/kotlin/com/code2hack/eyeprojector/directhost'
 glasses = root / 'directrg/src/main/kotlin/com/code2hack/eyeprojector/directrg'
 test = root / 'directrg/src/test/kotlin'
-files = sorted(p for p in protocol.glob('*.kt') if p.name != 'PairingPanel.kt')
+files = sorted(p for p in protocol.glob('*.kt') if p.name not in ['PairingPanel.kt', 'LanPairing.kt'])
 files += [phone / n for n in ['PhoneBluetoothWake.kt', 'StreamWakeDelivery.kt', 'input/PhoneHidOriginal.kt',
-                               'input/PhoneHidRoute.kt', 'ProjectionVideoPower.kt']]
+                               'input/PhoneHidRoute.kt', 'ProjectionVideoPower.kt', 'PhoneSessionController.kt',
+                               'SessionController.kt', 'SessionAttemptStore.kt', 'ProjectionDisplayState.kt',
+                               'adb/PhoneAdbRequests.kt', 'UserControls.kt']]
+files += sorted((phone / 'activation').glob('*.kt'))
 files += [root / 'directhost/src/test/mode-routing/doubles' / n for n in ['Binder.kt', 'InputBinder.kt']]
 files += [glasses / (n + '.kt') for n in [
     'ReceiverBluetoothWake', 'ReceiverWake', 'ReceiverActivationStore', 'ReceiverSessionOwner',
     'PairedSessionClient', 'SessionAttachment', 'ProjectionSession', 'RetainedVideoOutput',
     'OrderedControlDispatcher', 'LatestHeadPointer', 'SurfaceDecoder', 'VideoReadiness', 'SessionStatusWriter',
 ]]
-files += sorted(p for p in (test / 'android').rglob('*.kt') if p.name != 'Log.kt')
+files += sorted(p for p in (test / 'android').rglob('*.kt') if p.name not in ['Log.kt', 'Handler.kt'])
 files += sorted((test / 'org/json').glob('*.kt'))
 files += [root / 'directhost/src/test/adapter/doubles/Annotation.kt', suite.parent / 'wake/doubles/Power.kt']
 files += sorted(suite.rglob('*.kt'))
@@ -68,7 +71,8 @@ commands = {
                 '-no-stdlib', '-no-reflect', '-jvm-target', '17', '-classpath', testcp,
                 '-Xfriend-paths=' + str(helpers), '-d', str(jar)] + list(map(str, snapshots)),
     'run': ['java', '-cp', str(jar) + os.pathsep + testcp, 'org.junit.runner.JUnitCore',
-            'com.code2hack.eyeprojector.directrg.BluetoothWakeTest'],
+            'com.code2hack.eyeprojector.directrg.BluetoothWakeTest',
+            'com.code2hack.eyeprojector.directhost.PhoneWakeTest'],
 }
 result = {
     'head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
@@ -76,7 +80,7 @@ result = {
     'sources': {str(p.relative_to(out)): sha(p) for p in snapshots},
     'dependencies': {str(p): sha(p) for p in deps + [args.helpers_jar, helpers]},
     'commands': commands,
-    'scope': 'Paired host JVM, modeled Android permissions, UI, power and Classic RFCOMM over loopback. No hardware evidence.',
+    'scope': 'Phone activation/controller, receiver writer/owner and paired RFCOMM on host JVM. Android, Binder, backend and LAN boundaries modeled. No hardware evidence.',
 }
 for phase, command in commands.items():
     log = out / (phase + '.log')
