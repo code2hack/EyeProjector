@@ -60,8 +60,9 @@ internal class RokidAdbClient(context: Context) : Closeable {
 
     fun connected(target: Target): Boolean = remote().connected(target.host, target.port)
     fun verify(target: Target, request: UUID) { action("verify", target, request) }
-    /** False means Android requires authorization of this key. Other connection failures throw. */
-    fun connect(target: Target, request: UUID): Boolean = action("connect", target, request) != ADB_PAIRING_REQUIRED
+    /** Null means Android requires authorization of this key. Other connection failures throw. */
+    fun connect(target: Target, request: UUID): AdbWakeResult? =
+        action("connect", target, request).takeUnless { it == ADB_PAIRING_REQUIRED }?.let(AdbWakeResult::valueOf)
     fun pair(target: Target, code: String) {
         try {
             remote().pair(target.host, target.port, code)
@@ -70,10 +71,7 @@ internal class RokidAdbClient(context: Context) : Closeable {
         }
     }
     fun checkHelper(target: Target, request: UUID): String = action("helper", target, request)
-    fun openTcp(target: Target, request: UUID): Target {
-        action("tcp", target, request)
-        return Target(target.address, 5555)
-    }
+    fun openTcp(target: Target, request: UUID): AdbWakeResult = AdbWakeResult.valueOf(action("tcp", target, request))
 
     override fun close() {
         synchronized(lock) {

@@ -32,6 +32,7 @@ class RokidAdbService : Service() {
     }
     private var currentAddress: String? = null
     private var currentPort = 0
+    private val wake = RokidAdbWake(::shell)
 
     private val binder = object : IRokidAdb.Stub() {
         @Synchronized override fun connected(address: String, port: Int): Boolean =
@@ -56,10 +57,10 @@ class RokidAdbService : Service() {
                 val request = UUID.fromString(requestId)
                 if (action == "connect") {
                     connect(address, port, request)
-                    return ""
+                    return wake.setup(request).name
                 }
                 if (!connected(address, port)) throw IOException("ADB disconnected.")
-                verify(request)
+                wake.verify(request)
                 return when (action) {
                     "verify" -> ""
                     "helper" -> {
@@ -82,7 +83,7 @@ class RokidAdbService : Service() {
                                 }
                             }
                         }
-                        ""
+                        wake.setup(request).name
                     }
                     else -> throw IllegalArgumentException("Unknown ADB action.")
                 }
@@ -106,20 +107,13 @@ class RokidAdbService : Service() {
         manager.disconnect()
         if (!manager.connect(address, port)) throw IOException("The Rokid ADB connection timed out.")
         try {
-            verify(request)
+            wake.verify(request)
             currentAddress = address
             currentPort = port
         } catch (error: Exception) {
             manager.disconnect()
             throw error
         }
-    }
-
-    private fun verify(request: UUID) {
-        val result = shell("am broadcast --user current -a com.code2hack.eyeprojector.directrg.ADB_SETUP_IDENTITY " +
-            "-n com.code2hack.eyeprojector.directrg/.AdbSetupIdentityReceiver")
-        if (!result.contains("data=\"$request\""))
-            throw IOException("This ADB connection could not be verified against the paired EyeProjector.")
     }
 
     private fun shell(command: String): String {

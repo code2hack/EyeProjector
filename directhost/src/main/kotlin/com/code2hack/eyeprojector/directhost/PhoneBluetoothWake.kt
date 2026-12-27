@@ -60,6 +60,10 @@ internal class PhoneBluetoothWake(
         else if (owner != null && radio.enabled) client.prepare()
     }
 
+    @Synchronized fun prepareAfterAdbSetup() {
+        if (owner != null && radio.enabled && radio.permitted()) client.prepare()
+    }
+
     @Synchronized fun deliver(
         previous: ActivationDirective,
         directive: ActivationDirective,

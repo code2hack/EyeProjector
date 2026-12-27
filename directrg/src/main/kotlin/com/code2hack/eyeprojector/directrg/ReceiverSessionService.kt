@@ -123,7 +123,7 @@ class ReceiverSessionService : Service() {
         wifiLock = lock
         feature = ReceiverActivationStore(File(filesDir, "receiver-activation.properties"))
         tasks = ReceiverTaskRegistry(feature.state.tasks.values)
-        adbSetup = RokidAdbSetup(applicationContext) { owner.openWirelessDebugging() }
+        adbSetup = RokidAdbSetup(applicationContext, { owner.openWirelessDebugging() }, { bluetoothWake.refresh() })
         wake = ReceiverWake(this, feature) { adbSetup.pairingPageRequested }
         pairingOwner = ReceiverPairingOwner.get(this)
         bindPairedPhone()
