@@ -15,11 +15,10 @@ internal class PairedSessionClient(
     private val directory: File,
     private val onState: (SessionState) -> Unit,
     private val onUnavailable: () -> Unit,
-    private val transport: (SessionControl.Request, (Socket) -> Unit) -> SessionState? = { request, opened ->
-        pairedControl(directory, request, opened)
-    },
+    private val transport: ((SessionControl.Request, (Socket) -> Unit) -> SessionState?)? = null,
     private val deliver: (() -> Unit) -> Unit = { it() },
     private val feature: ReceiverActivationStore? = null,
+    private val adb: AdbSetup.Receiver? = null,
 ) : Closeable {
     companion object {
         private const val POLL_INTERVAL_SECONDS = 1L
@@ -29,6 +28,8 @@ internal class PairedSessionClient(
     private val executor = Executors.newSingleThreadScheduledExecutor()
     private val closed = AtomicBoolean()
     private val lock = Any()
+    private val control = SessionControl.Client(directory, adb)
+    private var boundPeer = feature?.state?.peerId
     private var active: Socket? = null
     private var openedAtNs = 0L
     // Transport refreshes retire observations and presentation commands, while explicit
@@ -59,9 +60,9 @@ internal class PairedSessionClient(
     fun mediaLost() = synchronized(lock) { reobserve() }
 
     fun bindPeer(id: String): Boolean = synchronized(lock) {
-        val store = feature ?: return false
-        val changed = store.state.peerId != null && store.state.peerId != id
-        store.bindPeer(id)
+        val changed = boundPeer != null && boundPeer != id
+        feature?.bindPeer(id)
+        boundPeer = id
         if (changed) {
             advanceActivation()
             admission = null
@@ -69,15 +70,33 @@ internal class PairedSessionClient(
             observedActiveEpoch = null
             failedOwners.clear()
             canceledOwners.clear()
-            runCatching { active?.close() }
+            retireControl()
             queuePoll()
         }
         changed
     }
 
+    fun pairingRemoved() = synchronized(lock) {
+        advanceActivation()
+        retireControl()
+    }
+
+    fun networkLost() = synchronized(lock) {
+        generation = generation.copy(observation = generation.observation + 1)
+        retireControl()
+    }
+
+    private fun retireControl() {
+        runCatching { active?.close() }
+        control.close()
+    }
+
     fun connectivityReturned(routeChanged: Boolean) = synchronized(lock) {
         val overdue = active != null && SystemClock.elapsedRealtimeNanos() - openedAtNs >= 2 * POLL_INTERVAL_NS
-        if (routeChanged || controlUnavailable || overdue) reobserve()
+        if (routeChanged || controlUnavailable || overdue) {
+            if (routeChanged) retireControl()
+            reobserve()
+        }
     }
 
     /** Retire an obsolete exchange, including replies already posted to the service thread. */
@@ -85,7 +104,7 @@ internal class PairedSessionClient(
         if (closed.get() || recoveryQueued) return
         generation = generation.copy(observation = generation.observation + 1)
         recoveryQueued = true
-        if (activeCommand?.request?.operation != SessionControl.Operation.STOP) runCatching { active?.close() }
+        if (activeCommand?.request?.operation != SessionControl.Operation.STOP) retireControl()
         queuePoll()
     }
 
@@ -278,14 +297,18 @@ internal class PairedSessionClient(
 
     private fun exchange(request: SessionControl.Request, notify: Boolean = true, original: OwnerCommand? = null,
         generation: Generation = original?.generation ?: synchronized(lock) { this.generation }): SessionState? {
-        if (!synchronized(lock) { canSend(generation, original) }) return null
+        val peerId = synchronized(lock) {
+            if (!canSend(generation, original)) return null
+            boundPeer
+        }
         val actualRequest = if (feature == null) request else request.copy(incarnation = feature.incarnation,
             intent = if (request.operation in setOf(SessionControl.Operation.STATUS, SessionControl.Operation.START) &&
                 request.cancelTrigger == null && request.cancelActivation == null) request.intent ?: feature.intent() else null,
             presentation = feature.presentation)
         val observation = controlObservation(request.operation)
         return try {
-            val state = observedTransport(transport, actualRequest, { socket ->
+            val send = transport ?: { outgoing, opened -> pairedControl(directory, outgoing, opened, adb, control, peerId) }
+            val state = observedTransport(send, actualRequest, { socket ->
                 synchronized(lock) {
                     if (!canSend(generation, original)) {
                         socket.close(); error("Original Receiver command retired")
@@ -363,11 +386,13 @@ internal class PairedSessionClient(
     }
 
     fun close(epoch: String?) {
+        val peerId: String?
         val targets = synchronized(lock) {
             if (!closed.compareAndSet(false, true)) return
+            peerId = boundPeer
             advanceActivation()
             connectWanted = false
-            runCatching { active?.close() }
+            retireControl()
             active = null
             executor.shutdownNow()
             admission?.let { canceling[it.id] = it }
@@ -375,10 +400,11 @@ internal class PairedSessionClient(
                 .map { SessionControl.Request(SessionControl.Operation.STOP, it) }
             (known + canceling.values.map { SessionControl.Request.cancelStart(it.baseline, it.id) }).also { admission = null }
         }
+        val send = transport ?: { request, opened -> pairedControl(directory, request, opened, adb, expectedPeer = peerId) }
         // Each transport retains its existing bound. A failure cannot skip a distinct final target.
         Thread({ targets.forEach { target -> runCatching {
             val observation = controlObservation(target.operation)
-            try { observedTransport(transport, target, {}, observation) }
+            try { observedTransport(send, target, {}, observation) }
             finally { observation?.emit("RESULT", "FINAL_STOP_NO_UI") }
         } } }, "eyeprojector-session-stop").start()
     }
@@ -398,11 +424,16 @@ private class ControlOpen(val observation: ControlObservation, val opened: (Sock
 }
 
 internal fun pairedControl(directory: File, request: SessionControl.Request, opened: (Socket) -> Unit,
-                           adb: AdbSetup.Receiver? = null): SessionState? {
+                           adb: AdbSetup.Receiver? = null, client: SessionControl.Client? = null,
+                           expectedPeer: String? = null): SessionState? {
     val observation = (opened as? ControlOpen)?.observation
     controlTelemetry { observation?.source = "PEER_LOOKUP" }
-    val peer = PeerStore(directory).pairedPeer()
-    if (peer == null) {
+    val peer = try { PeerStore(directory).pairedPeer() } catch (failure: Exception) {
+        client?.close()
+        throw failure
+    }
+    if (peer == null || expectedPeer != null && peer.identityId != expectedPeer) {
+        client?.close()
         controlTelemetry { observation?.outcome = "NO_REMEMBERED_PEER" }
         return null
     }
@@ -411,7 +442,8 @@ internal fun pairedControl(directory: File, request: SessionControl.Request, ope
         observation?.pairingPort = peer.endpoint.pairingPort
         observation?.source = "PAIRED_CONTROL"
     }
-    return SessionControl.exchange(directory, peer, request, adb, opened).also {
+    val state = client?.exchange(peer, request, opened) ?: SessionControl.exchange(directory, peer, request, adb, opened)
+    return state.also {
         controlTelemetry { observation?.authenticated = true }
     }
 }

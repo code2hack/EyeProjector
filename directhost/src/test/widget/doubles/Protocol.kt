@@ -8,6 +8,8 @@ class PeerStore(val directory: File) {
 }
 enum class PeerRole { PHONE }
 class LanPairing(val store: PeerStore, role: PeerRole, val changed: () -> Unit, control: (Socket) -> Unit) {
+    constructor(store: PeerStore, role: PeerRole, changed: () -> Unit, adb: AdbSetup.Phone?,
+                command: (SessionControl.Request) -> SessionState) : this(store, role, changed, {})
     fun start() {}
 }
 class PeerEndpoint(val host:String="unused",val pairingPort:Int=1234)

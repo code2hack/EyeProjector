@@ -11,22 +11,30 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Lifecycle owner used by either panel. Its callbacks run off the Android UI thread. */
-class LanPairing(
+class LanPairing private constructor(
     val store: PeerStore,
     val role: PeerRole,
     private val changed: () -> Unit,
     private val control: ((Socket) -> Unit)?,
+    private val adb: AdbSetup.Phone?,
+    private val command: ((SessionControl.Request) -> SessionState)?,
 ) : Closeable {
     constructor(store: PeerStore, role: PeerRole, changed: () -> Unit) : this(store, role, changed, null)
+    constructor(store: PeerStore, role: PeerRole, changed: () -> Unit, control: ((Socket) -> Unit)?) :
+        this(store, role, changed, control, null, null)
+    constructor(store: PeerStore, role: PeerRole, changed: () -> Unit, adb: AdbSetup.Phone?,
+                command: (SessionControl.Request) -> SessionState) : this(store, role, changed, null, adb, command)
     val codes = PairingCode(SystemClock::elapsedRealtime)
     private val peers = ConcurrentHashMap<String, Pair<DiscoveredPeer, Long>>()
     private val closed = AtomicBoolean()
     private val executor = Executors.newSingleThreadExecutor()
+    private val controls = Executors.newSingleThreadExecutor()
     private val phone = PhonePairingClient(store, executor, ::phoneChanged)
     private val lifecycle = Any()
     private var listener: ServerSocket? = null
     private var discovery: LanDiscovery? = null
-    @Volatile private var activeSocket: Socket? = null
+    private var accepting: Socket? = null
+    private var activeControl: Socket? = null
     @Volatile var status: String = "Looking for the paired device on Wi-Fi or the Phone hotspot"
         private set
     val pairing: Boolean get() = phone.pairing
@@ -46,24 +54,10 @@ class LanPairing(
                     }.also { it.start() }
                     server
                 }
-                if (role == PeerRole.GLASSES || control != null) Thread({
+                if (role == PeerRole.GLASSES || control != null || command != null) Thread({
                     while (!closed.get()) {
                         val socket = runCatching { server.accept() }.getOrNull() ?: break
-                        synchronized(lifecycle) {
-                            if (closed.get()) { socket.close(); return@Thread }
-                            activeSocket = socket
-                        }
-                        try {
-                            socket.use {
-                                if (role == PeerRole.GLASSES) {
-                                    PairingExchange.pairGlasses(it, codes, store, server.localPort)
-                                    status = "Paired with Phone"
-                                } else control?.invoke(it)
-                            }
-                        } catch (_: Exception) {
-                            if (!closed.get() && role == PeerRole.GLASSES) status = "Pairing failed. Use the current code and try again."
-                        }
-                        finally { activeSocket = null; changed() }
+                        accept(socket)
                     }
                 }, "EyeProjector-pairing").start()
                 status = if (store.pairedPeer() == null) "Ready to pair on Wi-Fi or the Phone hotspot" else "Paired; looking for peer"
@@ -73,6 +67,57 @@ class LanPairing(
                 if (!closed.get()) { status = "Pairing unavailable. Reopen EyeProjector and check the network."; changed() }
             }
         }
+    }
+
+    internal fun accept(socket: Socket) {
+        synchronized(lifecycle) {
+            if (closed.get()) return socket.close()
+            accepting = socket
+        }
+        try {
+            if (command != null) {
+                // Authenticate on the original accept thread. Only a verified replacement
+                // can displace an idle reader, and commands stay on one serial lane.
+                val connection = SessionControl.accept(store.directory, socket, adb)
+                synchronized(lifecycle) {
+                    if (closed.get() || socket.isClosed) return connection.close()
+                    runCatching { activeControl?.close() }
+                    activeControl = socket
+                    accepting = null
+                    controls.execute {
+                        try {
+                            connection.use { it.serve(command) }
+                        } catch (_: Exception) {
+                            // A lost connection leaves the listener available for a fresh handshake.
+                        } finally {
+                            synchronized(lifecycle) { if (activeControl === socket) activeControl = null }
+                            changed()
+                        }
+                    }
+                }
+            } else socket.use {
+                if (role == PeerRole.GLASSES) {
+                    PairingExchange.pairGlasses(it, codes, store, socket.localPort)
+                    status = "Paired with Phone"
+                } else control?.invoke(it)
+            }
+        } catch (_: Exception) {
+            if (!closed.get() && role == PeerRole.GLASSES) status = "Pairing failed. Use the current code and try again."
+        } finally {
+            val finished = synchronized(lifecycle) {
+                if (accepting !== socket) false else {
+                    accepting = null
+                    runCatching { socket.close() }
+                    true
+                }
+            }
+            if (finished) changed()
+        }
+    }
+
+    private fun closeSockets() {
+        runCatching { accepting?.close() }
+        runCatching { activeControl?.close() }
     }
 
     private fun discovered(peer: DiscoveredPeer) {
@@ -102,14 +147,18 @@ class LanPairing(
     fun cancelPairing(attempt: PairingAttempt?) = phone.cancel(attempt)
 
     fun forget() {
-        runCatching { activeSocket?.close() }
-        store.forget(); codes.rotate(); status = "Unpaired"; changed()
+        synchronized(lifecycle) {
+            closeSockets()
+            store.forget(); codes.rotate(); status = "Unpaired"
+        }
+        changed()
     }
 
     override fun close() {
         synchronized(lifecycle) {
             closed.set(true); phone.close()
-            runCatching { activeSocket?.close() }; runCatching { listener?.close() }
+            closeSockets(); runCatching { listener?.close() }
+            controls.shutdown()
             discovery?.close(); executor.shutdownNow()
         }
     }
