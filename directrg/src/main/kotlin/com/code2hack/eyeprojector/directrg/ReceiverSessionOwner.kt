@@ -163,12 +163,17 @@ internal class ReceiverSessionOwner(
             disconnect(notifyPeer = false)
         }
     }
+    fun pairingRemoved() = client.pairingRemoved()
+    fun networkLost() = client.networkLost()
     fun networkRestored(routeChanged: Boolean) {
         if (closed) return
         if (routeChanged) {
             attachment.networkRestored()
             // Retirement of a superseded connection already requests a fresh observation.
-            if (session?.networkRestored() == true) return
+            if (session?.networkRestored() == true) {
+                client.networkLost()
+                return
+            }
         }
         client.connectivityReturned(routeChanged)
     }

@@ -71,7 +71,7 @@ class ReceiverSessionService : Service() {
     private var destroying = false
     private var powerReceiverRegistered = false
     private var networkRegistered = false
-    private val networkCallback = WifiRouteCallback { routeChanged ->
+    private val networkCallback = WifiRouteCallback({ if (!destroying) owner.networkLost() }) { routeChanged ->
         if (!destroying) owner.networkRestored(routeChanged)
     }
     private var lastInteractive: Boolean? = null
@@ -100,7 +100,11 @@ class ReceiverSessionService : Service() {
     } }
 
     private fun bindPairedPhone() {
-        val peer = pairingOwner.pairing.store.pairedPeer() ?: return
+        val peer = pairingOwner.pairing.store.pairedPeer()
+        if (peer == null) {
+            if (::owner.isInitialized) owner.pairingRemoved()
+            return
+        }
         if (::owner.isInitialized) owner.bindPeer(peer.identityId)
         else feature.bindPeer(peer.identityId)
     }
@@ -141,9 +145,8 @@ class ReceiverSessionService : Service() {
             { source, input -> originalService.get()?.authenticatedControl(source, input) },
             feature = feature, wake = wake::request, cameraOwner = cameras,
             clientFactory = { state, unavailable ->
-                PairedSessionClient(directory, state, unavailable, { request, opened ->
-                    pairedControl(directory, request, opened, adbSetup)
-                }, { action -> originalMain.post { action() } }, feature)
+                PairedSessionClient(directory, state, unavailable,
+                    deliver = { action -> originalMain.post { action() } }, feature = feature, adb = adbSetup)
             }, interactiveState = ::interactiveState)
         bluetoothWake = ReceiverBluetoothWake(this, pairingOwner.pairing.store, main, owner)
         @Suppress("UnspecifiedRegisterReceiverFlag")
