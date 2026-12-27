@@ -11,6 +11,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Handler
@@ -61,6 +65,20 @@ class ReceiverSessionService : Service() {
     private var pendingUnpairedStop = false
     private var destroying = false
     private var powerReceiverRegistered = false
+    private var networkRegistered = false
+    private val wifiNetworks = mutableSetOf<Network>()
+    private var wifiLost = false
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (destroying || !wifiNetworks.add(network) || wifiNetworks.size != 1) return
+            owner.networkRestored(routeChanged = wifiLost)
+            wifiLost = false
+        }
+
+        override fun onLost(network: Network) {
+            if (wifiNetworks.remove(network) && wifiNetworks.isEmpty()) wifiLost = true
+        }
+    }
     private var lastInteractive: Boolean? = null
     private fun interactiveState() = getSystemService(PowerManager::class.java).isInteractive
     private fun reconcilePower() {
@@ -126,6 +144,10 @@ class ReceiverSessionService : Service() {
         reconcilePower()
         startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         updateResources(); owner.start(); main.post(reconcile)
+        // A Phone hotspot can be a local-only network even when another route is the default.
+        val wifi = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+        getSystemService(ConnectivityManager::class.java).registerNetworkCallback(wifi, networkCallback, main)
+        networkRegistered = true
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -247,9 +269,13 @@ class ReceiverSessionService : Service() {
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
     }
     override fun onDestroy() {
+        destroying = true
+        if (networkRegistered) {
+            getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkCallback)
+            networkRegistered = false
+        }
         if (powerReceiverRegistered) { unregisterReceiver(powerReceiver); powerReceiverRegistered = false }
         adbSetup.close()
-        destroying = true
         main.removeCallbacks(reconcile)
         val physical = ::cameras.isInitialized && (cameras.hasResources() ||
             ::owner.isInitialized && owner.hasCameraRetirementDuty())

@@ -1,5 +1,6 @@
 package com.code2hack.eyeprojector.directrg
 
+import android.os.SystemClock
 import com.code2hack.eyeprojector.protocol.*
 import java.io.Closeable
 import java.io.File
@@ -29,12 +30,16 @@ internal class PairedSessionClient(
     private val closed = AtomicBoolean()
     private val lock = Any()
     private var active: Socket? = null
-    private var commandGeneration = 0L
+    private var openedAtNs = 0L
+    // Transport refreshes retire observations and presentation commands, while explicit
+    // cancellation or a successor launch also retires commands for the previous activation.
+    private data class Generation(val activation: Long = 0, val observation: Long = 0)
+    private var generation = Generation()
     private data class Attempt(val id: String = UUID.randomUUID().toString(), var baseline: String = "", var owner: String? = null)
     // Allocate before even the automatic first STATUS can open a transport.
     private var admission: Attempt? = Attempt()
-    private data class OwnerCommand(val request: SessionControl.Request, val attempt: Attempt?, val generation: Long)
-    private data class RenderedKey(val epoch: String, val admissionId: String, val generation: Long)
+    private data class OwnerCommand(val request: SessionControl.Request, val attempt: Attempt?, val generation: Generation)
+    private data class RenderedKey(val epoch: String, val admissionId: String, val generation: Generation)
     private val pendingRendered = mutableSetOf<RenderedKey>()
     private val failedOwners = mutableSetOf<String>()
     private var activeCommand: OwnerCommand? = null
@@ -42,25 +47,41 @@ internal class PairedSessionClient(
     private val canceledOwners = mutableSetOf<String>()
     private var observedActiveEpoch: String? = null
     private var connectWanted = false
+    private var pollQueued = false
+    private var recoveryQueued = false
+    private var controlUnavailable = false
     private data class FeatureCompletion(val trigger: String?, val activation: String?, val complete: () -> Unit)
     private val featureCompletions = mutableListOf<FeatureCompletion>()
 
     fun start() { executor.scheduleWithFixedDelay(::poll, 0, POLL_INTERVAL_SECONDS, TimeUnit.SECONDS) }
 
-    fun mediaLost() {
-        synchronized(lock) {
-            commandGeneration++
-            runCatching { active?.close() }
-        }
+    fun mediaLost() = synchronized(lock) { reobserve() }
+
+    fun connectivityReturned(routeChanged: Boolean) = synchronized(lock) {
+        val overdue = active != null && SystemClock.elapsedRealtimeNanos() - openedAtNs >= 2 * POLL_INTERVAL_NS
+        if (routeChanged || controlUnavailable || overdue) reobserve()
+    }
+
+    /** Retire an obsolete exchange, including replies already posted to the service thread. */
+    private fun reobserve() {
+        if (closed.get() || recoveryQueued) return
+        generation = generation.copy(observation = generation.observation + 1)
+        recoveryQueued = true
+        if (activeCommand?.request?.operation != SessionControl.Operation.STOP) runCatching { active?.close() }
+        queuePoll()
+    }
+
+    private fun advanceActivation() {
+        generation = Generation(activation = generation.activation + 1)
     }
 
     fun connect() {
         synchronized(lock) {
             if (closed.get()) return
-            commandGeneration++
+            advanceActivation()
             connectWanted = true
             if (admission == null) admission = Attempt()
-            executor.execute(::poll)
+            queuePoll()
         }
     }
 
@@ -70,25 +91,44 @@ internal class PairedSessionClient(
             val attempt = admission ?: Attempt().also { admission = it }
             val newTrigger = feature != null && scope.trigger !in feature.state.triggers
             feature?.launch(scope, attempt.id)
-            if (newTrigger) commandGeneration++
+            if (newTrigger) advanceActivation()
             if (feature == null) connectWanted = true
-            executor.execute(::poll)
+            queuePoll()
         }
     }
-    fun presentationChanged() { synchronized(lock) { if (!closed.get()) executor.execute(::poll) } }
+    fun presentationChanged() = synchronized(lock) { queuePoll() }
+
+    // Sample the latest presentation when the exchange starts. Do not accumulate a poll
+    // per window or power transition behind a blocked connection.
+    private fun queuePoll() {
+        if (closed.get() || pollQueued) return
+        pollQueued = true
+        executor.execute {
+            synchronized(lock) {
+                if (!pollQueued) return@execute
+                pollQueued = false
+            }
+            poll()
+        }
+    }
 
     private fun poll() {
+        val original = synchronized(lock) {
+            // A periodic poll already due on the same lane can satisfy a queued refresh.
+            pollQueued = false
+            recoveryQueued = false
+            generation
+        }
         try { feature?.startIncarnation() } catch (_: Exception) { deliver(onUnavailable); return }
-        val generation = synchronized(lock) { commandGeneration }
         reconcile()
         val attempt = synchronized(lock) {
-            if (closed.get() || generation != commandGeneration) return
+            if (closed.get() || original != generation) return
             (admission ?: Attempt().also { admission = it })
         }
-        val state = exchange(SessionControl.Request.observeAttempt(attempt.id), generation = generation) ?: return
+        val state = exchange(SessionControl.Request.observeAttempt(attempt.id), generation = original) ?: return
         val receipt = state.receipt
         synchronized(lock) {
-            if (closed.get() || generation != commandGeneration || admission !== attempt) return
+            if (closed.get() || original != generation || admission !== attempt) return
             if (receipt?.id != attempt.id || receipt.disposition != AttemptDisposition.OBSERVED) {
                 if (receipt?.disposition in setOf(AttemptDisposition.RETIRED, AttemptDisposition.CANCELED)) admission = null
                 return
@@ -97,7 +137,7 @@ internal class PairedSessionClient(
             connectWanted = false
             attempt.baseline = state.epoch
         }
-        exchange(SessionControl.Request(SessionControl.Operation.START, state.epoch, attempt.id), generation = generation)
+        exchange(SessionControl.Request(SessionControl.Operation.START, state.epoch, attempt.id), generation = original)
     }
 
     private fun reconcile() {
@@ -130,7 +170,7 @@ internal class PairedSessionClient(
                 // A newer peer observation cannot lend its admission to the old Stop.
                 val originalCurrent = epoch != null && (observedActiveEpoch == null || observedActiveEpoch == epoch)
                 if (originalCurrent || current && observedActiveEpoch == null) {
-                    commandGeneration++; connectWanted = false; runCatching { active?.close() }; admission = null
+                    advanceActivation(); connectWanted = false; runCatching { active?.close() }; admission = null
                 }
                 epoch?.let(canceledOwners::add)
                 if (originalCurrent) command(SessionControl.Operation.STOP, epoch!!)
@@ -140,7 +180,7 @@ internal class PairedSessionClient(
             return listOfNotNull(epoch)
         }
         val targets = synchronized(lock) {
-            commandGeneration++
+            advanceActivation()
             connectWanted = false
             runCatching { active?.close() }
             admission?.let { canceling[it.id] = it }
@@ -165,7 +205,7 @@ internal class PairedSessionClient(
     fun command(operation: SessionControl.Operation, epoch: String) {
         synchronized(lock) {
             if (closed.get()) return
-            val original = OwnerCommand(SessionControl.Request(operation, epoch, admission?.id.orEmpty()), admission, commandGeneration)
+            val original = OwnerCommand(SessionControl.Request(operation, epoch, admission?.id.orEmpty()), admission, generation)
             val rendered = if (operation == SessionControl.Operation.RENDERED)
                 RenderedKey(epoch, original.request.startEpoch, original.generation) else null
             if (rendered != null && (epoch in failedOwners || !pendingRendered.add(rendered))) return
@@ -189,7 +229,8 @@ internal class PairedSessionClient(
 
     /** A direct Stop owns its epoch; passive polling may replace only its observation admission. */
     private fun commandCurrent(original: OwnerCommand): Boolean =
-        !closed.get() && original.generation == commandGeneration &&
+        !closed.get() && original.generation.activation == generation.activation &&
+            (original.generation == generation || original.request.operation in setOf(SessionControl.Operation.STOP, SessionControl.Operation.FAILED)) &&
             (original.request.operation == SessionControl.Operation.FAILED ||
                 if (feature != null && original.request.operation == SessionControl.Operation.STOP)
                     observedActiveEpoch == null || observedActiveEpoch == original.request.epoch
@@ -197,9 +238,17 @@ internal class PairedSessionClient(
                     (original.request.operation !in setOf(SessionControl.Operation.CONNECTING, SessionControl.Operation.RENDERED) ||
                         original.request.epoch !in failedOwners))
 
+    private fun canSend(stamp: Generation, original: OwnerCommand?): Boolean =
+        if (original == null) !closed.get() && stamp == generation else commandCurrent(original)
+
+    private fun canObserve(stamp: Generation, original: OwnerCommand?): Boolean =
+        stamp == generation && canSend(stamp, original) &&
+            (original == null || original.attempt === admission ||
+                feature != null && original.request.operation == SessionControl.Operation.STOP)
+
     private fun exchange(request: SessionControl.Request, notify: Boolean = true, original: OwnerCommand? = null,
-        generation: Long = original?.generation ?: synchronized(lock) { commandGeneration }): SessionState? {
-        if (closed.get() || synchronized(lock) { generation != commandGeneration }) return null
+        generation: Generation = original?.generation ?: synchronized(lock) { this.generation }): SessionState? {
+        if (!synchronized(lock) { canSend(generation, original) }) return null
         val actualRequest = if (feature == null) request else request.copy(incarnation = feature.incarnation,
             intent = if (request.operation in setOf(SessionControl.Operation.STATUS, SessionControl.Operation.START) &&
                 request.cancelTrigger == null && request.cancelActivation == null) feature.intent() else null,
@@ -208,13 +257,18 @@ internal class PairedSessionClient(
         return try {
             val state = observedTransport(transport, actualRequest, { socket ->
                 synchronized(lock) {
-                    if (closed.get() || generation != commandGeneration || original != null && !commandCurrent(original)) {
+                    if (!canSend(generation, original)) {
                         socket.close(); error("Original Receiver command retired")
                     }
                     active = socket
+                    openedAtNs = SystemClock.elapsedRealtimeNanos()
                     activeCommand = original
                 }
-            }, observation) ?: return null
+            }, observation)
+            if (state == null) {
+                synchronized(lock) { if (generation == this.generation) controlUnavailable = true }
+                return null
+            }
             val current = synchronized(lock) {
                 val receipt = state.receipt
                 val canceled = canceling[request.startEpoch]
@@ -222,15 +276,14 @@ internal class PairedSessionClient(
                     if (canceled != null) {
                         receipt.owner?.let { canceled.owner = it; canceledOwners.add(it) }
                         if (receipt.disposition == AttemptDisposition.CANCELED) canceling.remove(canceled.id)
-                    } else admission?.takeIf { it.id == receipt.id }?.let { attempt ->
+                    } else admission?.takeIf { generation == this.generation && it.id == receipt.id }?.let { attempt ->
                         receipt.owner?.let { attempt.owner = it }
                         if (attempt.baseline.isEmpty() && state.phase != SessionPhase.UNKNOWN) attempt.baseline = receipt.owner ?: state.epoch
                     }
                 }
-                if (closed.get() || generation != commandGeneration || original != null &&
-                    (!commandCurrent(original) ||
-                        (feature == null || original.request.operation != SessionControl.Operation.STOP) && original.attempt !== admission)) false
+                if (!canObserve(generation, original)) false
                 else {
+                    controlUnavailable = false
                     feature?.accept(state.activation)
                     if (state.phase != SessionPhase.UNKNOWN) observedActiveEpoch = state.epoch.takeIf { state.phase.active }
                     true
@@ -251,6 +304,7 @@ internal class PairedSessionClient(
             }, observation, original)
             state
         } catch (error: Exception) {
+            synchronized(lock) { if (generation == this.generation) controlUnavailable = true }
             controlTelemetry { if (observation?.failure !== error) observation?.clientFailure = error }
             if (notify || feature == null) dispatch(generation, onUnavailable, observation, original)
             null
@@ -260,17 +314,15 @@ internal class PairedSessionClient(
         }
     }
 
-    private fun deliveryDisposition(generation: Long, original: OwnerCommand? = null): String = synchronized(lock) {
+    private fun deliveryDisposition(generation: Generation, original: OwnerCommand? = null): String = synchronized(lock) {
         when {
             closed.get() -> "CLOSED"
-            generation != commandGeneration || original != null &&
-                (!commandCurrent(original) ||
-                    (feature == null || original.request.operation != SessionControl.Operation.STOP) && original.attempt !== admission) -> "STALE"
+            !canObserve(generation, original) -> "STALE"
             else -> "CURRENT"
         }
     }
 
-    private fun dispatch(generation: Long, action: () -> Unit, observation: ControlObservation?, original: OwnerCommand? = null) {
+    private fun dispatch(generation: Generation, action: () -> Unit, observation: ControlObservation?, original: OwnerCommand? = null) {
         deliver {
             val disposition = deliveryDisposition(generation, original)
             val current = disposition == "CURRENT"
@@ -283,7 +335,7 @@ internal class PairedSessionClient(
     fun close(epoch: String?) {
         val targets = synchronized(lock) {
             if (!closed.compareAndSet(false, true)) return
-            commandGeneration++
+            advanceActivation()
             connectWanted = false
             runCatching { active?.close() }
             active = null

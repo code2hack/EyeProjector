@@ -17,6 +17,45 @@ import java.util.concurrent.LinkedBlockingQueue
 
 /** Real client executor/cancellation with modeled network admission; TLS is tested in protocol. */
 class PairedSessionClientTest {
+    @Test fun networkReturnCoalescesQueuedPollsWithoutDiscardingTheOriginalStop() = controlLogs { logs ->
+        val directory = java.nio.file.Files.createTempDirectory("paired-reobserve-stop-").toFile()
+        val feature = ReceiverActivationStore(directory.resolve("feature"))
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        val observed = CountDownLatch(1)
+        val status = java.util.concurrent.atomic.AtomicInteger()
+        val client = PairedSessionClient(directory, { observed.countDown() }, {}, { request, opened ->
+            when (request.operation) {
+                SessionControl.Operation.RENDERED -> {
+                    opened(Socket())
+                    started.countDown()
+                    check(release.await(3, TimeUnit.SECONDS))
+                }
+                SessionControl.Operation.STOP -> if (request.epoch == "original") stopped.countDown()
+                SessionControl.Operation.STATUS -> status.incrementAndGet()
+                else -> Unit
+            }
+            SessionState("original", SessionPhase.INACTIVE)
+        }, feature = feature)
+        try {
+            client.command(SessionControl.Operation.RENDERED, "original")
+            assertTrue(started.await(2, TimeUnit.SECONDS))
+            client.disconnect("original")
+            repeat(20) {
+                client.connectivityReturned(routeChanged = true)
+                client.presentationChanged()
+            }
+            release.countDown()
+            assertTrue(stopped.await(2, TimeUnit.SECONDS))
+            assertTrue(observed.await(2, TimeUnit.SECONDS))
+            val executor = client.javaClass.getDeclaredField("executor").apply { isAccessible = true }
+                .get(client) as java.util.concurrent.ScheduledExecutorService
+            executor.submit {}.get(2, TimeUnit.SECONDS)
+            assertEquals(1, status.get())
+        } finally { release.countDown(); closeObserved(client, logs); directory.deleteRecursively() }
+    }
+
     @Test fun mediaLossFencesQueuedOwnerRepliesAndReobservesSameWorkspace() = controlLogs { logs ->
         val delivery = LinkedBlockingQueue<() -> Unit>()
         val reported = mutableListOf<SessionState>()

@@ -23,10 +23,14 @@ internal class SessionAttachment {
         return true
     }
 
-    fun retry(original: String, nowNs: Long = System.nanoTime()) {
+    fun retry(original: String, nowNs: Long = System.nanoTime(), immediate: Boolean = false) {
         if (epoch != original || original in consumed) return
         retryEpoch = original
-        retryAfterNs = nowNs + PairedSessionClient.POLL_INTERVAL_NS
+        retryAfterNs = if (immediate) nowNs else nowNs + PairedSessionClient.POLL_INTERVAL_NS
+    }
+
+    fun networkRestored() {
+        if (retryEpoch != null) retryAfterNs = System.nanoTime()
     }
 
     fun release(): String? = epoch.also { original ->
