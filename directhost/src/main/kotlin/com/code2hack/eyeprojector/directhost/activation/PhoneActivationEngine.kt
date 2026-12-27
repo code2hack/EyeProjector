@@ -80,7 +80,7 @@ internal class PhoneActivationEngine(
     fun bindPeer(id: String) {
         if (journal.peerId != null && journal.peerId != id) {
             journal.current?.takeIf { it.desired }?.let { cancel(it.id) }
-            save(journal.copy(peerId = id, incarnation = null, triggerGeneration = 0, legacyReceiverSequence = null,
+            save(journal.copy(peerId = id, incarnation = null, triggerGeneration = 0, orderedReceiver = false, migratedKeys = emptySet(),
                 triggers = emptyMap(), retiredLegacy = emptySet(), consumedControls = emptySet()))
             presentation = null
             inputPresentation = null
@@ -130,7 +130,7 @@ internal class PhoneActivationEngine(
         current = DesiredActivation(id, goal = if (demandId == null) ActivationGoal.USABLE else ActivationGoal.PROJECTED,
             demandId = demandId),
         aliases = emptyMap(), triggers = emptyMap(), consumedControls = emptySet(),
-        retiredLegacy = if (journal.triggerGeneration == 0L) journal.retiredLegacy + journal.triggers.keys else emptySet())
+        retiredLegacy = if (!journal.orderedReceiver) journal.retiredLegacy + journal.triggers.keys else emptySet())
 
     /** Original observed native NONE, never pointer absence or setup UNKNOWN. Writer lane only. */
     fun observeHidWake(wake: HidWakeRequest, wakeAlreadyIssued: Boolean = false): Boolean {
@@ -283,9 +283,7 @@ internal class PhoneActivationEngine(
         if (id in journal.triggers) return false
         val generation = ReceiverGeneration.sequence(id)
         return if (generation == null) {
-            journal.triggerGeneration == 0L && id !in journal.retiredLegacy && journal.legacyReceiverSequence?.let {
-                (journal.incarnation?.sequence ?: 0L) > it
-            } != false
+            !journal.orderedReceiver && id !in journal.retiredLegacy && id !in journal.migratedKeys
         } else generation > journal.triggerGeneration
     }
 
@@ -298,9 +296,11 @@ internal class PhoneActivationEngine(
                 (ReceiverGeneration.sequence(trigger)?.let { it > acknowledged } ?: (generation == 0L))
         }
         val bindings = active + (id to binding)
-        val legacy = if (generation == 0L && value.triggerGeneration == 0L)
+        val legacy = if (generation == 0L && !value.orderedReceiver)
             value.retiredLegacy + (value.triggers.keys - bindings.keys) else emptySet()
+        val ordered = value.orderedReceiver || generation > 0L
         return value.copy(triggers = bindings, triggerGeneration = maxOf(generation, value.triggerGeneration),
+            orderedReceiver = ordered, migratedKeys = if (ordered) emptySet() else value.migratedKeys,
             retiredLegacy = legacy, consumedControls = value.consumedControls.filterTo(mutableSetOf()) {
                 it.id == value.current?.id || it.id == value.current?.attempt || it.id in bindings
             })
@@ -319,7 +319,7 @@ internal class PhoneActivationEngine(
             legacyReplyRevision = null
             return
         }
-        if (journal.triggerGeneration > 0) return
+        if (journal.orderedReceiver) return
         // Older receivers treat every increase as a wake. Their last presentation is the
         // authoritative visible revision. A fresh explicit request advances past our reservation.
         val known = request.presentation?.takeIf {
@@ -358,6 +358,9 @@ internal class PhoneActivationEngine(
             return reply(core.state(), request.cancelTrigger?.triggerId).let { it.copy(activation = it.activation?.copy(cancelAcknowledged = request.cancelActivation?.activationId)) }
         }
         if (request.incarnation != null && request.incarnation != journal.incarnation) return reply(core.state(), incoming?.triggerId)
+        if (!journal.orderedReceiver && ReceiverGeneration.sequence(request.startEpoch) != null) {
+            save(journal.copy(orderedReceiver = true, retiredLegacy = emptySet(), migratedKeys = emptySet()))
+        }
         if (incoming != null) {
             val old = journal.triggers[incoming.triggerId]
             if (old?.canceled == true || old?.activation in journal.canceled) return reply(core.state(), incoming.triggerId)

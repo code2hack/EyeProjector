@@ -74,8 +74,13 @@ internal class ReceiverActivationStore(private val file: File) {
         }
         if (scope.issued || scope.trigger == state.retiredTrigger) return
         val next = Math.addExact(state.sequence, 1)
+        // An acknowledgement covers a prefix of launches. A later receipt cannot
+        // close an earlier hole while its original mapping or cancellation is unknown.
+        val firstPending = state.triggers.values.filter { !it.acknowledged && (it.canceled || it.activation == null) }
+            .mapNotNull { ReceiverGeneration.sequence(it.wireId) }.minOrNull()
         val acknowledged = state.triggers.values.filter { it.activation != null || it.acknowledged }
-            .maxOfOrNull { ReceiverGeneration.sequence(it.wireId) ?: 0 } ?: 0
+            .mapNotNull { ReceiverGeneration.sequence(it.wireId) }
+            .filter { firstPending == null || it < firstPending }.maxOrNull() ?: 0L
         val wireId = ReceiverGeneration.launch(next, acknowledged)
         save(state.copy(currentTrigger = scope.trigger, sequence = next,
             triggers = state.triggers + (scope.trigger to ReceiverTrigger(scope, admission, wireId = wireId))))

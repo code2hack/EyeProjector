@@ -22,7 +22,7 @@ class SessionController(
         val stopOwner: String? = null, val stopUnresolved: Boolean = false,
         val generation: Long = 0, val retiredAdmission: String? = null, val retiredCanceled: Boolean = false,
         val peerId: String? = null,
-        val retiredLegacy: Set<String> = emptySet(), val migratedLegacy: Boolean = false,
+        val retiredLegacy: Set<String> = emptySet(), val migratedKeys: Set<String> = emptySet(),
     )
     private var current = SessionState(newEpoch(), initialPhase)
     private var backendStarted = false
@@ -37,7 +37,7 @@ class SessionController(
     private var retiredAdmission = initialCorrelation.retiredAdmission
     private var retiredCanceled = initialCorrelation.retiredCanceled
     private var retiredLegacy = initialCorrelation.retiredLegacy
-    private var migratedLegacy = initialCorrelation.migratedLegacy
+    private var migratedKeys = initialCorrelation.migratedKeys
     private var lastRefresh: RefreshContext? = null
     private var stopOwner = initialCorrelation.stopOwner
     private var stopUnresolved = initialCorrelation.stopUnresolved
@@ -46,7 +46,7 @@ class SessionController(
     private var retentionFailed = false
 
     private fun correlation() = Correlation(actualOwner(), ownerBase, attempts, stopOwner, stopUnresolved,
-        generation, retiredAdmission, retiredCanceled, peerId, retiredLegacy, migratedLegacy)
+        generation, retiredAdmission, retiredCanceled, peerId, retiredLegacy, migratedKeys)
 
     /** The desired state remains retryable after an irreversible backend observation. */
     private fun retain(): Boolean = try {
@@ -70,7 +70,7 @@ class SessionController(
             retiredAdmission = null
             retiredCanceled = false
             retiredLegacy = emptySet()
-            migratedLegacy = false
+            migratedKeys = emptySet()
             attempts = attempts.filter { (key, binding) -> binding.canceled || key == actualOwner() }
         }
         peerId = id
@@ -106,7 +106,7 @@ class SessionController(
         if (binding.retired) {
             val previous = attempts[id]
             attempts = attempts - id
-            if (generation == 0L && !migratedLegacy && previous?.owner != id && ReceiverGeneration.sequence(id) == null)
+            if (generation == 0L && previous?.owner != id && ReceiverGeneration.sequence(id) == null)
                 retiredLegacy = retiredLegacy + id
             if (ReceiverGeneration.sequence(id)?.let { it < generation } != true) {
                 retiredAdmission = id
@@ -134,14 +134,14 @@ class SessionController(
         val existing = attempts[id]
         if (existing != null) return record(id, refresh(existing))
         val incoming = ReceiverGeneration.sequence(id)
-        if (id == retiredAdmission || id in retiredLegacy || incoming != null && incoming <= generation ||
-            incoming == null && (generation > 0 || migratedLegacy) && baseline.isEmpty()) {
+        if (id == retiredAdmission || id in retiredLegacy || id in migratedKeys ||
+            incoming != null && incoming <= generation || incoming == null && generation > 0 && baseline.isEmpty()) {
             return Binding(baseline, null, canceled = id == retiredAdmission && retiredCanceled, retired = true)
         }
         if (incoming != null) {
             generation = incoming
             retiredLegacy = emptySet()
-            migratedLegacy = false
+            migratedKeys = emptySet()
             // A newer observation supersedes the older receiver admission. Keep pending
             // cancellation and the backend itself until verified release.
             for ((previous, binding) in attempts) {
@@ -204,7 +204,7 @@ class SessionController(
 
     @Synchronized fun cancelStart(expected: String, proposal: String): SessionState {
         val binding = observe(proposal, expected)
-        if (binding.retired && (proposal in retiredLegacy ||
+        if (binding.retired && (proposal in retiredLegacy || proposal in migratedKeys ||
                 ReceiverGeneration.sequence(proposal)?.let { it < generation } == true))
             return reply(proposal, canceled = true)
         if (!binding.retired && expected.isNotEmpty() && binding.baseline != expected && binding.owner != expected) return reply(proposal)

@@ -11,7 +11,8 @@ internal data class TriggerBinding(val activation: String?, val admission: Strin
 internal data class DesiredActivation(val id: String, val desired: Boolean = true, val wakeRevision: Long = 1,
     val attempt: String? = null, val ownerEpoch: String = "",
     val goal: ActivationGoal = ActivationGoal.USABLE, val demandId: String? = null,
-    val baseline: String? = null, val revisionBase: Long = wakeRevision)
+    val baseline: String? = null, val revisionBase: Long = wakeRevision,
+    val initialGoal: ActivationGoal = goal)
 
 internal data class ActivationJournal(
     val current: DesiredActivation? = null,
@@ -20,7 +21,8 @@ internal data class ActivationJournal(
     val triggerGeneration: Long = 0,
     val stoppingOwner: String? = null,
     val peerId: String? = null,
-    val legacyReceiverSequence: Long? = null,
+    val orderedReceiver: Boolean = false,
+    val migratedKeys: Set<String> = emptySet(),
     val retiredLegacy: Set<String> = emptySet(),
     val aliases: Map<String, String> = emptyMap(),
     val consumedControls: Set<RemoteControlKey> = emptySet(),
@@ -30,7 +32,7 @@ internal data class ActivationJournal(
     // A notification's launch target, local aliases and ordinary wake revisions belong to this
     // process. The durable range is reserved before a directive from that range can be sent.
     fun durable() = copy(aliases = emptyMap(), current = current?.let {
-        it.copy(wakeRevision = it.revisionBase, goal = ActivationGoal.USABLE, demandId = null)
+        it.copy(wakeRevision = it.revisionBase, goal = it.initialGoal, demandId = null)
     })
 }
 
@@ -91,10 +93,9 @@ internal class ActivationStore(file: File) {
         val pending = head.getProperty("stoppingOwner") ?: active?.takeUnless { it.desired }?.attempt
         val relevant = triggers.filterValues { it.activation != null && it.activation == active?.id }
         val generation = head.getProperty("triggerGeneration", "0").toLong()
-        val legacyReceiverSequence = if (source.legacy) incarnation?.sequence ?: 0L
-            else head.getProperty("legacyReceiverSequence")?.toLong()
+        val migratedKeys = if (source.legacy) triggers.keys - relevant.keys else store.readKeys(head)
         val value = ActivationJournal(active, if (source.legacy) relevant else triggers, incarnation, generation,
-            pending, head.getProperty("peerId"), legacyReceiverSequence,
+            pending, head.getProperty("peerId"), head.flag("orderedReceiver") || generation > 0, migratedKeys,
             retiredLegacy = (0 until head.count("retiredLegacy")).mapTo(mutableSetOf()) { head.required("legacy.$it") },
             consumedControls = consumed.filterTo(mutableSetOf()) {
                 it.id == active?.id || it.id == active?.attempt || it.id in relevant
@@ -111,6 +112,7 @@ internal class ActivationStore(file: File) {
                 setProperty("current", it.id)
                 setProperty("desired", it.desired.toString())
                 setProperty("wake", it.revisionBase.toString())
+                setProperty("goal", it.initialGoal.name)
                 setProperty("owner", it.ownerEpoch)
                 it.attempt?.let { id -> setProperty("attempt", id) }
                 it.baseline?.let { id -> setProperty("baseline", id) }
@@ -121,7 +123,7 @@ internal class ActivationStore(file: File) {
             }
             durable.stoppingOwner?.let { setProperty("stoppingOwner", it) }
             durable.peerId?.let { setProperty("peerId", it) }
-            durable.legacyReceiverSequence?.let { setProperty("legacyReceiverSequence", it.toString()) }
+            setProperty("orderedReceiver", durable.orderedReceiver.toString())
             setProperty("triggerGeneration", durable.triggerGeneration.toString())
             setProperty("retiredLegacy", durable.retiredLegacy.size.toString())
             durable.retiredLegacy.forEachIndexed { index, id -> setProperty("legacy.$index", id) }
@@ -141,7 +143,7 @@ internal class ActivationStore(file: File) {
             }
         }
         committed = null
-        store.write(head)
+        store.write(head, durable.migratedKeys)
         committed = durable
     }
 }
