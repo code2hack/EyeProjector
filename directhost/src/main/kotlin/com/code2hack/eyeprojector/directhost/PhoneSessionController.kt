@@ -436,6 +436,10 @@ class PhoneSessionController private constructor(context: Context) {
                 catch (error: Exception) { pendingForget.compareAndSet(null, done); throw error }
             }
             activation.tick(); publishActivation(revision)
+            // A STATUS turn can also admit a local wake. Preserve the request's receipts and
+            // publish the directive from the end of this turn, even while the stream is blocked.
+            if (control?.operation == SessionControl.Operation.STATUS && reply != null)
+                return reply.copy(activation = reply.activation?.copy(directive = published.activation?.directive))
             return reply
         } catch (error: Exception) {
             usable = false; featureDetail = "Activation pending: ${error.javaClass.simpleName}"
@@ -462,13 +466,14 @@ class PhoneSessionController private constructor(context: Context) {
             val current = activation.journal.current ?: return
             if (previous != null && previous.id == current.id && previous.ownerEpoch == current.ownerEpoch &&
                 current.ownerEpoch.isNotEmpty() && current.desired && current.wakeRevision > previous.wakeRevision) {
-                val before = ActivationDirective(previous.id, previous.desired, previous.wakeRevision, previous.ownerEpoch, previous.goal)
                 val next = ActivationDirective(current.id, current.desired, current.wakeRevision, current.ownerEpoch, current.goal)
                 val route = if (hidApplied) request.wakeRoute else bootstrap.modeOwner.captureOriginal()
                 val incarnation = activation.journal.incarnation
                 if (incarnation != null && currentWake(next, incarnation)) {
-                    bluetoothWake.deliver(before, next, incarnation) { route?.wake(next) }
-                } else if (hidApplied) request.wakeRoute?.wake(next)
+                    bluetoothWake.deliver(next, incarnation) { result ->
+                        currentWake(next, incarnation) && route?.wake(next, incarnation, result) == true
+                    }
+                } else if (incarnation == null) route?.wake(next)
             }
         } catch (error: Exception) {
             synchronized(fastLock) { enqueueLocalRequestLocked(request) }
@@ -693,7 +698,7 @@ class PhoneSessionController private constructor(context: Context) {
             val result = drain(request, original, presentationSource) ?: state().copy(detail = "ACTIVATION_STORAGE_PENDING")
             if (key != null && original != null && ::activation.isInitialized && activation.remoteControlRecorded(request))
                 remoteControls.remove(key, original)
-            bluetoothWake.wifiReply(result)
+            result
         }.get(4, TimeUnit.SECONDS)
     }
 

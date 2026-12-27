@@ -24,7 +24,9 @@ phone = root / 'directhost/src/main/kotlin/com/code2hack/eyeprojector/directhost
 glasses = root / 'directrg/src/main/kotlin/com/code2hack/eyeprojector/directrg'
 test = root / 'directrg/src/test/kotlin'
 files = sorted(p for p in protocol.glob('*.kt') if p.name != 'PairingPanel.kt')
-files += [phone / 'PhoneBluetoothWake.kt']
+files += [phone / n for n in ['PhoneBluetoothWake.kt', 'StreamWakeDelivery.kt', 'input/PhoneHidOriginal.kt',
+                               'input/PhoneHidRoute.kt', 'ProjectionVideoPower.kt']]
+files += [root / 'directhost/src/test/mode-routing/doubles' / n for n in ['Binder.kt', 'InputBinder.kt']]
 files += [glasses / (n + '.kt') for n in [
     'ReceiverBluetoothWake', 'ReceiverWake', 'ReceiverActivationStore', 'ReceiverSessionOwner',
     'PairedSessionClient', 'SessionAttachment', 'ProjectionSession', 'RetainedVideoOutput',

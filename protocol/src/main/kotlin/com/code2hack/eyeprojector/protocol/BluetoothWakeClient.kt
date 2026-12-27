@@ -64,6 +64,9 @@ class BluetoothWakeClient(
         }, 8, TimeUnit.SECONDS)
         io.execute {
             try {
+                // Load the local identity before the receiver's handshake window starts.
+                store.identityCertificate()
+                synchronized(this) { if (link !== original) return@execute }
                 val socket = open()
                 val owned = synchronized(this) {
                     if (link !== original) false

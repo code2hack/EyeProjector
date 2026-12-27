@@ -39,7 +39,6 @@ class BluetoothWakeTest {
         val feature = ReceiverActivationStore(folder.newFile().also { it.delete() })
         val incarnation = feature.startIncarnation()
         val wake = ReceiverWake(glasses, feature) { false }
-        val fallback = LinkedBlockingQueue<ActivationDirective>()
         val owner: ReceiverSessionOwner
         val sender: PhoneBluetoothWake
         val receiver: ReceiverBluetoothWake
@@ -101,20 +100,19 @@ class BluetoothWakeTest {
             val previous = current
             val next = previous.copy(wakeRevision = previous.wakeRevision + 1, goal = goal)
             current = next
-            sender.deliver(previous, next, incarnation) { fallback.add(next) }
+            sender.deliver(next, incarnation) { false }
             sender.update(next, incarnation)
         }
 
         fun wifi() {
-            val reply = sender.wifiReply(state())
+            val reply = state()
             feature.accept(reply.activation)
             status(reply)
         }
 
         fun expectFallback() {
-            assertEquals(current, fallback.poll(4, TimeUnit.SECONDS))
-            assertEquals(1, Log.wake.count { it == "WIFI_FALLBACK" })
-            assertEquals(current, sender.wifiReply(state()).activation?.directive)
+            await { Log.wake.any { it in setOf("CONNECT_FAILED", "WAKE_FAILED", "TIMEOUT") } }
+            assertEquals(1, Log.wake.count { it == "BT_FALLBACK" })
         }
 
         override fun close() {
@@ -165,25 +163,22 @@ class BluetoothWakeTest {
         assertEquals(1, pair.radio.connects.get())
         assertEquals(8, pair.radio.writes.get())
         assertEquals(0, pair.radio.accessory.contacts)
-        assertTrue(pair.fallback.isEmpty())
         assertTrue(pair.glasses.power.locks.none { it.isHeld })
         assertTrue(Log.wake.none { it.contains("activation") || it.contains("session") || it.contains("22:22") })
     }
 
-    @Test fun coldWakePrecedesWifiEvenWhenSetupStalls() = Pair().use { pair ->
+    @Test fun statusDeliversCurrentWakeEvenWhenBluetoothSetupStalls() = Pair().use { pair ->
         pair.grant()
         pair.radio.stall = CountDownLatch(1)
         pair.issue()
         await { pair.radio.connects.get() == 1 }
-        assertEquals(pair.initial, pair.sender.wifiReply(pair.state()).activation?.directive)
-        val canceled = pair.state(pair.current.copy(desired = false))
-        assertEquals(canceled, pair.sender.wifiReply(canceled))
-        assertTrue(pair.fallback.isEmpty())
+        pair.wifi()
+        assertEquals(pair.current, pair.feature.directive)
+        assertEquals(1, pair.glasses.launches.size)
         pair.expectFallback()
         pair.radio.stall!!.countDown()
         await { Log.wake.count { it == "CONNECTED" } == 2 }
         assertTrue("BT_SENT" !in Log.wake)
-        assertTrue(pair.glasses.launches.isEmpty())
         pair.wifi()
         assertEquals(1, pair.glasses.launches.size)
         assertTrue("TIMEOUT" in Log.wake)
@@ -208,7 +203,7 @@ class BluetoothWakeTest {
             pair.wake.retryPending()
             assertEquals(1, pair.glasses.launches.size)
             assertFalse("BT_ACK" in Log.wake)
-            assertTrue(Log.wake.indexOf("BT_SENT") < Log.wake.indexOf("WIFI_FALLBACK"))
+            assertTrue(Log.wake.indexOf("BT_FALLBACK") < Log.wake.indexOf("BT_SENT"))
         }
     }
 
@@ -258,12 +253,12 @@ class BluetoothWakeTest {
         pair.sender.radio.forget()
         pair.senderStore.forget()
         pair.radio.stall!!.countDown()
-        assertNull(pair.fallback.poll(250, TimeUnit.MILLISECONDS))
+        Thread.sleep(250)
         assertTrue(pair.glasses.launches.isEmpty())
         assertFalse(pair.owner.acceptBluetoothWake(pair.current, pair.incarnation))
         pair.senderStore.remember(RememberedPeer(pair.receiverStore.identityCertificate(), PeerEndpoint("127.0.0.1", 1)))
         pair.issue()
-        pair.expectFallback()
+        await { "CONNECT_FAILED" in Log.wake }
         assertEquals(1, pair.radio.connects.get())
     }
 
@@ -276,7 +271,7 @@ class BluetoothWakeTest {
         assertTrue(pair.glasses.launches.isEmpty())
         assertTrue(pair.owner.acceptBluetoothWake(next, pair.incarnation))
         pair.wake.sleepObserved()
-        assertFalse(pair.owner.acceptBluetoothWake(next, pair.incarnation))
+        assertTrue(pair.owner.acceptBluetoothWake(next, pair.incarnation))
         assertEquals(1, pair.glasses.launches.size)
     }
 
@@ -328,7 +323,7 @@ class BluetoothWakeTest {
         pair.sender.retire()
         pair.feature.cancel(null, pair.initial.activationId)
         await { "DISCONNECTED" in Log.wake }
-        assertNull(pair.fallback.poll(2200, TimeUnit.MILLISECONDS))
+        Thread.sleep(2200)
         assertFalse("BT_ACK" in Log.wake)
         assertEquals(1, pair.glasses.launches.size)
     }
@@ -339,12 +334,10 @@ class BluetoothWakeTest {
         pair.issue()
         await { pair.radio.connects.get() == 1 }
         pair.issue(ActivationGoal.PROJECTED)
-        assertEquals(pair.initial, pair.sender.wifiReply(pair.state()).activation?.directive)
         pair.radio.stall!!.countDown()
         await { "BT_ACK" in Log.wake }
         assertEquals(1, pair.radio.connects.get())
         assertEquals(1, pair.glasses.launches.size)
         assertEquals(pair.current, pair.feature.directive)
-        assertTrue(pair.fallback.isEmpty())
     }
 }

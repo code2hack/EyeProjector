@@ -65,6 +65,7 @@ class ProjectionSession(
     private val pendingPower = java.util.ArrayDeque<ReceiverPower>()
     @Volatile private var controlReady = false
     @Volatile private var sourceUsability: ReceiverUsability? = null
+    @Volatile private var interactiveWake: Pair<ReceiverUsability, Long>? = null
     private var serializedUsability: ReceiverUsability? = null
     private var ownerUsabilityRevision = -1L
     // Separate from native timed input cancellation; both use the existing serialized stream writer.
@@ -220,20 +221,27 @@ class ProjectionSession(
         stats.put("errorType", error.javaClass.simpleName).put("causeClasses", causes)
     }
 
-    fun usability(fact: ReceiverUsability) {
+    fun usability(fact: ReceiverUsability, awakeRevision: Long? = null) {
         headPointer.sourceChanged {
             val old = sourceUsability
             if (old == null || old.incarnation == fact.incarnation && fact.revision > ownerUsabilityRevision ||
                 fact.incarnation.sequence > old.incarnation.sequence) {
                 ownerUsabilityRevision = fact.revision
-                sourceUsability = fact.copy(revision = nextUsabilityRevision())
+                val next = fact.copy(revision = nextUsabilityRevision())
+                interactiveWake = awakeRevision?.let { next to it }
+                sourceUsability = next
             }
         }
     }
     private fun writeUsabilityLocked(fact: ReceiverUsability?) {
         writePowerLocked()
         if (controlReady && fact != null && fact != serializedUsability) {
-            writeFrameLocked(Frame(Wire.RECEIVER_USABILITY, Wire.STREAM_WAKE_CAPABILITY, fact.bytes()))
+            // The first advertisement and all power frames retain their original format.
+            // Older Phones ignore the optional stamp on subsequent usability observations.
+            val awake = interactiveWake?.takeIf { it.first === fact && serializedUsability != null &&
+                sourcePower.interactive && interactiveState() }
+            val stamp = awake?.let { -it.second } ?: Wire.STREAM_WAKE_CAPABILITY
+            writeFrameLocked(Frame(Wire.RECEIVER_USABILITY, stamp, fact.bytes()))
             serializedUsability = fact
         }
     }

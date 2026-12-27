@@ -250,8 +250,12 @@ internal class ReceiverSessionOwner(
             if (marker != lastReport) {
                 lastReport = marker
                 lastPublishedInputRevision = inputRevision
-                attachment.epoch?.let { originalEpoch -> session?.usability(ReceiverUsability(originalEpoch, incarnation,
-                    sourceRevision, inputRevision, mode)) }
+                attachment.epoch?.let { originalEpoch ->
+                    val awake = d?.takeIf { it == lastWake && it.ownerEpoch == originalEpoch && androidInteractive &&
+                        feature?.directive?.let(feature::permits) == true && interactiveState() }
+                    current?.usability(ReceiverUsability(originalEpoch, incarnation, sourceRevision, inputRevision, mode),
+                        awake?.wakeRevision)
+                }
                 if (d != null) {
                     // The queued request carries this sample even if its attachment is replaced in flight.
                     feature.report(d, ++reportRevision, mode, if (shown) mode.name else "DISPLAY_DETACHED", sampledAttachment)
@@ -319,6 +323,9 @@ internal class ReceiverSessionOwner(
     fun acceptBluetoothWake(directive: ActivationDirective, incarnation: ReceiverIncarnation): Boolean {
         val store = feature ?: return false
         if (closed || store.incarnation != incarnation || !connectionDesired()) return false
+        // A fallback for a wake already admitted over Wi-Fi gets a signed receipt without
+        // submitting another wake, even if Android has since put the display back to sleep.
+        if (store.permits(directive) && lastWake == store.demand(directive)) return true
         val epoch = store.directive?.ownerEpoch?.takeIf { it.isNotEmpty() } ?: return false
         return acceptWake(directive, epoch, typed = true)
     }
