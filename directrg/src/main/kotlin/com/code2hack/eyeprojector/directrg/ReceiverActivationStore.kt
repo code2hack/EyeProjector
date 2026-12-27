@@ -77,7 +77,7 @@ internal class ReceiverActivationStore(private val file: File) {
         // An acknowledgement covers a prefix of launches. A later receipt cannot
         // close an earlier hole while its original mapping or cancellation is unknown.
         val firstPending = state.triggers.values.filter { !it.acknowledged && (it.canceled || it.activation == null) }
-            .mapNotNull { ReceiverGeneration.sequence(it.wireId) }.minOrNull()
+            .minOfOrNull { ReceiverGeneration.sequence(it.wireId) ?: 0L }
         val acknowledged = state.triggers.values.filter { it.activation != null || it.acknowledged }
             .mapNotNull { ReceiverGeneration.sequence(it.wireId) }
             .filter { firstPending == null || it < firstPending }.maxOrNull() ?: 0L

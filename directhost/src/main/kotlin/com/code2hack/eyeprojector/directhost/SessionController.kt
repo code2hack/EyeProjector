@@ -130,12 +130,12 @@ class SessionController(
         if (stopOwner != null && actualOwner() != stopOwner && current.phase != SessionPhase.UNKNOWN) stopOwner = null
     }
 
-    private fun observe(id: String, baseline: String = ""): Binding {
+    private fun observe(id: String, baseline: String = "", phoneStart: Boolean = false): Binding {
         val existing = attempts[id]
         if (existing != null) return record(id, refresh(existing))
         val incoming = ReceiverGeneration.sequence(id)
         if (id == retiredAdmission || id in retiredLegacy || id in migratedKeys ||
-            incoming != null && incoming <= generation || incoming == null && generation > 0 && baseline.isEmpty()) {
+            incoming != null && incoming <= generation || incoming == null && generation > 0 && !phoneStart) {
             return Binding(baseline, null, canceled = id == retiredAdmission && retiredCanceled, retired = true)
         }
         if (incoming != null) {
@@ -193,7 +193,7 @@ class SessionController(
         val id = request.startEpoch
         when (request.operation) {
             SessionControl.Operation.STATUS -> if (id.isNotEmpty()) { observe(id); retain(); driveCancellation() }
-            SessionControl.Operation.START -> start(request.epoch, id, unavailable)
+            SessionControl.Operation.START -> startNow(request.epoch, id, unavailable, phoneStart = false)
             SessionControl.Operation.STOP -> if (id.isNotEmpty()) cancelStart(request.epoch, id) else stop(request.epoch)
             SessionControl.Operation.CONNECTING -> receiverConnecting(request.epoch)
             SessionControl.Operation.RENDERED -> receiverRendered(request.epoch)
@@ -205,7 +205,7 @@ class SessionController(
     @Synchronized fun cancelStart(expected: String, proposal: String): SessionState {
         val binding = observe(proposal, expected)
         if (binding.retired && (proposal in retiredLegacy || proposal in migratedKeys ||
-                ReceiverGeneration.sequence(proposal)?.let { it < generation } == true))
+                (ReceiverGeneration.sequence(proposal) ?: 0L) < generation))
             return reply(proposal, canceled = true)
         if (!binding.retired && expected.isNotEmpty() && binding.baseline != expected && binding.owner != expected) return reply(proposal)
         record(proposal, binding.copy(canceled = true, retired = binding.retired || (!binding.unresolved && binding.owner == null)))
@@ -220,10 +220,13 @@ class SessionController(
         return reply()
     }
 
-    @Synchronized fun start(expectedEpoch: String? = null, startEpoch: String? = null, unavailable: String? = null): SessionState {
+    @Synchronized fun start(expectedEpoch: String? = null, startEpoch: String? = null, unavailable: String? = null): SessionState =
+        startNow(expectedEpoch, startEpoch, unavailable, phoneStart = true)
+
+    private fun startNow(expectedEpoch: String?, startEpoch: String?, unavailable: String?, phoneStart: Boolean): SessionState {
         refreshAttempts()
         val id = startEpoch.orEmpty()
-        val binding = if (id.isNotEmpty()) observe(id, expectedEpoch.orEmpty()) else null
+        val binding = if (id.isNotEmpty()) observe(id, expectedEpoch.orEmpty(), phoneStart) else null
         if (binding != null && (binding.canceled || binding.retired || binding.owner != null || binding.unresolved)) {
             retain(); driveCancellation(); return reply(id)
         }
