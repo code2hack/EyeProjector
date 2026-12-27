@@ -20,7 +20,7 @@ internal data class ReceiverLaunchScope(val id: String, val trigger: String, val
 }
 internal data class ReceiverTrigger(val scope: ReceiverLaunchScope, val admission: String, val activation: String? = null,
     val canceled: Boolean = false, val acknowledged: Boolean = false, val wireId: String = scope.trigger,
-    val reconciled: Boolean = false)
+    val delivered: Boolean = false)
 internal data class ReceiverTaskBinding(val scope: ReceiverLaunchScope, val activation: String?)
 internal data class ReceiverFeatureState(val triggers: Map<String, ReceiverTrigger> = emptyMap(),
     val pendingCancel: Set<String> = emptySet(), val canceled: Set<String> = emptySet(),
@@ -87,6 +87,14 @@ internal class ReceiverActivationStore(private val file: File) {
             triggers = state.triggers + (scope.trigger to ReceiverTrigger(scope, admission, wireId = wireId))))
         scope.markIssued()
     }
+    // Only the original Activity can take over cancellation with its own visible H.
+    // A receipt, even for the current launch, can precede a suppressed main-thread callback.
+    @Synchronized fun delivered(scope: ReceiverLaunchScope, activation: String) {
+        val original = state.triggers[scope.trigger] ?: return
+        if (original.scope != scope || original.activation != activation || original.canceled || original.delivered) return
+        save(state.copy(triggers = state.triggers + (scope.trigger to original.copy(delivered = true))))
+    }
+
     fun cancellationTargetsCurrent(scope: ReceiverLaunchScope?, activation: String?): Boolean {
         val current = directive?.activationId ?: state.activation
         val mapped = scope?.let { state.triggers[it.trigger]?.activation }
@@ -112,17 +120,12 @@ internal class ReceiverActivationStore(private val file: File) {
         reply.trigger?.let { receipt ->
             val old = next.triggers.values.firstOrNull { it.wireId == receipt.triggerId }
             if (old != null) {
-                // A background receipt resolves the wire request but never gives the original
-                // Activity its activation ID. Its captured scope still owns the exit.
-                val reconciled = old.activation == null && old.scope.trigger != next.currentTrigger &&
-                    receipt.disposition == TriggerDisposition.MAPPED && receipt.activationId != null
                 val mapped = old.copy(activation = old.activation ?: receipt.activationId,
                     canceled = old.canceled || receipt.disposition == TriggerDisposition.CANCELED,
-                    acknowledged = receipt.disposition == TriggerDisposition.CANCELED,
-                    reconciled = old.reconciled || reconciled)
+                    acknowledged = receipt.disposition == TriggerDisposition.CANCELED)
                 next = next.copy(triggers = next.triggers + (old.scope.trigger to mapped))
-                if (reconciled && old.canceled && !old.acknowledged) {
-                    next = next.copy(pendingCancel = next.pendingCancel + mapped.activation!!)
+                if (old.canceled && !mapped.acknowledged && old.activation == null && mapped.activation != null) {
+                    next = next.copy(pendingCancel = next.pendingCancel + mapped.activation)
                 }
             }
         }
@@ -184,7 +187,7 @@ internal class ReceiverActivationStore(private val file: File) {
             val t = p.getProperty("t.$i.id")
             t to ReceiverTrigger(ReceiverLaunchScope(p.getProperty("t.$i.scope"), t, p.getProperty("t.$i.task").toInt()).also { it.markIssued() },
                 p.getProperty("t.$i.a"), p.getProperty("t.$i.h"), p.getProperty("t.$i.cancel").toBoolean(), p.getProperty("t.$i.ack").toBoolean(),
-                p.getProperty("t.$i.wire", t), p.getProperty("t.$i.reconciled").toBoolean()) }
+                p.getProperty("t.$i.wire", t), p.getProperty("t.$i.delivered").toBoolean()) }
         fun set(name: String) = (0 until p.getProperty(name,"0").toInt()).map { p.getProperty("$name.$it") }.toSet()
         val tasks = (0 until p.getProperty("tasks", "0").toInt()).associate { i ->
             val scope = ReceiverLaunchScope(p.getProperty("task.$i.id"), p.getProperty("task.$i.t", ""), p.getProperty("task.$i.task").toInt())
@@ -205,7 +208,7 @@ internal class ReceiverActivationStore(private val file: File) {
         val triggers = value.triggers.filterValues {
             it.scope.trigger == value.currentTrigger || it.scope.trigger == value.retiredTrigger ||
                 it.canceled && !it.acknowledged || !it.canceled && it.activation == null ||
-                it.reconciled && !it.canceled && it.activation == active
+                !it.delivered && !it.canceled && it.activation == active
         }
         val tasks = value.tasks.filterValues {
             it.scope.trigger in triggers || it.activation != null && it.activation == active ||
@@ -239,7 +242,7 @@ internal class ReceiverActivationStore(private val file: File) {
             p.setProperty("t.$i.task",t.scope.taskId.toString()); p.setProperty("t.$i.a",t.admission); t.activation?.let { p.setProperty("t.$i.h",it) }
             p.setProperty("t.$i.cancel",t.canceled.toString()); p.setProperty("t.$i.ack",t.acknowledged.toString())
             p.setProperty("t.$i.wire", t.wireId)
-            if (t.reconciled) p.setProperty("t.$i.reconciled", "true") }
+            if (t.delivered) p.setProperty("t.$i.delivered", "true") }
         p.setProperty("tasks",value.tasks.size.toString())
         value.tasks.values.forEachIndexed { i,t ->
             p.setProperty("task.$i.id",t.scope.id); p.setProperty("task.$i.t",t.scope.trigger); p.setProperty("task.$i.task",t.scope.taskId.toString())

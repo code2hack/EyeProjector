@@ -1140,6 +1140,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
     private fun showSnapshot(snapshot: ReceiverSessionOwner.Snapshot) {
         if (usable() && snapshot.activationId != null) {
             visibleActivation = snapshot.activationId
+            serviceBinder?.feature?.delivered(launchScope, snapshot.activationId)
             if (registeredActivation != snapshot.activationId) {
                 registerTask(ReceiverLaunchScope(UUID.randomUUID().toString(), "", taskId), snapshot.activationId)
                 registeredActivation = snapshot.activationId

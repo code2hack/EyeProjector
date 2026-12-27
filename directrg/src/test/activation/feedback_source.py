@@ -59,8 +59,9 @@ internal class ReceiverUiFeedbackSource(private val owner:ReceiverSessionOwner,p
  private var streaming=false
  var resumed=true;var focus=true
  private val taskId=7
+ private val launchScope=feature?.currentScope() ?: ReceiverLaunchScope("test-scope","",taskId)
  private var visibleActivation:String?=null
- private val registeredActivations=mutableSetOf<String>()
+ private var registeredActivation:String?=null
  private var connectRequested=false
  private val presentation=SessionPresentation()
  private val root=UiNode();private val connectionView=UiNode();private val connectButton=UiNode()

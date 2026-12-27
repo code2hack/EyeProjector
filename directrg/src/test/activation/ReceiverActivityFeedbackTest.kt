@@ -7,6 +7,29 @@ import org.junit.Test
 class ReceiverActivityFeedbackTest {
  private val retained=RetainedReceiverSessionTest()
  @get:Rule val temporary=retained.temporary
+ @Test fun onlyOriginalUsableActivityTakesOverItsMappedExit() {
+  retained.Fixture(withFeature = true).use { f ->
+   val feature = f.feature!!
+   val original = feature.currentScope()!!
+   val ui = ReceiverUiFeedbackSource(f.owner, temporary.root, feature)
+   val snapshot = f.owner.snapshot()
+   val successor = ReceiverLaunchScope("successor", "next", 9)
+   feature.launch(successor, feature.newAdmission())
+   feature.accept(ActivationReply(feature.directive,
+    TriggerReceipt(feature.intent()!!.triggerId, "H2", TriggerDisposition.MAPPED)))
+   ui.focus = false
+   ui.state(snapshot)
+   assertTrue(feature.cancellationTargetsCurrent(original, null))
+   ui.focus = true
+   ui.state(snapshot.copy(activationId = "other"))
+   assertTrue(feature.cancellationTargetsCurrent(original, null))
+   ui.state(snapshot)
+   assertFalse(feature.state.triggers.containsKey(original.trigger))
+   assertFalse(feature.state.triggers.getValue(successor.trigger).delivered)
+   assertTrue(feature.cancellationTargetsCurrent(original, snapshot.activationId))
+  }
+ }
+
  @Test fun actualActivityCallbackCancellationResizeAndLocalPanelFeedbackRemainFinite(){
   retained.Fixture(withFeature=true).use {f->
    val source=ReceiverUiFeedbackSource(f.owner,temporary.root)
