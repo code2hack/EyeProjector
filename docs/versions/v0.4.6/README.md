@@ -16,6 +16,10 @@ The Owner superseded full activation history retention and approved Bluetooth as
 - [#200](https://github.com/code2hack/EyeProjector/issues/200) keeps current projection intent, session generation and unresolved cancellation across restart. Use memory for ordinary wake requests. A surviving workspace stays available after an outage. A lost workspace can start afresh if projection is still wanted. Preserve explicit Stop and late-message behavior. Verify both prior storage formats and bounded state across repeated starts.
 - [#201](https://github.com/code2hack/EyeProjector/issues/201) delivers wake over Bluetooth first using the paired peer, with automatic Wi-Fi fallback. Video stays on Wi-Fi. Keep the existing trust and input semantics, avoid continuous CPU locks or additional polling, and cover duplicate, stale and failed wake requests on both apps.
 
+## Rokid permission setup
+
+The Owner requested that the Phone handle Bluetooth wake permission on the glasses. [#204](https://github.com/code2hack/EyeProjector/issues/204) adds this step to the existing ADB button. After connecting to the paired Rokid and verifying its identity, grant the Rokid app Nearby devices access for Bluetooth connections and refresh its listener. Report the result on the Phone. Keep manual ADB pairing available when Android requires it, and keep Wi-Fi wake and the other ADB actions available when the permission cannot be granted.
+
 ## Verification and delivery
 
 The two issues can proceed independently. Each receives an independent source and evidence review. Verify the assembled branch with Android builds, tests, synthetic long-history upgrades and paired Android connection loss and recovery checks. Distinguish application recovery from the firmware waking the CPU. Record evidence and limits in the [run record](../../runs/v0.4.6.md). Personal device updates and final publication to main follow Owner direction.
