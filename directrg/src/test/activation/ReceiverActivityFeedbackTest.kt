@@ -94,11 +94,14 @@ class ReceiverActivityFeedbackTest {
     d.copy(incarnation=d.incarnation.copy(id="old-inc")),d.copy(goal=ActivationGoal.USABLE))){
     ui.onNewIntent(intent(stale));assertTrue(ui.panel)
    }
+   assertEquals(0,ui.windowRequests)
    val valid=intent(d);ui.onNewIntent(valid);assertSame(valid,ui.delivered());assertFalse(ui.panel)
+   ui.onNewIntent(valid);assertEquals(1,ui.windowRequests)
    f.pumpUntil("actual typed new Intent restores projected retained pixels"){f.feature.presentation?.mode==ReceiverUsabilityMode.PROJECTED}
    ui.selectLocal();ui.pendingExit()
    val next=f.feature.directive!!.copy(wakeRevision=4);f.feature.accept(ActivationReply(next))
    ui.onNewIntent(intent(f.feature.demand()!!));assertTrue(ui.panel);assertSame(valid,ui.delivered())
+   assertEquals(1,ui.windowRequests)
   }
  }
 

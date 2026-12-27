@@ -46,7 +46,11 @@ internal class UiNode {var width=100;var height=100;var visibility=View.VISIBLE;
 internal class UiPointer {val position=PointerPosition(1f,1f,false);val expiresAtNs=Long.MAX_VALUE;fun stop()=Unit;fun start()=Unit;fun bounds(l:Float,t:Float,r:Float,b:Float,rotation:Int)=Unit}
 internal object R {object string {const val disconnect=1;const val connect=2;const val connected=3;const val connecting=4;const val disconnected=5}}
 internal open class UiActivityBoundary {open fun onNewIntent(intent:Intent)=Unit}
-internal class ReceiverSessionService {class LocalBinder(val feature:ReceiverActivationStore)}
+internal class ReceiverSessionService {
+ class LocalBinder(val feature:ReceiverActivationStore) {
+  fun requestWindowWake(demand:ReceiverDemand, turnScreenOn:(Boolean)->Unit) {turnScreenOn(true)}
+ }
+}
 internal class ReceiverUiFeedbackSource(private val owner:ReceiverSessionOwner,private val filesDir:File,feature:ReceiverActivationStore?=null):UiActivityBoundary(),ReceiverSessionOwner.View {
  private val serviceBinder=feature?.let{ReceiverSessionService.LocalBinder(it)}
  private var intent=Intent()
@@ -76,6 +80,8 @@ internal class ReceiverUiFeedbackSource(private val owner:ReceiverSessionOwner,p
  private class Display(val rotation:Int)
  val sessionView:ReceiverSessionOwner.View get()=this
  var depth=0;var maxDepth=0;var callbacks=0
+ var windowRequests=0
+ private fun setTurnScreenOn(enabled:Boolean) { if(enabled) windowRequests++ }
  init{pointer=UiPointer();screen=UiPart()}
  private fun hasWindowFocus()=focus
  private fun registerTask(scope:ReceiverLaunchScope,activation:String?)=Unit

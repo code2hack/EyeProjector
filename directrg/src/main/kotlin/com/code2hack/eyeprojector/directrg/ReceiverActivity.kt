@@ -199,6 +199,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         val source = owner ?: return
         if (!bindingValid || pendingExit != null || source.currentDemand() != demand || appliedDemand == demand) return
         appliedDemand = demand // Before any callback-producing UI work; repeated intents cannot reset the redraw.
+        serviceBinder?.requestWindowWake(demand, ::setTurnScreenOn)
         if (demand.goal == ActivationGoal.PROJECTED && presentation.panelVisible) {
             // Fence hidden projected output before cancellation/layout can publish another UI fact.
             source.presentation(sessionView, false, false)
@@ -272,7 +273,6 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setTurnScreenOn(true)
         val restored = savedInstanceState?.getString("activationScope")
         launchScope = ReceiverLaunchScope(restored ?: UUID.randomUUID().toString(),
             savedInstanceState?.getString("activationTrigger") ?: if (intent.hasExtra(ReceiverWake.ACTIVATION)) "" else UUID.randomUUID().toString(),
@@ -1208,6 +1208,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         }
     }
     override fun onPause() {
+        serviceBinder?.releaseWindowWake(::setTurnScreenOn)
         resumed = false; cancelInputOperation(cancelFunction = false, reason = "pause")
         serviceBinder?.detachCameraPermissionHost(cameraPermissionHost)
         nativeSwipeInput.stop(); longTouch.stop(); padContact.stop(); pointer.stop()

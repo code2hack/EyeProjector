@@ -9,6 +9,7 @@ import com.code2hack.eyeprojector.protocol.*
 internal class ReceiverWake(private val context: Context, private val feature: ReceiverActivationStore,
                             private val pairingPageRequested: () -> Boolean) {
     private var held: PowerManager.WakeLock? = null
+    private var windowWake: ((Boolean) -> Unit)? = null
     private var current: ReceiverDemand? = null
     private var retryable = false
     private var fulfilled: ReceiverDemand? = null
@@ -30,15 +31,40 @@ internal class ReceiverWake(private val context: Context, private val feature: R
         val d = feature.directive ?: return
         if (retryable && feature.permits(d) && current == feature.demand()) perform(d)
     }
+    /** A validated Activity delivery may still need Android's window wake if the power request
+     * was ineffective. A restored intent or a later layout change cannot rearm a fulfilled wake. */
+    fun requestWindowWake(demand: ReceiverDemand, turnScreenOn: (Boolean) -> Unit) {
+        val directive = feature.directive ?: return
+        if (current != demand || fulfilled == demand || feature.demand(directive) != demand ||
+            !feature.permits(directive) || context.getSystemService(PowerManager::class.java).isInteractive) return
+        releaseWindowWake()
+        windowWake = turnScreenOn
+        turnScreenOn(true)
+    }
+
+    fun releaseWindowWake(window: ((Boolean) -> Unit)? = null) {
+        val original = windowWake ?: return
+        if (window != null && window != original) return
+        windowWake = null
+        original(false)
+    }
+
     private fun perform(directive: ActivationDirective) {
         val demand = feature.demand() ?: return
         if (demand != current || !feature.permits(directive)) return
         try {
-            @Suppress("DEPRECATION")
-            val lock = context.getSystemService(PowerManager::class.java).newWakeLock(
-                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP, "${context.packageName}:activation")
-            held = lock
-            if (!context.getSystemService(PowerManager::class.java).isInteractive) lock.acquire()
+            val power = context.getSystemService(PowerManager::class.java)
+            if (!power.isInteractive) {
+                try {
+                    @Suppress("DEPRECATION")
+                    val lock = power.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                        "${context.packageName}:activation")
+                    held = lock
+                    lock.acquire()
+                } catch (_: Exception) {
+                    // The validated Activity can still request screen-on if the platform denied the lock.
+                }
+            }
             outcome = "SCREEN_WAKE_SUBMITTED"
             if (feature.demand() != demand || !feature.permits(directive)) return
             // Keep the system pairing page in front while the Phone is accepting the code.
@@ -50,10 +76,11 @@ internal class ReceiverWake(private val context: Context, private val feature: R
             context.startActivity(intent(context, demand))
             outcome = "ACTIVITY_LAUNCH_SUBMITTED"; retryable = false
         } catch (_: Exception) { outcome = "WAKE_OR_ACTIVITY_UNAVAILABLE_RETRYING"; retryable = true }
-        finally { release() } // Wake submission is the transition; do not hold a screen lock awaiting visibility.
+        finally { releaseLock() } // Wake submission is the transition; do not hold a screen lock awaiting visibility.
     }
     fun reconcile(report: PresentationReport?, failed: Boolean) {
         val d = feature.directive
+        if (windowWake != null && current != feature.demand()) releaseWindowWake()
         val presented = d != null && report?.presented == true &&
             (d.goal == ActivationGoal.USABLE || report.mode == ReceiverUsabilityMode.PROJECTED) && report.activationId == d.activationId &&
             report.wakeRevision == d.wakeRevision && report.ownerEpoch == d.ownerEpoch && report.incarnation == feature.incarnation
@@ -68,7 +95,11 @@ internal class ReceiverWake(private val context: Context, private val feature: R
             if (failed) release()
         }
     }
-    fun release() { held?.let { if (it.isHeld) it.release() }; held = null }
+    private fun releaseLock() { held?.let { if (it.isHeld) it.release() }; held = null }
+    fun release() {
+        releaseLock()
+        releaseWindowWake()
+    }
     companion object {
         const val ACTIVATION = "eyeprojector.activation"
         const val REVISION = "eyeprojector.wakeRevision"
