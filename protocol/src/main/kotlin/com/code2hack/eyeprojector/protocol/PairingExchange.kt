@@ -6,8 +6,6 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.math.BigInteger
 import java.net.Socket
-import java.security.KeyStore
-import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.Signature
 import java.util.UUID
@@ -123,13 +121,7 @@ object PairingExchange {
                 out.writeUTF(role.name); out.blob(certificate.encoded)
                 out.writeInt(pairingPort); out.writeInt(PeerEndpoint.DEFAULT_PROJECTION_PORT)
             }
-            val password = java.io.File(store.directory, "password").readText().trimEnd().toCharArray()
-            val signature = try {
-                val keys = KeyStore.getInstance("PKCS12")
-                java.io.File(store.directory, "identity.p12").inputStream().use { keys.load(it, password) }
-                val key = keys.getKey(keys.aliases().nextElement(), password) as PrivateKey
-                Signature.getInstance(signatureAlgorithm(key)).run { initSign(key); update(binding); update(body); sign() }
-            } finally { password.fill('\u0000') }
+            val signature = PeerProof.sign(PeerProof.privateKey(store), binding, body)
             send(bytes { it.blob(body); it.blob(signature) })
         }
 
@@ -147,7 +139,7 @@ object PairingExchange {
             // an existing CA-issued identity. It need not be self-signed.
             require(otherId.startsWith("${expected.name}:${PeerStore.fingerprint(certificate)}:")) { "Peer identity changed during pairing" }
             PeerStore.tlsName(certificate)
-            val verifier = Signature.getInstance(signatureAlgorithm(certificate.publicKey)).apply { initVerify(certificate); update(binding); update(body) }
+            val verifier = Signature.getInstance(PeerProof.algorithm(certificate.publicKey)).apply { initVerify(certificate); update(binding); update(body) }
             require(verifier.verify(signature)) { "Peer does not possess its identity" }
             val endpoint = PeerEndpoint(socket.inetAddress.hostAddress!!, data.readInt(), data.readInt())
             require(data.available() == 0)
@@ -157,11 +149,6 @@ object PairingExchange {
 
     private fun hmac(key: ByteArray, data: ByteArray): ByteArray = Mac.getInstance("HmacSHA256").run {
         init(SecretKeySpec(key, "HmacSHA256")); doFinal(data)
-    }
-    private fun signatureAlgorithm(key: java.security.Key): String = when (key.algorithm) {
-        "EC" -> "SHA256withECDSA"
-        "RSA" -> "SHA256withRSA"
-        else -> error("Unsupported peer identity key")
     }
     private fun bytes(write: (DataOutputStream) -> Unit): ByteArray = ByteArrayOutputStream().also {
         DataOutputStream(it).use(write)

@@ -11,6 +11,7 @@ import android.widget.ScrollView
 import com.code2hack.eyeprojector.directhost.apps.ChosenAppsPanel
 import com.code2hack.eyeprojector.directhost.apps.ChosenApp
 import com.code2hack.eyeprojector.protocol.PairingPanel
+import com.code2hack.eyeprojector.protocol.BluetoothWakeButton
 import com.code2hack.eyeprojector.protocol.PeerRole
 import com.code2hack.eyeprojector.protocol.SessionPhase
 import android.os.Handler
@@ -30,6 +31,7 @@ class HostActivity : Activity() {
     private lateinit var start: Button
     private lateinit var authorize: Button
     private lateinit var pairingPanel: PairingPanel
+    private lateinit var bluetoothWake: BluetoothWakeButton
     private lateinit var chosenApps: ChosenAppsPanel
     private lateinit var launcherStatus: TextView
     private lateinit var phoneHid: PhoneHidPanel
@@ -128,17 +130,24 @@ class HostActivity : Activity() {
         notificationAccess = com.code2hack.eyeprojector.directhost.notifications.NotificationAccessPanel(this)
         launcherStatus = TextView(this).apply { setTextColor(Color.WHITE) }
         val stop = button(R.string.host_stop) { sessions.stopFromUser() }
+        bluetoothWake = BluetoothWakeButton(this, phone = true).apply { bind(sessions.bluetoothWake.radio) }
         pairingPanel = PairingPanel(this, PeerRole.PHONE, { paired ->
             start.visibility = if (paired) View.VISIBLE else View.GONE
             stop.visibility = if (paired) View.VISIBLE else View.GONE
+            bluetoothWake.visibility = if (paired) View.VISIBLE else View.GONE
             bootstrap.refresh()
         }, { complete ->
             switchingProjectionSettings = false
             start.isEnabled = false; stop.isEnabled = false
-            sessions.stopBeforeForget { complete(); stop.isEnabled = true }
+            sessions.stopBeforeForget {
+                sessions.bluetoothWake.radio.forget()
+                complete()
+                stop.isEnabled = true
+            }
         }, sessions.pairing, { action -> if (sessions.userControl()) action() })
         pairingPanel.addView(start, 2)
         pairingPanel.addView(stop, 3)
+        pairingPanel.addView(bluetoothWake, 4)
         setContentView(ScrollView(this).apply {
             addView(LinearLayout(this@HostActivity).apply {
                 orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK); setPadding(24, 24, 24, 24)
@@ -185,6 +194,10 @@ class HostActivity : Activity() {
     }
 
     override fun onStart() { super.onStart(); bootstrap.observe(observer); bootstrap.refresh(); main.post(sessionTick) }
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        bluetoothWake.permissionResult(requestCode)
+    }
     override fun onResume() { super.onResume(); if (::bootstrap.isInitialized) bootstrap.refresh(); if (::notificationAccess.isInitialized) notificationAccess.open(); resumePhoneHid() }
     override fun onStop() { if (::notificationAccess.isInitialized) notificationAccess.close(); stopPhoneHid(); main.removeCallbacks(sessionTick); bootstrap.removeObserver(observer); super.onStop() }
     override fun onDestroy() { if (::notificationAccess.isInitialized) notificationAccess.close(); stopPhoneHid(); pairingPanel.close(); super.onDestroy() }
