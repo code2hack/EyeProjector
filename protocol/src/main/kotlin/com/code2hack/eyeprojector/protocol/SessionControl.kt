@@ -45,13 +45,13 @@ object SessionControl {
             val connection = retained ?: connect(directory, peer, adb, true, opened)
             try {
                 if (connection === retained) opened(connection.raw)
-                val state = connection.exchange(request)
-                if (connection.persistent && !connection.raw.isClosed) retained = connection
-                else closeConnection(connection)
-                return state
+                if (connection.persistent) retained = connection
+                return connection.exchange(request)
             } catch (failure: Throwable) {
                 closeConnection(connection)
                 throw failure
+            } finally {
+                if (!connection.persistent) closeConnection(connection)
             }
         }
 
@@ -67,6 +67,8 @@ object SessionControl {
 
     private fun connect(directory: File, peer: RememberedPeer, adb: AdbSetup.Receiver?, reuse: Boolean,
                         opened: (Socket) -> Unit): Connection {
+        val store = PeerStore(directory)
+        val revision = store.pairingRevision()
         val raw = Socket()
         try {
             opened(raw)
@@ -77,7 +79,7 @@ object SessionControl {
                 socket.sslParameters = socket.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
                 socket.startHandshake()
                 Tls.requireTrustedPeer(socket, directory)
-                return Connection(raw, socket, peer, adb, PeerStore(directory))
+                return Connection(raw, socket, peer, adb, store, revision)
             } catch (failure: Throwable) {
                 socket.close()
                 throw failure
@@ -89,10 +91,10 @@ object SessionControl {
     }
 
     private class Connection(val raw: Socket, private val socket: SSLSocket, private val peer: RememberedPeer,
-                             private val adb: AdbSetup.Receiver?, private val store: PeerStore) : Closeable {
+                             private val adb: AdbSetup.Receiver?, private val store: PeerStore,
+                             private val revision: Long) : Closeable {
         private val profile = Profile(socket.applicationProtocol)
         val persistent get() = profile.persistent
-        private val revision = store.pairingRevision()
         private val input = DataInputStream(socket.inputStream)
         private val output = DataOutputStream(socket.outputStream)
 
@@ -179,9 +181,13 @@ object SessionControl {
                 if (!profile.persistent) break
                 // EOF between complete requests is a normal end of the session. A truncated
                 // request still fails in the existing decoder.
+                // Idle time between polls is not a blocked request. Keep the existing
+                // read deadline for handshake, first request and all in-progress frames.
+                socket.soTimeout = 0
                 input.mark(1)
                 if (input.read() == -1) break
                 input.reset()
+                socket.soTimeout = 4000
             }
         }
 
