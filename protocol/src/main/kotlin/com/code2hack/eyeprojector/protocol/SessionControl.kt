@@ -125,40 +125,67 @@ object SessionControl {
     fun serve(directory: File, raw: Socket, handle: (Request) -> SessionState) = serve(directory, raw, null, handle)
 
     /** Peers without a matching profile continue using the original control framing. */
-    fun serve(directory: File, raw: Socket, adb: AdbSetup.Phone?, handle: (Request) -> SessionState) {
+    fun serve(directory: File, raw: Socket, adb: AdbSetup.Phone?, handle: (Request) -> SessionState) =
+        accept(directory, raw, adb).use { it.serve(handle) }
+
+    internal fun accept(directory: File, raw: Socket, adb: AdbSetup.Phone?): Accepted {
         val store = PeerStore(directory)
         val revision = store.pairingRevision()
         val peer = store.pairedPeer()
         val socket = Tls.context(directory).socketFactory.createSocket(raw, raw.inetAddress.hostAddress, raw.port, true) as SSLSocket
-        socket.use {
-            it.useClientMode = false
-            it.needClientAuth = true
-            configure(it, adb != null, true)
-            it.startHandshake()
-            Tls.requireTrustedPeer(it, directory)
-            val profile = Profile(socket.applicationProtocol)
-            val input = DataInputStream(it.inputStream)
-            val output = DataOutputStream(it.outputStream)
-            val certificate = socket.session.peerCertificates.first() as java.security.cert.X509Certificate
-            val identity = PeerStore.fingerprint(certificate)
-            do {
+        try {
+            socket.useClientMode = false
+            socket.needClientAuth = true
+            configure(socket, adb != null, true)
+            socket.startHandshake()
+            Tls.requireTrustedPeer(socket, directory)
+            return Accepted(raw, socket, adb, store, revision, peer).also { it.checkPairing() }
+        } catch (failure: Throwable) {
+            socket.close()
+            throw failure
+        }
+    }
+
+    internal class Accepted(private val raw: Socket, private val socket: SSLSocket, private val adb: AdbSetup.Phone?,
+                            private val store: PeerStore, private val revision: Long, private val peer: RememberedPeer?) : Closeable {
+        private val profile = Profile(socket.applicationProtocol)
+        private val input = DataInputStream(java.io.BufferedInputStream(socket.inputStream))
+        private val output = DataOutputStream(socket.outputStream)
+        private val certificate = socket.session.peerCertificates.first() as java.security.cert.X509Certificate
+        private val identity = PeerStore.fingerprint(certificate)
+
+        fun checkPairing() {
+            check(!raw.isClosed && store.pairingRevision() == revision && store.pairedPeer() == peer)
+            certificate.checkValidity()
+        }
+
+        fun serve(handle: (Request) -> SessionState) {
+            while (true) {
                 val decoded = readRequest(input, profile.attachment)
                 val request = if (profile.attachment && decoded.presentation != null && decoded.presentation.attachmentAttempt == null)
                     decoded.copy(presentation = null) else decoded
                 if (profile.settings) AdbSetup.discardSettingsReport(input)
                 val report = if (profile.directAdb) AdbSetup.readReport(input, profile.pairing) else null
                 // Recheck the original pairing after the blocking read, immediately before dispatch.
-                check(!raw.isClosed && store.pairingRevision() == revision && store.pairedPeer() == peer)
-                certificate.checkValidity()
+                checkPairing()
                 val state = handle(request)
                 writeState(output, state)
                 if (profile.directAdb) {
+                    checkPairing()
                     AdbSetup.writeRequest(output, checkNotNull(adb).exchange(identity, raw.inetAddress, report), profile.pairing)
                 } else if (profile.settings) {
                     AdbSetup.writeRequest(output, null)
                 }
-            } while (profile.persistent)
+                if (!profile.persistent) break
+                // EOF between complete requests is a normal end of the session. A truncated
+                // request still fails in the existing decoder.
+                input.mark(1)
+                if (input.read() == -1) break
+                input.reset()
+            }
         }
+
+        override fun close() = socket.close()
     }
 
     private class Profile(protocol: String?) {
@@ -181,7 +208,7 @@ object SessionControl {
                 add(AdbSetup.ALPN)
                 add(AdbSetup.SWITCH_ALPN)
             }
-            if (socket.useClientMode) add(AdbSetup.SETTINGS_ALPN)
+            if (adb || socket.useClientMode) add(AdbSetup.SETTINGS_ALPN)
         }
         if (socket.useClientMode) {
             // Setup /1 exchanges empty fields with v0.4.3 without invoking either ADB callback.

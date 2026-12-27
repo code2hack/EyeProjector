@@ -75,9 +75,7 @@ class PhoneSessionController private constructor(context: Context) {
     @Volatile private lateinit var activation: PhoneActivationEngine
     private val remoteControls = java.util.concurrent.ConcurrentHashMap<RemoteControlKey, RemoteControlReceipt>()
     internal val adbRequests = com.code2hack.eyeprojector.directhost.adb.PhoneAdbRequests()
-    val pairing = LanPairing(store, PeerRole.PHONE, ::invalidateState, { socket ->
-        SessionControl.serve(store.directory, socket, adbRequests, ::command)
-    })
+    val pairing = LanPairing(store, PeerRole.PHONE, ::invalidateState, adbRequests, ::command)
 
     val appScales = AppScaleCoordinator(AppScalePreferences.open(context), object : AppScaleBackend {
         override fun launch(packageName: String, expected: ProjectionContext, complete: (ProjectionDisplayState?) -> Unit) =
