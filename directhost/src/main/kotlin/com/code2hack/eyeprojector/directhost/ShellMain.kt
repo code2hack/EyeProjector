@@ -884,6 +884,7 @@ private class Session(
     private val inputControls = PhoneTouchDispatcher(controlLock,controlOutputLock) { control!!.outputStream.write(it) }
     @Volatile private var modeOwner: IPhoneModeOwner? = null
     @Volatile private var streamWakeSupported = false
+    private val streamWake = StreamWakeDelivery()
     private var publishedMode: CoordinateModeResult? = null
     private var modePackage: String?=null
     private var modeAppObserved=false
@@ -914,6 +915,25 @@ private class Session(
                     if (modeOwner === owner && streamWakeSupported &&
                         receiverUsability.snapshot().fact?.mode == ReceiverUsabilityMode.NONE)
                         send(Frame(Wire.RECEIVER_WAKE, payload = directive))
+                }
+            }
+            override fun wakeWithResult(directive: ByteArray, incarnationId: String, incarnationSequence: Long,
+                result: IPhoneWakeResult) {
+                val incarnation = ReceiverIncarnation(incarnationId, incarnationSequence)
+                val request = runCatching { StreamWake.decode(directive) }.getOrNull()
+                fun available() = running.get() && modeOwner === owner && streamWakeSupported &&
+                    request?.ownerEpoch == context.ownerEpoch && receiverUsability.snapshot().fact?.incarnation == incarnation &&
+                    (attachmentRequest == null || attachmentWelcomed && attachmentRequest.incarnation == incarnation)
+                if (request == null || !available()) {
+                    runCatching { result.unavailable() }
+                    return
+                }
+                inputOperation {
+                    if (!available()) runCatching { result.unavailable() }
+                    else streamWake.send(request, incarnation, result) {
+                        send(Frame(Wire.RECEIVER_WAKE, payload = directive))
+                        Log.i("EyeProjectorWake", "WIFI_SENT")
+                    }
                 }
             }
         })
@@ -1597,8 +1617,10 @@ private class Session(
             }
             Wire.RECEIVER_USABILITY -> {
                 val fact = ReceiverUsability.from(frame.payload)
-                if (receiverUsability.publish(fact) && frame.stamp == Wire.STREAM_WAKE_CAPABILITY)
-                    streamWakeSupported = true
+                if (receiverUsability.publish(fact)) {
+                    if (frame.stamp == Wire.STREAM_WAKE_CAPABILITY || frame.stamp < 0) streamWakeSupported = true
+                    if (videoPower.interactive) streamWake.observe(fact, frame.stamp)
+                }
                 if (receiverUsability.needsRegion()) prepareHidRegionAsync()
             }
             Wire.HEAD_POINTER -> {
@@ -1643,6 +1665,7 @@ private class Session(
             }
         }
         running.set(false)
+        streamWake.retire()
         videoPower.retire()
         pongLane.retire()
         cameraMediaOwner.requestClose(CameraEndReason.PROJECTION_CLOSED)

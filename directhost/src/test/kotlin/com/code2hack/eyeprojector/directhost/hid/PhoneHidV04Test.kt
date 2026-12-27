@@ -2,6 +2,7 @@ package com.code2hack.eyeprojector.directhost.hid
 
 import com.code2hack.eyeprojector.directhost.activation.*
 import com.code2hack.eyeprojector.directhost.IPhoneInputSession
+import com.code2hack.eyeprojector.directhost.IPhoneWakeResult
 import com.code2hack.eyeprojector.directhost.ProjectionContext
 import com.code2hack.eyeprojector.directhost.input.*
 import com.code2hack.eyeprojector.protocol.*
@@ -60,6 +61,8 @@ class PhoneHidV04Test {
                 val owner = ownerEpoch
                 val original = PhoneHidOriginal(object : IPhoneInputSession {
                     override fun wake(directive: ByteArray) = Unit
+                    override fun wakeWithResult(directive: ByteArray, incarnationId: String, incarnationSequence: Long,
+                        result: IPhoneWakeResult) = result.unavailable()
                     override fun asBinder(): android.os.IBinder? = null
                     override fun active() = sourceActive
                     override fun acceptsPresentation(incarnationId: String, incarnationSequence: Long, hasAttempt: Boolean,
