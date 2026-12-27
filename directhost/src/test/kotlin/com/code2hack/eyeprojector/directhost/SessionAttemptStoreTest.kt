@@ -9,6 +9,8 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 
 class SessionAttemptStoreTest {
     @get:Rule val directory = TemporaryFolder()
@@ -212,6 +214,40 @@ class SessionAttemptStoreTest {
         assertTrue(committed.attempts.getValue("retired").canceled)
         assertTrue(history.length() < before + 256)
         assertEquals(2, original.attempts.size)
+    }
+
+    @Test fun interruptedLegacyMoveRecoversPendingStopBeforePublishingNewHead() {
+        val file = directory.root.resolve("session-attempts.properties")
+        val base = directory.root.resolve(file.name + ".base")
+        val legacy = """
+            owner=old
+            baseline=before
+            stopOwner=old
+            count=1
+            attempt.0.id=proposal
+            attempt.0.baseline=before
+            attempt.0.owner=old
+            attempt.0.canceled=true
+        """.trimIndent()
+        file.writeText(legacy)
+        Files.move(file.toPath(), base.toPath(), ATOMIC_MOVE)
+        directory.root.resolve(file.name + ".history").writeBytes(byteArrayOf(0, 0, 0, 8, 1))
+        val store = SessionAttemptStore(file)
+        val original = store.read()
+        assertEquals("old", original.owner)
+        assertEquals("old", original.stopOwner)
+        assertTrue(original.attempts.getValue("proposal").canceled)
+        var stops = 0
+        val restored = SessionController({}, { stops++ }, initialPhase = SessionPhase.UNKNOWN,
+            initialCorrelation = original, retainCorrelation = store::write)
+        restored.restore("old", "READY")
+        assertEquals(1, stops)
+        restored.backend("old", "STOPPED")
+        val released = SessionAttemptStore(file).read()
+        assertNull(released.owner)
+        assertNull(released.stopOwner)
+        assertTrue(released.attempts.getValue("proposal").retired)
+        assertEquals(legacy, base.readText())
     }
 
     @Test fun unknownCommitOutcomeRetriesCancellationWithoutDispatchingTwice() {
