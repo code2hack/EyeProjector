@@ -16,7 +16,7 @@ file alone leaves it in its original format.
 | File | Contents after its first changed commit |
 | --- | --- |
 | Original `.properties` path | Atomic commit record. Activation uses `attempts=history-v1` and session uses `count=history-v1`. |
-| Original path plus `.base` | Original Properties bytes when `base=true`. The upgrade retains the original inode using a hard link. |
+| Original path plus `.base` | Original Properties bytes when `base=true`. The upgrade moves the original file with a same-directory atomic rename. |
 | Original path plus `.history` | Changed records through `historyBytes`. A zero length allows the file to be absent. |
 
 Inspect the current activation with the head's `current`, `desired`, `wake`,
@@ -25,9 +25,15 @@ the current `owner`, `baseline`, `stopOwner` and `stopUnresolved` fields when ap
 For full history, use `ActivationStore(file).read()` and `SessionAttemptStore(file).read()`
 in the Phone test process. They combine the selected base and committed records.
 Read a consistent fixture with the writer idle. Copy all selected files together
-for an independent process reopen. The v0.4.5 readers reject upgraded heads
-because their count fields now identify the format. Use a separate original
-fixture for a v0.4.5 comparison.
+for an independent process reopen. If the process stops after the move and before
+publication, the original path is absent. The new reader then uses the complete
+legacy state in `.base` and ignores unpublished history. The next changed commit
+publishes the head.
+
+The v0.4.5 readers reject upgraded heads because their count fields now identify
+the format. During an interrupted move they would treat the missing original
+path as empty. Downgrading an upgraded or interrupted installation is unsupported.
+Use a separate original fixture for a v0.4.5 comparison.
 
 ## Comparing work
 

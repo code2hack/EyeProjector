@@ -58,8 +58,9 @@ internal class SessionAttemptStore(file: File) {
 }
 
 /**
- * One writer per store. The atomic head is the sole commit point. It selects an optional immutable
- * legacy base and a byte prefix of the history. Unpublished bytes can be overwritten on retry.
+ * One writer per store. The atomic head selects an optional immutable legacy base and a byte
+ * prefix of the history. During migration, a missing head and a base mean the original legacy
+ * state is still committed. Unpublished bytes can be overwritten on retry.
  * A scalar update replaces only the small head. No replay or copying occurs on the write path.
  */
 internal class AttemptJournal(private val file: File, private val countKey: String) {
@@ -76,17 +77,22 @@ internal class AttemptJournal(private val file: File, private val countKey: Stri
         // A failed rename or directory sync can leave either head visible. Confirm the directory
         // before letting a retry treat a visible update as durable.
         if (publicationPending) syncDirectory()
-        val present = !Files.notExists(file.toPath())
-        val head = if (present) properties(file) else Properties()
-        legacy = present && head.getProperty(countKey) != FORMAT
+        if (Files.notExists(file.toPath())) {
+            legacy = false
+            end = 0L
+            hasBase = !Files.notExists(base.toPath())
+            val original = if (hasBase) properties(base) else Properties()
+            return original to original
+        }
+        val head = properties(file)
+        legacy = head.getProperty(countKey) != FORMAT
         hasBase = legacy || head.getProperty("base").toBoolean()
-        end = head.getProperty("historyBytes", "0").toLong()
-        val initial = when {
+        end = if (legacy) 0L else head.getProperty("historyBytes").toLong()
+        return head to when {
             legacy -> head
             hasBase -> properties(base)
             else -> Properties()
         }
-        return head to initial
     }
 
     fun replay(apply: DataInputStream.() -> Unit) {
@@ -107,7 +113,6 @@ internal class AttemptJournal(private val file: File, private val countKey: Stri
     fun commit(head: Properties, changed: Boolean, encode: DataOutputStream.() -> Unit) {
         val directory = file.parentFile.toPath()
         val payload = if (changed) ByteArrayOutputStream().also { DataOutputStream(it).use(encode) }.toByteArray() else null
-        if (legacy && !base.exists()) Files.createLink(base.toPath(), file.toPath())
         var next = end
         if (payload != null) {
             RandomAccessFile(history, "rw").use { output ->
@@ -119,8 +124,6 @@ internal class AttemptJournal(private val file: File, private val countKey: Stri
                 output.fd.sync()
             }
         }
-        // Persist newly created names before making them reachable through the next head.
-        if (legacy || end == 0L && next > 0L) syncDirectory()
         head.setProperty(countKey, FORMAT)
         head.setProperty("base", hasBase.toString())
         head.setProperty("historyBytes", next.toString())
@@ -130,6 +133,13 @@ internal class AttemptJournal(private val file: File, private val countKey: Stri
                 head.store(output, null)
                 output.fd.sync()
             }
+            // Move the original only once the next head is ready. Sync the base and any newly
+            // created history before publishing the head that refers to them.
+            if (legacy) {
+                publicationPending = true
+                Files.move(file.toPath(), base.toPath(), ATOMIC_MOVE)
+            }
+            if (legacy || end == 0L && next > 0L) syncDirectory()
             publicationPending = true
             Files.move(pending, file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
             syncDirectory()

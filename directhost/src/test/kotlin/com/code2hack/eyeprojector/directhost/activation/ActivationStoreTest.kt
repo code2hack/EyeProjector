@@ -54,7 +54,7 @@ class ActivationStoreTest {
         assertEquals(next, ActivationStore(file).read())
     }
 
-    @Test fun firstWakeLinksLegacyJournalWithoutRewritingIt() {
+    @Test fun firstWakeMovesLegacyJournalWithoutRewritingIt() {
         val legacy = listOf("# old journal", "current=H", "desired=true", "attempt=A", "owner=A",
             "attempts=1", "a.0.id=A", "a.0.h=H", "wake=9", "a.0.base=base\\:one").joinToString("\r\n")
         file.writeText(legacy)
@@ -164,16 +164,18 @@ class ActivationStoreTest {
         assertEquals(engine.journal, persisted)
     }
 
-    @Test fun legacyLinkAndUnpublishedHistorySurviveInterruptedUpgrade() {
+    @Test fun movedLegacyBaseAndUnpublishedHistorySurviveInterruptedUpgrade() {
         val legacy = "current=H\ndesired=true\nwake=4\nattempts=1\na.0.id=A\na.0.h=H\na.0.base=base\n"
         file.writeText(legacy)
         val base = folder.root.resolve(file.name + ".base")
         val history = folder.root.resolve(file.name + ".history")
-        java.nio.file.Files.createLink(base.toPath(), file.toPath())
+        java.nio.file.Files.move(file.toPath(), base.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
         history.writeBytes(ByteArray(256) { 1 })
         val store = ActivationStore(file)
         val old = store.read()
+        assertFalse(file.exists())
         assertEquals(4L, old.current!!.wakeRevision)
+        assertEquals(FeatureAttempt("H", "base"), old.attempts["A"])
         val next = old.copy(current = old.current!!.copy(wakeRevision = 5), aliases = old.aliases.history().withEntry("new", "H"))
         store.write(next)
         assertEquals(legacy, base.readText())
