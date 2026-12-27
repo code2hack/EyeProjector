@@ -12,7 +12,6 @@ import android.content.Context
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
-import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiManager
@@ -66,18 +65,8 @@ class ReceiverSessionService : Service() {
     private var destroying = false
     private var powerReceiverRegistered = false
     private var networkRegistered = false
-    private val wifiNetworks = mutableSetOf<Network>()
-    private var wifiLost = false
-    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            if (destroying || !wifiNetworks.add(network) || wifiNetworks.size != 1) return
-            owner.networkRestored(routeChanged = wifiLost)
-            wifiLost = false
-        }
-
-        override fun onLost(network: Network) {
-            if (wifiNetworks.remove(network) && wifiNetworks.isEmpty()) wifiLost = true
-        }
+    private val networkCallback = WifiRouteCallback { routeChanged ->
+        if (!destroying) owner.networkRestored(routeChanged)
     }
     private var lastInteractive: Boolean? = null
     private fun interactiveState() = getSystemService(PowerManager::class.java).isInteractive

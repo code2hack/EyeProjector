@@ -1,6 +1,7 @@
 package com.code2hack.eyeprojector.directrg
 
 import android.media.MediaCodec
+import android.net.Network
 import android.opengl.EGL14
 import android.os.SystemClock
 import android.view.Surface
@@ -27,8 +28,35 @@ class PairedMediaRecoveryTest {
     @get:Rule val temporary = TemporaryFolder()
     private val tick = TimeUnit.SECONDS.toNanos(1)
 
+    @Test fun wifiCallbackReportsEachReplacementOnceInEitherOrder() {
+        val changes = mutableListOf<Boolean>()
+        val callback = WifiRouteCallback { changes.add(it) }
+        val old = Network(1)
+        val next = Network(2)
+        val spare = Network(3)
+        callback.onAvailable(old)
+        callback.onAvailable(Network(1))
+        callback.onAvailable(spare)
+        callback.onLost(spare)
+        callback.onLost(spare)
+        callback.onAvailable(next)
+        assertEquals(listOf(false), changes)
+        callback.onLost(old)
+        callback.onLost(old)
+        callback.onAvailable(next)
+        assertEquals(listOf(false, true), changes)
+        callback.onLost(next)
+        assertEquals(listOf(false, true), changes)
+        callback.onAvailable(spare)
+        callback.onAvailable(spare)
+        assertEquals(listOf(false, true, true), changes)
+    }
+
     @Test fun scheduledHeartbeatRecoversBlackholedMediaAfterWifiReturnsWhileSleeping() {
         Fixture().use { f ->
+            val callback = WifiRouteCallback(f.owner::networkRestored)
+            val old = Network(1)
+            callback.onAvailable(old)
             val first = f.attachment(1)
             val original = f.owner.session!!
             f.await("initial heartbeat") { first.frames().any { it.channel == Wire.PING } }
@@ -36,9 +64,10 @@ class PairedMediaRecoveryTest {
             f.sleep()
             f.await("original sleep reported") { !f.power(first).interactive }
             f.online = false
+            callback.onLost(old)
             f.await("paired transport failed") { f.unavailable.get() > 0 }
             f.online = true
-            f.owner.networkRestored(routeChanged = true)
+            callback.onAvailable(Network(2))
             // The original socket accepts every write indefinitely. Only the replacement responds.
             val next = f.attachment(2)
             assertEquals(first.attachment().copy(attempt = 2), next.attachment())
@@ -119,12 +148,16 @@ class PairedMediaRecoveryTest {
 
     @Test fun sleepingAndStaticMediaThatAnswersAfterReturnKeepsTheOriginalSocket() {
         Fixture().use { f ->
+            val callback = WifiRouteCallback(f.owner::networkRestored)
+            val old = Network(1)
+            callback.onAvailable(old)
             val peer = f.attachment(1)
             val original = f.owner.session!!
             f.quietTimer(original, peer)
             f.replyToProbe(peer, original, 1)
             f.sleep()
-            f.owner.networkRestored(routeChanged = true)
+            callback.onAvailable(Network(2))
+            callback.onLost(old)
             val now = SystemClock.elapsedRealtimeNanos() + 30 * tick
             original.heartbeat(elapsedNs = now)
             original.heartbeat(elapsedNs = now + tick)
@@ -148,8 +181,11 @@ class PairedMediaRecoveryTest {
         }
     }
 
-    @Test fun networkReturnReobservesEvenWithOldStatusBlockedAndNoNativeWake() {
+    @Test fun overlappingWifiHandoverReobservesEvenWithOldStatusBlockedAndNoNativeWake() {
         Fixture().use { f ->
+            val callback = WifiRouteCallback(f.owner::networkRestored)
+            val old = Network(1)
+            callback.onAvailable(old)
             val first = f.attachment(1)
             val original = f.owner.session!!
             f.quietTimer(original, first)
@@ -166,12 +202,16 @@ class PairedMediaRecoveryTest {
                     activation = ActivationReply(ActivationDirective("obsolete-H", true, 9, "obsolete")))
             }
             assertTrue(entered.await(3, TimeUnit.SECONDS))
-            f.owner.networkRestored(routeChanged = true)
-            assertTrue(interrupted.await(1, TimeUnit.SECONDS))
+            // Keep the heartbeat continuous so only the Wi-Fi callback can start the short check.
             val now = SystemClock.elapsedRealtimeNanos()
             original.heartbeat(elapsedNs = now)
+            f.replyToProbe(first, original, 2)
+            callback.onAvailable(Network(2))
+            callback.onLost(old)
+            assertTrue(interrupted.await(1, TimeUnit.SECONDS))
             original.heartbeat(elapsedNs = now + tick)
             original.heartbeat(elapsedNs = now + 2 * tick)
+            original.heartbeat(elapsedNs = now + 3 * tick)
             val next = f.attachment(2)
             assertEquals(first.attachment().copy(attempt = 2), next.attachment())
             assertFalse(f.power(next).interactive)
