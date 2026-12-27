@@ -416,9 +416,9 @@ class PhoneSessionController private constructor(context: Context) {
                 val observedId = report?.takeIf(activation::acceptsPresentation)?.activationId
                 val legacyOwner = if (request.operation == SessionControl.Operation.STOP)
                     controller.stopCallerOwner(request.startEpoch.ifEmpty { request.epoch }) else null
-                val cleanupId = legacyOwner?.let { activation.journal.attempts[it]?.activation }
+                val cleanupId = legacyOwner?.let { activation.activationForOwner(it) }
                 val failedId = if (request.operation == SessionControl.Operation.FAILED && controller.ownership().state.epoch == request.epoch)
-                    activation.journal.attempts[request.epoch]?.activation else null
+                    activation.activationForOwner(request.epoch) else null
                 val affected = cancelId ?: observedId ?: cleanupId ?: failedId
                 if (affected != null && retireFastOwner(affected, cancelId != null,
                         cancelId != null || report?.mode == ReceiverUsabilityMode.NONE || cleanupId != null || failedId != null).notify) invalidateInput()
@@ -585,7 +585,7 @@ class PhoneSessionController private constructor(context: Context) {
         return featureLane.submit<SessionState> {
         drain()
         val owner = if (controller.acceptsStopCaller(expectedEpoch)) controller.stopCallerOwner(expectedEpoch) else null
-        val h = owner?.let { activation.journal.attempts[it]?.activation }
+        val h = owner?.let { activation.activationForOwner(it) }
         val retirement = h?.let { retireFastOwner(it,true,true) }
             ?: synchronized(fastLock) { FastRetirement(localRevision.get(),false) }
         if (retirement.notify) invalidateInput()

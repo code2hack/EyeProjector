@@ -2,7 +2,21 @@ package com.code2hack.eyeprojector.protocol
 
 enum class ActivationGoal { USABLE, PROJECTED }
 
-/** Feature identities never replace backend epochs or the existing attempt cancellation ledger. */
+/** A receiver allocates these before sending a launch or opening an admission. Older peers treat
+ * the whole value as an opaque ID. A retry always uses the same value, including after restart. */
+object ReceiverGeneration {
+    fun id(sequence: Long, token: String) = "$sequence:$token"
+    fun sequence(id: String): Long? = id.substringBefore(':', "").toLongOrNull()?.takeIf { it > 0 }
+}
+
+/** Reserve the next revision range once on Phone process recovery. The first revision in a new
+ * range rebinds presentation for the same owner without issuing a wake. */
+object WakeRevision {
+    private const val RANGE = 1L shl 32
+    fun nextBase(previous: Long): Long = Math.addExact(previous - previous % RANGE, RANGE)
+    fun isRebase(revision: Long) = revision > 0 && revision % RANGE == 0L
+}
+
 data class ActivationIntent(val triggerId: String)
 data class CancelTrigger(val triggerId: String, val admissionId: String)
 data class CancelActivation(val activationId: String)

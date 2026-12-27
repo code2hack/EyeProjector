@@ -37,7 +37,8 @@ internal class PairedSessionClient(
     private var generation = Generation()
     private data class Attempt(val id: String = UUID.randomUUID().toString(), var baseline: String = "", var owner: String? = null)
     // Allocate before even the automatic first STATUS can open a transport.
-    private var admission: Attempt? = Attempt()
+    private var admission: Attempt? = if (feature == null) Attempt() else null
+    private fun newAdmission() = feature?.let { Attempt(it.newAdmission()) } ?: Attempt()
     private data class OwnerCommand(val request: SessionControl.Request, val attempt: Attempt?, val generation: Generation)
     private data class RenderedKey(val epoch: String, val admissionId: String, val generation: Generation)
     private val pendingRendered = mutableSetOf<RenderedKey>()
@@ -80,7 +81,7 @@ internal class PairedSessionClient(
             if (closed.get()) return
             advanceActivation()
             connectWanted = true
-            if (admission == null) admission = Attempt()
+            if (admission == null) admission = newAdmission()
             queuePoll()
         }
     }
@@ -88,10 +89,12 @@ internal class PairedSessionClient(
     fun launch(scope: ReceiverLaunchScope) {
         synchronized(lock) {
             if (closed.get()) return
-            val attempt = admission ?: Attempt().also { admission = it }
+            if (feature?.state?.retiredTrigger == scope.trigger || feature?.state?.triggers?.get(scope.trigger)?.canceled == true) return
             val newTrigger = feature != null && scope.trigger !in feature.state.triggers
+            val attempt = if (newTrigger) newAdmission() else admission ?: newAdmission()
             feature?.launch(scope, attempt.id)
             if (newTrigger) advanceActivation()
+            admission = attempt
             if (feature == null) connectWanted = true
             queuePoll()
         }
@@ -121,10 +124,12 @@ internal class PairedSessionClient(
         }
         try { feature?.startIncarnation() } catch (_: Exception) { deliver(onUnavailable); return }
         reconcile()
-        val attempt = synchronized(lock) {
-            if (closed.get() || original != generation) return
-            (admission ?: Attempt().also { admission = it })
-        }
+        val attempt = try {
+            synchronized(lock) {
+                if (closed.get() || original != generation) return
+                admission ?: newAdmission().also { admission = it }
+            }
+        } catch (_: Exception) { deliver(onUnavailable); return }
         val state = exchange(SessionControl.Request.observeAttempt(attempt.id), generation = original) ?: return
         val receipt = state.receipt
         synchronized(lock) {
@@ -143,14 +148,14 @@ internal class PairedSessionClient(
     private fun reconcile() {
         feature?.pendingTriggers()?.forEach { t ->
             exchange(SessionControl.Request(SessionControl.Operation.STATUS,
-                cancelTrigger = CancelTrigger(t.scope.trigger, t.admission)), notify = false)
+                cancelTrigger = CancelTrigger(t.wireId, t.admission)), notify = false)
         }
         feature?.state?.pendingCancel?.toList()?.forEach { h ->
             exchange(SessionControl.Request(SessionControl.Operation.STATUS, cancelActivation = CancelActivation(h)), notify = false)
         }
         val completed = synchronized(lock) {
             featureCompletions.filter { c ->
-                (c.trigger == null || feature?.state?.triggers?.get(c.trigger)?.acknowledged == true) &&
+                (c.trigger == null || feature?.pendingTriggers()?.none { it.scope.trigger == c.trigger } == true) &&
                     (c.activation == null || c.activation !in feature?.state?.pendingCancel.orEmpty())
             }.also { featureCompletions.removeAll(it.toSet()) }
         }
@@ -205,6 +210,7 @@ internal class PairedSessionClient(
     fun command(operation: SessionControl.Operation, epoch: String) {
         synchronized(lock) {
             if (closed.get()) return
+            if (operation == SessionControl.Operation.STATUS && admission == null) admission = newAdmission()
             val original = OwnerCommand(SessionControl.Request(operation, epoch, admission?.id.orEmpty()), admission, generation)
             val rendered = if (operation == SessionControl.Operation.RENDERED)
                 RenderedKey(epoch, original.request.startEpoch, original.generation) else null

@@ -73,11 +73,11 @@ internal fun startupFacadeScenarios() {
             s.whenActivationReady(selected){ready=it};MainQueue.drain();check(ready?.target==ProjectionContext(a,"startup-token"))
             val journal=saved.read()
             if(stopBeforeRestore){
-                check(journal.aliases[offered.id]=="restored-H" && "restored-H" in journal.canceled)
+                check(journal.current?.id == replacement!!.id && journal.aliases.isEmpty())
                 check(d.activationId==replacement!!.id && d.activationId!="restored-H")
                 println("PASS actual facade pre-load Stop durably cancels original restored H before retry; H2 reaches Ready")
             } else {
-                check(journal.aliases[offered.id]=="restored-H" && d.activationId=="restored-H")
+                check(journal.aliases.isEmpty() && d.activationId=="restored-H")
                 println("PASS actual facade offered startup handle survives restored canonical alias and delivers original-handle Ready")
             }
             observing.close()

@@ -2,7 +2,6 @@ package com.code2hack.eyeprojector.directhost.activation
 
 import com.code2hack.eyeprojector.directhost.ProjectionContext
 import com.code2hack.eyeprojector.directhost.SessionController
-import com.code2hack.eyeprojector.directhost.history
 import com.code2hack.eyeprojector.protocol.*
 import java.util.UUID
 
@@ -40,21 +39,39 @@ internal class PhoneActivationEngine(
     }
     private var presentationRevision = -1L
     private var demandPending = false
+    private var lastHidAdmission: Long? = null
     // Keep a consumed original terminal even when its atomic journal write needs retrying.
     private val pendingConsumedControls = linkedSetOf<RemoteControlKey>()
     private val pendingConsumedAdmissions = linkedMapOf<String, String>()
     val desired get() = journal.current?.desired == true
     val ready get() = handle?.let { local.state(it).phase == ActivationPhase.READY } == true
-    private fun save(value: ActivationJournal) {
-        try { write(value); journal = value }
-        catch (error: Exception) {
-            // A failed return can follow publication. Complete this turn only if the durable
-            // journal confirms the exact transition, so a retry never issues a second wake.
-            journal = read()
-            if (journal != value) throw error
+    init {
+        journal.current?.takeIf { it.desired }?.let {
+            val base = WakeRevision.nextBase(it.revisionBase)
+            save(journal.copy(current = it.copy(wakeRevision = base, revisionBase = base)))
         }
     }
+
+    private fun save(value: ActivationJournal) {
+        val durable = value.durable()
+        if (durable != journal.durable()) {
+            try { write(durable) }
+            catch (error: Exception) {
+                // Publication can succeed before a failed return. Preserve the live wake and
+                // local handles when the durable transition is confirmed.
+                if (read() != durable) throw error
+            }
+        }
+        journal = value
+    }
+
+    private fun advanceWake(current: DesiredActivation): DesiredActivation {
+        val next = Math.addExact(current.wakeRevision, 1)
+        return if (WakeRevision.isRebase(next)) current.copy(revisionBase = next, wakeRevision = next + 1)
+        else current.copy(wakeRevision = next)
+    }
     fun resolve(id: String) = journal.aliases[id] ?: id
+    fun activationForOwner(owner: String) = journal.current?.takeIf { it.attempt == owner }?.id
     private fun retireLocal(id: String) {
         if (handle?.id == id) {
             local.cancelActivation(handle!!)?.let { canceledLocalAttempts[it.id] = it }
@@ -67,28 +84,33 @@ internal class PhoneActivationEngine(
         if (original != null && (original != journal.current?.id || !desired)) return ActivationHandle(original, cause)
         if (desired) {
             val h = handle!!
-            val aliases = if (id != h.id && original == null) journal.aliases.history().withEntry(id, h.id) else journal.aliases
+            val aliases = if (id != h.id && original == null) mapOf(id to h.id) else journal.aliases
             val originalDemand = journal.current!!
             if (demandId != null && originalDemand.demandId != demandId) {
-                save(journal.copy(aliases = aliases, current = originalDemand.copy(goal = ActivationGoal.PROJECTED,
-                    demandId = demandId, wakeRevision = originalDemand.wakeRevision + 1)))
+                save(journal.copy(aliases = aliases, current = advanceWake(originalDemand).copy(goal = ActivationGoal.PROJECTED, demandId = demandId)))
                 presentation = null; demandPending = true
                 localAttempt?.let(local::awaitingPresentation)
             }
             // Weaker requests join the current PROJECTED demand; only a new wake after loss advances it.
             else if (!ready && !demandPending) {
                 val c = journal.current!!
-                save(journal.copy(aliases = aliases, current = c.copy(wakeRevision = c.wakeRevision + 1)))
+                save(journal.copy(aliases = aliases, current = advanceWake(c)))
                 presentation = null; demandPending = true
             } else if (aliases !== journal.aliases) save(journal.copy(aliases = aliases))
             return h
         }
-        save(journal.copy(current = DesiredActivation(id, goal = if (demandId == null) ActivationGoal.USABLE else ActivationGoal.PROJECTED,
-            demandId = demandId), aliases = journal.aliases.history().withEntry(id, id)))
+        if (id == journal.current?.id) return ActivationHandle(id, cause)
+        save(newActivation(id, demandId))
         handle = local.restoreActivation(id, cause)
+        lastHidAdmission = null
         localAttempt = null; presentation = null; inputPresentation = null; presentationRevision = -1; demandPending = true
         return handle!!
     }
+
+    private fun newActivation(id: String, demandId: String? = null) = journal.copy(
+        current = DesiredActivation(id, goal = if (demandId == null) ActivationGoal.USABLE else ActivationGoal.PROJECTED,
+            demandId = demandId),
+        aliases = emptyMap(), triggers = emptyMap(), consumedControls = emptySet())
 
     /** Original observed native NONE, never pointer absence or setup UNKNOWN. Writer lane only. */
     fun observeHidWake(wake: HidWakeRequest, wakeAlreadyIssued: Boolean = false): Boolean {
@@ -98,11 +120,13 @@ internal class PhoneActivationEngine(
             resolve(original.handle.id) != c.id || original.attemptId != c.attempt ||
             original.context != context() || original.context.ownerEpoch != c.ownerEpoch ||
             wake.regionId == null || wake.word == null || (wake.word ushr 2) == 0L || (wake.word and 3L) != 0L) return false
+        if (lastHidAdmission?.let { original.admissionRevision <= it } == true) return false
+        lastHidAdmission = original.admissionRevision
         presentation = null; inputPresentation = null
         localAttempt?.let(local::invalidatePresentation)
         // A fresh press on an unavailable receiver can retry an earlier unfulfilled wake.
         // A request issued in this same actor turn already carries the fresh revision.
-        if (!wakeAlreadyIssued) save(journal.copy(current = c.copy(wakeRevision = c.wakeRevision + 1)))
+        if (!wakeAlreadyIssued) save(journal.copy(current = advanceWake(c)))
         demandPending = true
         return true
     }
@@ -116,28 +140,38 @@ internal class PhoneActivationEngine(
     fun stop(expectedEpoch: String? = null): SessionState {
         if (expectedEpoch != null && !core.acceptsStopCaller(expectedEpoch)) return core.state()
         if (expectedEpoch == null) journal.current?.let { cancel(it.id) }
-        else core.stopCallerOwner(expectedEpoch)?.let { owner -> journal.attempts[owner]?.activation?.let(::cancel) }
+        else core.stopCallerOwner(expectedEpoch)?.let { owner -> activationForOwner(owner)?.let(::cancel) }
         // A legacy backend with no feature mapping still retains its original epoch-bound semantics.
         if (expectedEpoch != null) core.stop(expectedEpoch) else if (!desired) core.ownership().resourceOwner?.let { owner ->
-            if (journal.attempts[owner] == null) core.stop(owner)
+            if (activationForOwner(owner) == null) core.stop(owner)
         }
         tick()
         return state()
     }
     fun cancel(requested: String, initialOriginal: String? = null) {
-        // Only the facade's immutable first journal observation supplies initialOriginal.
-        // Unknown remote T / arbitrary stale H cancellation never resolves against journal.current.
         val id = journal.aliases[requested] ?: initialOriginal ?: requested
-        val c = journal.current
-        save(journal.copy(aliases = journal.aliases.history().withEntry(requested, id), canceled = journal.canceled.withEntry(id),
-            current = c?.takeIf { it.id == id }?.copy(desired = false) ?: c))
-        retireLocal(id)
+        val current = journal.current ?: return
+        if (current.id != id || !current.desired) return
+        cancelCurrent(journal, current)
+    }
+
+    private fun cancelCurrent(value: ActivationJournal, current: DesiredActivation) {
+        save(value.copy(current = current.copy(desired = false),
+            stoppingOwner = current.attempt ?: value.stoppingOwner))
+        retireLocal(current.id)
         cancelActualOwner()
     }
+
     private fun cancelActualOwner() {
-        val actual = core.ownership().resourceOwner ?: return
-        val a = journal.attempts[actual] ?: return
-        if (a.activation in journal.canceled) core.cancelStart(a.baseline, actual)
+        val pending = journal.stoppingOwner ?: return
+        val actual = core.ownership()
+        if (actual.resourceOwner == pending && !actual.releasing) core.stop(pending)
+        else if (actual.released || actual.resourceOwner != pending && actual.state.phase != SessionPhase.UNKNOWN) {
+            val current = journal.current
+            val retired = current?.takeIf { !it.desired && it.attempt == pending }
+                ?.copy(attempt = null, ownerEpoch = "", baseline = null)
+            save(journal.copy(stoppingOwner = null, current = retired ?: current))
+        }
     }
 
     private fun controlKey(request: SessionControl.Request): RemoteControlKey? = request.remoteControlKey()?.let {
@@ -161,7 +195,7 @@ internal class PhoneActivationEngine(
             else -> null
         } ?: return false
         val current = journal.current ?: return false
-        return activation == current.id && current.ownerEpoch == owner && journal.attempts[owner]?.activation == activation &&
+        return activation == current.id && current.ownerEpoch == owner && activationForOwner(owner) == activation &&
             core.ownership().resourceOwner == owner && retainsWorkspace(owner)
     }
 
@@ -180,7 +214,7 @@ internal class PhoneActivationEngine(
         val incoming = request.incarnation
         val current = journal.incarnation
         if (incoming != null && current != null && incoming != current && incoming.sequence <= current.sequence) return false
-        request.intent?.let { return it.triggerId !in journal.triggers }
+        request.intent?.let { return isFreshTrigger(it.triggerId) }
         return when (request.operation) {
             SessionControl.Operation.START -> core.acceptsStartCaller(request.epoch)
             SessionControl.Operation.STOP -> core.acceptsStopCaller(request.startEpoch.ifEmpty { request.epoch })
@@ -190,10 +224,10 @@ internal class PhoneActivationEngine(
 
     fun remoteControlRecorded(request: SessionControl.Request): Boolean {
         if (consumedRemoteControl(request)) return controlKey(request) in journal.consumedControls
-        request.cancelTrigger?.let { return journal.triggers[it.triggerId]?.canceled == true }
-        request.cancelActivation?.let { return resolve(it.activationId) in journal.canceled }
-        request.intent?.let { return it.triggerId in journal.triggers }
-        return false
+        request.cancelTrigger?.let { return journal.triggers[it.triggerId]?.canceled == true || !isFreshTrigger(it.triggerId) }
+        request.cancelActivation?.let { return resolve(it.activationId) != journal.current?.id || !desired }
+        request.intent?.let { return !isFreshTrigger(it.triggerId) }
+        return !requiresUserControl(request)
     }
 
     /** A consumed control gets a terminal receipt, without executing its activation/cancel handler. */
@@ -205,22 +239,34 @@ internal class PhoneActivationEngine(
             // The paired reconciler sends T cancellation and then its H cancellation for one action.
             pendingConsumedControls.add(RemoteControlKey(RemoteControlKind.CANCEL_ACTIVATION, resolve(activation)))
         } }
-        var triggers = journal.triggers.history()
-        var consumed = journal.consumedControls
-        for (key in pendingConsumedControls) consumed = consumed.withEntry(key)
+        var next = journal
+        val consumed = journal.consumedControls + pendingConsumedControls
         for (key in pendingConsumedControls) when (key.kind) {
-            RemoteControlKind.INTENT -> if (key.id !in triggers)
-                triggers = triggers.withEntry(key.id, TriggerBinding(null, pendingConsumedAdmissions[key.id].orEmpty(), canceled = true))
-            RemoteControlKind.CANCEL_TRIGGER -> triggers = triggers.withEntry(key.id,
-                (triggers[key.id] ?: TriggerBinding(null, pendingConsumedAdmissions[key.id].orEmpty())).copy(canceled = true))
+            RemoteControlKind.INTENT, RemoteControlKind.CANCEL_TRIGGER -> {
+                val old = next.triggers[key.id]
+                val canceled = (old ?: TriggerBinding(null, pendingConsumedAdmissions[key.id].orEmpty())).copy(canceled = true)
+                next = bindTrigger(next, key.id, canceled)
+            }
             else -> Unit
         }
-        if (triggers !== journal.triggers || consumed !== journal.consumedControls)
-            save(journal.copy(triggers = triggers, consumedControls = consumed))
+        save(next.copy(consumedControls = consumed))
         pendingConsumedControls.clear()
         pendingConsumedAdmissions.clear()
         val result = reply(core.state(), request.cancelTrigger?.triggerId ?: request.intent?.triggerId)
         return result.copy(activation = result.activation?.copy(cancelAcknowledged = request.cancelActivation?.activationId))
+    }
+
+    private fun isFreshTrigger(id: String): Boolean {
+        if (id in journal.triggers) return false
+        val generation = ReceiverGeneration.sequence(id)
+        return if (generation == null) journal.triggerGeneration == 0L else generation > journal.triggerGeneration
+    }
+
+    private fun bindTrigger(value: ActivationJournal, id: String, binding: TriggerBinding): ActivationJournal {
+        val generation = ReceiverGeneration.sequence(id) ?: 0L
+        // Only the current activation can still be canceled by a lost trigger reply.
+        val active = value.triggers.filterValues { it.activation != null && it.activation == value.current?.id }
+        return value.copy(triggers = active + (id to binding), triggerGeneration = maxOf(generation, value.triggerGeneration))
     }
 
     fun command(request: SessionControl.Request, presentationSource: Long? = null): SessionState {
@@ -234,15 +280,11 @@ internal class PhoneActivationEngine(
         }
         request.cancelTrigger?.let { cancel ->
             val old = journal.triggers[cancel.triggerId]
-            // Original T and its mapped whole-H cancellation are one durable transition.
-            val h = old?.activation
-            val c = journal.current
-            save(journal.copy(triggers = journal.triggers.history().withEntry(cancel.triggerId,
-                (old ?: TriggerBinding(null, cancel.admissionId)).copy(canceled = true)),
-                canceled = if (h == null) journal.canceled else journal.canceled.withEntry(h),
-                current = c?.takeIf { it.id == h }?.copy(desired = false) ?: c))
-            h?.let(::retireLocal)
-            cancelActualOwner()
+            val current = journal.current
+            val binding = (old ?: TriggerBinding(null, cancel.admissionId)).copy(canceled = true)
+            val next = bindTrigger(journal, cancel.triggerId, binding)
+            if (current != null && current.desired && old?.activation == current.id) cancelCurrent(next, current)
+            else if (old != null || isFreshTrigger(cancel.triggerId)) save(next)
         }
         request.cancelActivation?.let { cancel(it.activationId) }
         val incoming = request.intent
@@ -255,12 +297,13 @@ internal class PhoneActivationEngine(
             val old = journal.triggers[incoming.triggerId]
             if (old?.canceled == true || old?.activation in journal.canceled) return reply(core.state(), incoming.triggerId)
             if (old == null) {
+                if (!isFreshTrigger(incoming.triggerId)) return reply(core.state(), incoming.triggerId)
                 if (request.operation == SessionControl.Operation.START && !core.acceptsStartCaller(request.epoch))
                     return reply(core.state(), incoming.triggerId)
                 val id = if (desired) handle!!.id else newId()
                 // H and T->H are ONE journal write. A crash cannot leave an orphan desired H.
-                save(journal.copy(current = if (desired) journal.current else DesiredActivation(id),
-                    triggers = journal.triggers.history().withEntry(incoming.triggerId, TriggerBinding(id, request.startEpoch))))
+                val next = if (desired) journal else newActivation(id)
+                save(bindTrigger(next, incoming.triggerId, TriggerBinding(id, request.startEpoch)))
                 if (handle == null) handle = local.restoreActivation(id, ActivationCause.GLASSES_LAUNCH)
             }
         }
@@ -299,16 +342,16 @@ internal class PhoneActivationEngine(
                 localAttempt?.let(local::invalidatePresentation)
             }
         }
-        if (c.attempt != null && actual.released) {
+        if (c.attempt != null && (actual.released || actual.state.phase.active && actual.resourceOwner != c.attempt)) {
             localAttempt?.let { local.released(it) }; localAttempt = null
-            save(journal.copy(current = c.copy(attempt = null, ownerEpoch = "")))
+            save(journal.copy(current = c.copy(attempt = null, ownerEpoch = "", baseline = null),
+                consumedControls = journal.consumedControls.filterTo(mutableSetOf()) { it.id != c.attempt }))
             c = journal.current!!
         }
         if (c.attempt == null && actual.resourceOwner != null && !actual.releasing && actual.state.phase.active &&
-            journal.attempts[actual.resourceOwner] == null) {
+            journal.stoppingOwner == null) {
             val a = actual.resourceOwner
-            save(journal.copy(current = c.copy(attempt = a, ownerEpoch = a),
-                attempts = journal.attempts.history().withEntry(a, FeatureAttempt(c.id, a))))
+            save(journal.copy(current = c.copy(attempt = a, ownerEpoch = a, baseline = a)))
             c = journal.current!!
         }
         if (c.attempt == null) {
@@ -316,14 +359,12 @@ internal class PhoneActivationEngine(
             setup()?.let { return }
             val a = newId()
             // Journal A->H before core admission; a crash between these writes can only retry this A.
-            save(journal.copy(current = c.copy(attempt = a),
-                attempts = journal.attempts.history().withEntry(a, FeatureAttempt(c.id, actual.state.epoch))))
+            save(journal.copy(current = c.copy(attempt = a, baseline = actual.state.epoch)))
             c = journal.current!!
         }
         val a = c.attempt!!
         if (localAttempt?.id != a) localAttempt = local.beginAttempt(handle!!, a)
-        val binding = journal.attempts[a] ?: return
-        if (actual.resourceOwner == null && actual.released) core.start(binding.baseline, a, setup())
+        if (actual.resourceOwner == null && actual.released) core.start(c.baseline, a, setup())
         val after = core.ownership()
         val owner = after.resourceOwner?.takeIf { it == a }
         if (owner != null && c.ownerEpoch != owner) save(journal.copy(current = journal.current!!.copy(ownerEpoch = owner)))
@@ -349,7 +390,7 @@ internal class PhoneActivationEngine(
             if (changedSource) journal.current?.takeIf {
                 it.desired && it.attempt != null && !retainsWorkspace(it.ownerEpoch)
             }?.let { c ->
-                save(journal.copy(current = c.copy(wakeRevision = c.wakeRevision + 1)))
+                save(journal.copy(current = advanceWake(c)))
                 demandPending = true
             }
         }
@@ -360,7 +401,7 @@ internal class PhoneActivationEngine(
         val c = journal.current ?: return false
         return c.desired && c.id !in journal.canceled && report.incarnation == journal.incarnation &&
             report.revision > presentationRevision && report.activationId == c.id && report.ownerEpoch == c.ownerEpoch &&
-            report.wakeRevision <= c.wakeRevision && admitsPresentation(context(), report)
+            report.wakeRevision in c.revisionBase..c.wakeRevision && admitsPresentation(context(), report)
     }
     private fun satisfies(goal: ActivationGoal, mode: ReceiverUsabilityMode) =
         mode == ReceiverUsabilityMode.PROJECTED || goal == ActivationGoal.USABLE && mode == ReceiverUsabilityMode.LOCAL_PANEL
@@ -379,7 +420,7 @@ internal class PhoneActivationEngine(
         val c = journal.current
         val t = triggerId?.let { id -> journal.triggers[id]?.let {
             TriggerReceipt(id, it.activation, if (it.canceled || it.activation in journal.canceled) TriggerDisposition.CANCELED else TriggerDisposition.MAPPED)
-        } }
+        } ?: if (!isFreshTrigger(id)) TriggerReceipt(id, null, TriggerDisposition.CANCELED) else null }
         val status = if (c?.desired == true && !value.phase.active) setup()?.let { value.copy(detail = it) } ?: value else value
         return status.copy(activation = ActivationReply(c?.let { ActivationDirective(it.id, it.desired, it.wakeRevision, it.ownerEpoch, it.goal) }, t))
     }

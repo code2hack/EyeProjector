@@ -4,7 +4,7 @@ import com.code2hack.eyeprojector.protocol.*
 import java.io.IOException
 import java.util.UUID
 
-/** Phone and paired Receiver commands share one owner and a durable admission/cancellation ledger. */
+/** Phone and paired Receiver commands share one owner and a durable generation and pending cancellation. */
 class SessionController(
     private val startBackend: (String) -> Unit,
     private val stopBackend: () -> Unit,
@@ -20,6 +20,7 @@ class SessionController(
     data class Correlation(
         val owner: String? = null, val baseline: String? = null, val attempts: Map<String, Binding> = emptyMap(),
         val stopOwner: String? = null, val stopUnresolved: Boolean = false,
+        val generation: Long = 0, val retiredAdmission: String? = null, val retiredCanceled: Boolean = false,
     )
     private var current = SessionState(newEpoch(), initialPhase)
     private var backendStarted = false
@@ -28,9 +29,10 @@ class SessionController(
     private var ownerBase = initialCorrelation.baseline
     private var releasing = false
     private var terminalFailure: String? = null
-    private var attempts = initialCorrelation.attempts.history()
-    private val live = attempts.keys.filterTo(mutableSetOf()) { !attempts.getValue(it).retired }
-    private val canceling = live.filterTo(mutableSetOf()) { attempts.getValue(it).canceled }
+    private var attempts = initialCorrelation.attempts.filterValues { !it.retired }
+    private var generation = initialCorrelation.generation
+    private var retiredAdmission = initialCorrelation.retiredAdmission
+    private var retiredCanceled = initialCorrelation.retiredCanceled
     private var lastRefresh: RefreshContext? = null
     private var stopOwner = initialCorrelation.stopOwner
     private var stopUnresolved = initialCorrelation.stopUnresolved
@@ -38,12 +40,13 @@ class SessionController(
     private var retained = initialCorrelation.copy(attempts = attempts)
     private var retentionFailed = false
 
-    private fun correlation() = Correlation(actualOwner(), ownerBase, attempts, stopOwner, stopUnresolved)
+    private fun correlation() = Correlation(actualOwner(), ownerBase, attempts, stopOwner, stopUnresolved,
+        generation, retiredAdmission, retiredCanceled)
 
     /** The desired state remains retryable after an irreversible backend observation. */
     private fun retain(): Boolean = try {
         val value = correlation()
-        if (retentionFailed || value.attempts !== retained.attempts || value != retained) {
+        if (retentionFailed || value != retained) {
             retainCorrelation(value)
             retained = value
         }
@@ -80,9 +83,15 @@ class SessionController(
     private data class RefreshContext(val epoch: String, val unknown: Boolean, val owner: String?, val baseline: String?)
 
     private fun record(id: String, binding: Binding): Binding {
-        attempts = attempts.withEntry(id, binding)
-        if (binding.retired) live.remove(id) else live.add(id)
-        if (binding.canceled && !binding.retired) canceling.add(id) else canceling.remove(id)
+        if (binding.retired) {
+            attempts = attempts - id
+            if (ReceiverGeneration.sequence(id)?.let { it < generation } != true) {
+                retiredAdmission = id
+                retiredCanceled = binding.canceled
+            }
+        } else if (attempts[id] != binding) {
+            attempts = attempts + (id to binding)
+        }
         return binding
     }
 
@@ -90,7 +99,7 @@ class SessionController(
         val context = RefreshContext(current.epoch, current.phase == SessionPhase.UNKNOWN, actualOwner(), ownerBase)
         if (context == lastRefresh) return
         lastRefresh = context
-        for (id in live.toList()) record(id, refresh(attempts.getValue(id)))
+        for ((id, binding) in attempts) record(id, refresh(binding))
         if (stopUnresolved && current.phase != SessionPhase.UNKNOWN) {
             stopOwner = actualOwner()
             stopUnresolved = false
@@ -101,6 +110,19 @@ class SessionController(
     private fun observe(id: String, baseline: String = ""): Binding {
         val existing = attempts[id]
         if (existing != null) return record(id, refresh(existing))
+        val incoming = ReceiverGeneration.sequence(id)
+        if (id == retiredAdmission || incoming != null && incoming <= generation) {
+            return Binding(baseline, null, canceled = id == retiredAdmission && retiredCanceled, retired = true)
+        }
+        if (incoming != null) {
+            generation = incoming
+            // A newer observation supersedes the older receiver admission. Keep pending
+            // cancellation and the backend itself until verified release.
+            for ((previous, binding) in attempts) {
+                if (previous != actualOwner() && !binding.canceled && ReceiverGeneration.sequence(previous) != null)
+                    record(previous, binding.copy(owner = null, retired = true))
+            }
+        }
         val unknown = current.phase == SessionPhase.UNKNOWN
         val owner = if (baseline.isEmpty()) actualOwner() else associatedOwner(baseline)
         return Binding(baseline.ifEmpty { if (unknown) "" else current.epoch }, owner,
@@ -113,7 +135,7 @@ class SessionController(
     private fun driveCancellation() {
         val owner = backendEpoch ?: return
         if (current.phase == SessionPhase.UNKNOWN) return
-        if (owner != stopOwner && canceling.none { attempts.getValue(it).owner == owner }) return
+        if (owner != stopOwner && attempts.values.none { it.canceled && it.owner == owner }) return
         if (!retain()) return
         if (stopIssued == owner) return
         stopIssued = owner
@@ -123,14 +145,14 @@ class SessionController(
         stopBackend()
     }
 
-    private fun reply(id: String = ""): SessionState {
+    private fun reply(id: String = "", canceled: Boolean = false): SessionState {
         val value = if (retentionFailed) current.copy(detail = STORAGE_FAILURE) else current
         if (id.isEmpty()) return value
         val binding = attempts[id]
         val disposition = when {
             retentionFailed -> AttemptDisposition.RETRYABLE
-            binding == null -> AttemptDisposition.RETRYABLE
-            binding.retired -> if (binding.canceled) AttemptDisposition.CANCELED else AttemptDisposition.RETIRED
+            binding == null && (canceled || id == retiredAdmission && retiredCanceled) -> AttemptDisposition.CANCELED
+            binding == null -> AttemptDisposition.RETIRED
             binding.canceled -> AttemptDisposition.CANCEL_PENDING
             else -> AttemptDisposition.OBSERVED
         }
@@ -151,15 +173,17 @@ class SessionController(
             SessionControl.Operation.RENDERED -> receiverRendered(request.epoch)
             SessionControl.Operation.FAILED -> if (current.epoch == request.epoch) backend(request.epoch, "FAILED", "RECEIVER_FAILED")
         }
-        return reply(id)
+        return reply(id, request.operation == SessionControl.Operation.STOP)
     }
 
     @Synchronized fun cancelStart(expected: String, proposal: String): SessionState {
         val binding = observe(proposal, expected)
+        if (binding.retired && proposal !in attempts && ReceiverGeneration.sequence(proposal)?.let { it < generation } == true)
+            return reply(proposal, canceled = true)
         if (!binding.retired && expected.isNotEmpty() && binding.baseline != expected && binding.owner != expected) return reply(proposal)
         record(proposal, binding.copy(canceled = true, retired = binding.retired || (!binding.unresolved && binding.owner == null)))
         if (retain()) driveCancellation()
-        return reply(proposal)
+        return reply(proposal, canceled = true)
     }
 
     @Synchronized fun state(): SessionState {
@@ -183,6 +207,8 @@ class SessionController(
         val previous = current
         val previousCorrelation = correlation()
         val previousAttempts = attempts
+        val previousRetired = retiredAdmission
+        val previousCanceled = retiredCanceled
         val epoch = id.ifEmpty { newEpoch() }
         current = SessionState(epoch, if (unavailable == null) SessionPhase.STARTING else SessionPhase.FAILED, unavailable.orEmpty())
         ownerBase = previous.epoch
@@ -194,7 +220,9 @@ class SessionController(
             ownerBase = previousCorrelation.baseline; backendEpoch = previousCorrelation.owner
             recoveredOwner = null
             attempts = previousAttempts
-            if (id.isNotEmpty()) live.add(id) // The observed proposal was live before the failed admission.
+            retiredAdmission = previousRetired
+            retiredCanceled = previousCanceled
+
             return reply(id)
         }
         backendStarted = false
@@ -332,85 +360,4 @@ class SessionController(
     }
 
     companion object { private const val STORAGE_FAILURE = "SESSION_CONTROL_STATE_UNAVAILABLE" }
-}
-
-/**
- * An immutable index shared by feature and core snapshots. A change copies one hash bucket and
- * its two levels of references. The writer can skip shared pages, including after several changes
- * accumulated during a failed save. A large history is indexed once on load.
- */
-internal class HistoryMap<K : Any, V : Any> private constructor(
-    private val pages: Array<Array<Map<K, V>?>>,
-    override val size: Int,
-) : AbstractMap<K, V>() {
-    override fun get(key: K): V? {
-        val index = bucket(key)
-        return pages[index ushr 5][index and 31]?.get(key)
-    }
-
-    override fun containsKey(key: K) = get(key) != null
-
-    override val entries: Set<Map.Entry<K, V>> get() = object : AbstractSet<Map.Entry<K, V>>() {
-        override val size get() = this@HistoryMap.size
-        override fun iterator() = sequence {
-            for (page in pages) for (block in page) if (block != null) yieldAll(block.entries)
-        }.iterator()
-    }
-
-    fun withEntry(key: K, value: V): HistoryMap<K, V> {
-        val index = bucket(key)
-        val page = pages[index ushr 5]
-        val block = page[index and 31].orEmpty()
-        val old = block[key]
-        if (old == value) return this
-        val updated = page.copyOf()
-        updated[index and 31] = block + (key to value)
-        val next = pages.copyOf()
-        next[index ushr 5] = updated
-        return HistoryMap(next, if (old == null) size + 1 else size)
-    }
-
-    fun changesFrom(old: HistoryMap<K, V>): Map<K, V?> = buildMap {
-        for (i in pages.indices) {
-            if (pages[i] === old.pages[i]) continue
-            for (j in pages[i].indices) {
-                val before = old.pages[i][j]
-                val after = pages[i][j]
-                if (before === after) continue
-                for ((key, value) in after.orEmpty()) if (before?.get(key) != value) put(key, value)
-                for (key in before.orEmpty().keys) if (after?.containsKey(key) != true) put(key, null)
-            }
-        }
-    }
-
-    companion object {
-        private fun bucket(key: Any): Int {
-            val hash = key.hashCode()
-            return (hash xor (hash ushr 16)) and 1023
-        }
-
-        fun <K : Any, V : Any> index(source: Map<K, V>): HistoryMap<K, V> {
-            val pages = Array(32) { arrayOfNulls<Map<K, V>>(32) }
-            for ((key, value) in source) {
-                val index = bucket(key)
-                val page = pages[index ushr 5]
-                val block = page[index and 31] as? MutableMap<K, V>
-                    ?: mutableMapOf<K, V>().also { page[index and 31] = it }
-                block[key] = value
-            }
-            return HistoryMap(pages, source.size)
-        }
-    }
-}
-
-internal fun <K : Any, V : Any> Map<K, V>.history() = this as? HistoryMap<K, V> ?: HistoryMap.index(this)
-
-internal fun <K : Any, V : Any> Map<K, V>.changesFrom(old: Map<K, V>): Map<K, V?> {
-    if (this === old) return emptyMap()
-    if (this is HistoryMap && old is HistoryMap) return changesFrom(old)
-    // Direct callers can supply ordinary snapshots, including a complete initial import.
-    return buildMap {
-        for ((key, value) in this@changesFrom) if (old[key] != value) put(key, value)
-        for (key in old.keys) if (key !in this@changesFrom) put(key, null)
-    }
 }
