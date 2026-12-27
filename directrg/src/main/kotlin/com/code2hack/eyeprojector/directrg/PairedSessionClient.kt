@@ -107,6 +107,7 @@ internal class PairedSessionClient(
         synchronized(lock) {
             if (closed.get()) return
             if (feature?.state?.retiredTrigger == scope.trigger || feature?.state?.triggers?.get(scope.trigger)?.canceled == true) return
+            if (scope.issued && feature != null && scope.trigger !in feature.state.triggers) return
             val newTrigger = feature != null && scope.trigger !in feature.state.triggers
             val attempt = if (newTrigger) newAdmission() else admission ?: newAdmission()
             feature?.launch(scope, attempt.id)

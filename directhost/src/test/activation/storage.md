@@ -64,6 +64,13 @@ reserves a higher base, and explicit wakes advance from it in memory.
 For either active fixture expect `fixture-H` to remain desired. A missing backend can
 receive a new owner after release. For the Stop fixture expect no replacement until
 a new explicit trigger. Reopen after migration and retry a delayed old cancellation.
+The fixtures include a retired mapped launch and an unmapped canceled launch. Replay
+both and the first two retired admissions before and after the first ordered request.
+A surviving original launch must continue to resolve to its original activation.
+Check both mixed upgrade orders. With an older receiver, issue a real wake, sleep,
+restart the Phone process and observe that the receiver retains its entire previous
+demand. A later genuine wake must advance beyond that demand. With an ordered receiver
+the new base is a presentation rebind and must leave the display asleep.
 
 ## Compare steady state
 
@@ -76,7 +83,9 @@ revision on a genuine wake, and one notification launch. Compare a process resta
 while asleep with the first real wake after that restart.
 
 Repeat launch, cancellation, release and new launch. Confirm that completed sessions
-do not accumulate. Lose a launch reply and disconnect offline, then restart both apps
+do not accumulate. Reopen Glasses in distinct Android tasks while retaining the same
+Phone workspace. The receiver should keep the current launch and latest presentation
+task, along with any unresolved cancellation. Lose a launch reply and disconnect offline, then restart both apps
 and confirm that reconciliation cancels the original projection. Run the same upgrade
 against both previous formats and record source, APK hashes, installed bytes, actual
 device identities and results separately from the JVM evidence.

@@ -29,7 +29,9 @@ def seed(directory, incremental, pending_stop, count):
     core = dict(owner="fixture-A", baseline="fixture-base", stopUnresolved="false")
     if pending_stop:
         core["stopOwner"] = "fixture-A"
-    feature_base = dict(attempts=count, triggers=0, aliases=0, canceled=0, consumedControls=0)
+    feature_base = dict(attempts=count, triggers=2, aliases=0, canceled=1, consumedControls=0)
+    feature_base.update({"t.0.id": "old-mapped", "t.0.h": "old-H", "t.0.a": "old-R1", "t.0.cancel": "true",
+                         "t.1.id": "old-canceled", "t.1.a": "old-R2", "t.1.cancel": "true", "c.0": "old-H"})
     core_base = dict(count=count)
     for i in range(count):
         feature_base.update({f"a.{i}.id": f"old-A-{i}", f"a.{i}.h": f"old-H-{i}", f"a.{i}.base": f"base-{i}"})
@@ -37,8 +39,8 @@ def seed(directory, incremental, pending_stop, count):
                           f"attempt.{i}.retired": "true", f"attempt.{i}.canceled": "true"})
     if not incremental:
         feature_base.update({"attempts": count + 1, f"a.{count}.id": "fixture-A", f"a.{count}.h": "fixture-H",
-                             f"a.{count}.base": "fixture-base", "triggers": 1, "t.0.id": "fixture-T",
-                             "t.0.h": "fixture-H", "t.0.a": "fixture-R", "t.0.cancel": "false"})
+                             f"a.{count}.base": "fixture-base", "triggers": 3, "t.2.id": "fixture-T",
+                             "t.2.h": "fixture-H", "t.2.a": "fixture-R", "t.2.cancel": "false"})
         core_base.update({"count": count + 1, f"attempt.{count}.id": "fixture-R",
                           f"attempt.{count}.owner": "fixture-A", f"attempt.{count}.baseline": "fixture-base"})
         properties(activation, {**head, **feature_base})

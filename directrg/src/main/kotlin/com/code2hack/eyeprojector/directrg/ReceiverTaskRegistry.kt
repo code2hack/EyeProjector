@@ -6,6 +6,12 @@ internal class ReceiverTaskRegistry(retained: Collection<ReceiverTaskBinding> = 
     private data class Registration(val binding: ReceiverTaskBinding, val query: (() -> Presence)?)
     private val registrations = retained.associate { it.scope.id to Registration(it, null) }.toMutableMap()
     fun register(binding: ReceiverTaskBinding, originalTask: () -> Presence) {
+        if (binding.activation != null && binding.scope.trigger.isEmpty()) {
+            registrations.entries.removeAll { (_, registration) ->
+                registration.query == null && registration.binding.activation == binding.activation &&
+                    registration.binding.scope.trigger.isEmpty() && registration.binding != binding
+            }
+        }
         val old = registrations[binding.scope.id]
         if (old == null || old.query == null && old.binding == binding) registrations[binding.scope.id] = Registration(binding, originalTask)
     }

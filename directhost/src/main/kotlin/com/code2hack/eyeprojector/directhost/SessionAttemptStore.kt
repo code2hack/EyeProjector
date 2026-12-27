@@ -38,7 +38,9 @@ internal class SessionAttemptStore(file: File) {
             attempts.filterValues { !it.retired && (it.owner == owner || it.unresolved) },
             head.getProperty("stopOwner"), head.flag("stopUnresolved"),
             head.getProperty("generation", "0").toLong(), head.getProperty("retiredAdmission"),
-            head.flag("retiredCanceled"), head.getProperty("peerId"))
+            head.flag("retiredCanceled"), head.getProperty("peerId"),
+            (0 until head.count("retiredLegacy")).mapTo(mutableSetOf()) { head.required("legacy.$it") },
+            source.legacy || head.flag("migratedLegacy"))
         store.finishRead(source) { write(current) }
         return current.also { committed = it }
     }
@@ -54,6 +56,9 @@ internal class SessionAttemptStore(file: File) {
             setProperty("generation", value.generation.toString())
             value.retiredAdmission?.let { setProperty("retiredAdmission", it) }
             setProperty("retiredCanceled", value.retiredCanceled.toString())
+            setProperty("migratedLegacy", value.migratedLegacy.toString())
+            setProperty("retiredLegacy", value.retiredLegacy.size.toString())
+            value.retiredLegacy.forEachIndexed { index, id -> setProperty("legacy.$index", id) }
             setProperty("count", value.attempts.size.toString())
             value.attempts.entries.forEachIndexed { index, (id, binding) ->
                 val prefix = "attempt.$index."

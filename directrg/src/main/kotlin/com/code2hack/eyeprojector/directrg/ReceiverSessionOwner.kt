@@ -272,6 +272,7 @@ internal class ReceiverSessionOwner(
     fun launch(scope: ReceiverLaunchScope) {
         if (closed) return
         if (feature?.state?.triggers?.get(scope.trigger)?.canceled == true) return
+        if (scope.issued && feature != null && scope.trigger !in feature.state.triggers) return
         try {
             client.launch(scope); pendingLaunch = null
             if (session == null) { requested = true; mediaState = "CONNECTING" }

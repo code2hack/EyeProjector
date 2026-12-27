@@ -8,7 +8,16 @@ import java.nio.file.StandardCopyOption
 import java.util.Properties
 import java.util.UUID
 
-internal data class ReceiverLaunchScope(val id: String, val trigger: String, val taskId: Int)
+internal data class ReceiverLaunchScope(val id: String, val trigger: String, val taskId: Int) {
+    // Scope identity stays immutable. An already issued or restored scope can only resume
+    // its original binding, even after the store has discarded that binding.
+    var issued = false
+        private set
+
+    fun markIssued() {
+        issued = true
+    }
+}
 internal data class ReceiverTrigger(val scope: ReceiverLaunchScope, val admission: String, val activation: String? = null,
     val canceled: Boolean = false, val acknowledged: Boolean = false, val wireId: String = scope.trigger)
 internal data class ReceiverTaskBinding(val scope: ReceiverLaunchScope, val activation: String?)
@@ -49,20 +58,28 @@ internal class ReceiverActivationStore(private val file: File) {
 
     @Synchronized fun registerTask(binding: ReceiverTaskBinding) {
         if (binding.scope.id in state.tasks) return
+        if (binding.scope.issued && binding.scope.trigger !in state.triggers && binding.activation == null) return
         if (binding.scope.trigger.isEmpty() && binding.activation == null) return
-        if (binding.activation != null && state.tasks.values.any {
-                it.activation == binding.activation && it.scope.taskId == binding.scope.taskId
-            }) return
-        save(state.copy(tasks = state.tasks + (binding.scope.id to binding)))
+        // The latest presentation owns the durable exit binding for this activation.
+        // AppTask queries for still-live views belong to the service registry.
+        val tasks = if (binding.activation == null) state.tasks else state.tasks.filterValues {
+            it.activation != binding.activation || it.scope.trigger.isNotEmpty()
+        }
+        save(state.copy(tasks = tasks + (binding.scope.id to binding)))
     }
     @Synchronized fun launch(scope: ReceiverLaunchScope, admission: String) {
-        if (scope.trigger in state.triggers || scope.trigger == state.retiredTrigger) return
+        if (scope.trigger in state.triggers) {
+            scope.markIssued()
+            return
+        }
+        if (scope.issued || scope.trigger == state.retiredTrigger) return
         val next = Math.addExact(state.sequence, 1)
         val acknowledged = state.triggers.values.filter { it.activation != null || it.acknowledged }
             .maxOfOrNull { ReceiverGeneration.sequence(it.wireId) ?: 0 } ?: 0
         val wireId = ReceiverGeneration.launch(next, acknowledged)
         save(state.copy(currentTrigger = scope.trigger, sequence = next,
             triggers = state.triggers + (scope.trigger to ReceiverTrigger(scope, admission, wireId = wireId))))
+        scope.markIssued()
     }
     fun cancellationTargetsCurrent(scope: ReceiverLaunchScope?, activation: String?): Boolean {
         val current = directive?.activationId ?: state.activation
@@ -73,12 +90,13 @@ internal class ReceiverActivationStore(private val file: File) {
     @Synchronized fun cancel(scope: ReceiverLaunchScope?, activation: String?, admission: String = "") {
         val current = cancellationTargetsCurrent(scope, activation)
         val old = scope?.takeIf { it.trigger.isNotEmpty() && it.trigger != state.retiredTrigger }
-            ?.let { state.triggers[it.trigger] ?: ReceiverTrigger(it, admission) }
+            ?.let { state.triggers[it.trigger] ?: if (it.issued) null else ReceiverTrigger(it, admission) }
         val ids = listOfNotNull(old?.activation, activation).toSet()
         val triggers = if (old != null) state.triggers + (scope.trigger to old.copy(canceled = true)) else state.triggers
         save(state.copy(triggers = triggers, pendingCancel = state.pendingCancel + ids, canceled = state.canceled + ids,
             currentTrigger = state.currentTrigger?.takeUnless { it == scope?.trigger },
             activation = state.activation?.takeUnless { it in ids }))
+        scope?.markIssued()
         if (current) presentation = null
     }
     @Synchronized fun accept(reply: ActivationReply?) {
@@ -143,12 +161,13 @@ internal class ReceiverActivationStore(private val file: File) {
         val p = Properties().apply { file.inputStream().use(::load) }
         val triggers = (0 until p.getProperty("triggers").toInt()).associate { i ->
             val t = p.getProperty("t.$i.id")
-            t to ReceiverTrigger(ReceiverLaunchScope(p.getProperty("t.$i.scope"), t, p.getProperty("t.$i.task").toInt()),
+            t to ReceiverTrigger(ReceiverLaunchScope(p.getProperty("t.$i.scope"), t, p.getProperty("t.$i.task").toInt()).also { it.markIssued() },
                 p.getProperty("t.$i.a"), p.getProperty("t.$i.h"), p.getProperty("t.$i.cancel").toBoolean(), p.getProperty("t.$i.ack").toBoolean(),
                 p.getProperty("t.$i.wire", t)) }
         fun set(name: String) = (0 until p.getProperty(name,"0").toInt()).map { p.getProperty("$name.$it") }.toSet()
         val tasks = (0 until p.getProperty("tasks", "0").toInt()).associate { i ->
             val scope = ReceiverLaunchScope(p.getProperty("task.$i.id"), p.getProperty("task.$i.t", ""), p.getProperty("task.$i.task").toInt())
+            if (scope.trigger in triggers) scope.markIssued()
             scope.id to ReceiverTaskBinding(scope, p.getProperty("task.$i.h"))
         }
         val current = p.getProperty("current")
@@ -170,6 +189,12 @@ internal class ReceiverActivationStore(private val file: File) {
             it.scope.trigger in triggers || it.activation != null && it.activation == active ||
                 it.activation in value.pendingCancel || it.activation == null && it.scope.trigger.isNotEmpty() &&
                 it.scope.trigger !in value.triggers
+        }.toMutableMap()
+        // Previous releases persisted every presentation task, including inactive Android
+        // task IDs. Keep the last actual presentation, plus launch and pending exit scopes.
+        val presentation = tasks.values.lastOrNull { it.scope.trigger.isEmpty() && it.activation == active }
+        tasks.entries.removeAll { (_, binding) ->
+            binding.scope.trigger.isEmpty() && binding.activation == active && binding != presentation
         }
         val canceled = value.pendingCancel + listOfNotNull(triggers[value.retiredTrigger]?.activation)
         return value.copy(triggers = triggers, tasks = tasks, canceled = canceled)

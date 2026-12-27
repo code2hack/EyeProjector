@@ -45,8 +45,12 @@ internal class PhoneActivationEngine(
     private val pendingConsumedAdmissions = linkedMapOf<String, String>()
     val desired get() = journal.current?.desired == true
     val ready get() = handle?.let { local.state(it).phase == ActivationPhase.READY } == true
+    private val recovered = journal.current?.takeIf { it.desired }
+    private var legacyRecovery = false
+    private var legacyReplyRevision: Long? = null
+
     init {
-        journal.current?.takeIf { it.desired }?.let {
+        recovered?.let {
             val base = WakeRevision.nextBase(it.revisionBase)
             save(journal.copy(current = it.copy(wakeRevision = base, revisionBase = base)))
         }
@@ -66,7 +70,9 @@ internal class PhoneActivationEngine(
     }
 
     private fun advanceWake(current: DesiredActivation): DesiredActivation {
-        val next = Math.addExact(current.wakeRevision, 1)
+        legacyRecovery = false
+        legacyReplyRevision = null
+        val next = Math.addExact(maxOf(current.wakeRevision, current.revisionBase), 1)
         return if (WakeRevision.isRebase(next)) current.copy(revisionBase = next, wakeRevision = next + 1)
         else current.copy(wakeRevision = next)
     }
@@ -75,7 +81,7 @@ internal class PhoneActivationEngine(
         if (journal.peerId != null && journal.peerId != id) {
             journal.current?.takeIf { it.desired }?.let { cancel(it.id) }
             save(journal.copy(peerId = id, incarnation = null, triggerGeneration = 0, legacyReceiverSequence = null,
-                triggers = emptyMap(), consumedControls = emptySet()))
+                triggers = emptyMap(), retiredLegacy = emptySet(), consumedControls = emptySet()))
             presentation = null
             inputPresentation = null
             presentationRevision = -1
@@ -123,7 +129,8 @@ internal class PhoneActivationEngine(
     private fun newActivation(id: String, demandId: String? = null) = journal.copy(
         current = DesiredActivation(id, goal = if (demandId == null) ActivationGoal.USABLE else ActivationGoal.PROJECTED,
             demandId = demandId),
-        aliases = emptyMap(), triggers = emptyMap(), consumedControls = emptySet())
+        aliases = emptyMap(), triggers = emptyMap(), consumedControls = emptySet(),
+        retiredLegacy = if (journal.triggerGeneration == 0L) journal.retiredLegacy + journal.triggers.keys else emptySet())
 
     /** Original observed native NONE, never pointer absence or setup UNKNOWN. Writer lane only. */
     fun observeHidWake(wake: HidWakeRequest, wakeAlreadyIssued: Boolean = false): Boolean {
@@ -276,7 +283,7 @@ internal class PhoneActivationEngine(
         if (id in journal.triggers) return false
         val generation = ReceiverGeneration.sequence(id)
         return if (generation == null) {
-            journal.triggerGeneration == 0L && journal.legacyReceiverSequence?.let {
+            journal.triggerGeneration == 0L && id !in journal.retiredLegacy && journal.legacyReceiverSequence?.let {
                 (journal.incarnation?.sequence ?: 0L) > it
             } != false
         } else generation > journal.triggerGeneration
@@ -291,10 +298,40 @@ internal class PhoneActivationEngine(
                 (ReceiverGeneration.sequence(trigger)?.let { it > acknowledged } ?: (generation == 0L))
         }
         val bindings = active + (id to binding)
+        val legacy = if (generation == 0L && value.triggerGeneration == 0L)
+            value.retiredLegacy + (value.triggers.keys - bindings.keys) else emptySet()
         return value.copy(triggers = bindings, triggerGeneration = maxOf(generation, value.triggerGeneration),
-            consumedControls = value.consumedControls.filterTo(mutableSetOf()) {
+            retiredLegacy = legacy, consumedControls = value.consumedControls.filterTo(mutableSetOf()) {
                 it.id == value.current?.id || it.id == value.current?.attempt || it.id in bindings
             })
+    }
+
+    private fun recoverLegacyRevision(request: SessionControl.Request) {
+        val original = recovered ?: return
+        val current = journal.current ?: return
+        if (!current.desired || current.id != original.id || current.ownerEpoch != original.ownerEpoch ||
+            current.wakeRevision > current.revisionBase || request.operation != SessionControl.Operation.STATUS ||
+            request.startEpoch.isEmpty() || request.incarnation == null) return
+        val ordered = ReceiverGeneration.sequence(request.startEpoch) != null
+        if (ordered) {
+            if (legacyRecovery) journal = journal.copy(current = current.copy(wakeRevision = current.revisionBase))
+            legacyRecovery = false
+            legacyReplyRevision = null
+            return
+        }
+        if (journal.triggerGeneration > 0) return
+        // Older receivers treat every increase as a wake. Their last presentation is the
+        // authoritative visible revision. A fresh explicit request advances past our reservation.
+        val known = request.presentation?.takeIf {
+            it.activationId == current.id && it.ownerEpoch == current.ownerEpoch &&
+                it.incarnation == request.incarnation && it.wakeRevision in 1 until current.revisionBase
+        }?.wakeRevision
+        val revision = maxOf(known ?: original.wakeRevision, if (legacyRecovery) current.wakeRevision else 0)
+        journal = journal.copy(current = current.copy(wakeRevision = revision))
+        // Legacy reports have no goal. An older status leaves the receiver's complete demand
+        // (including PROJECTED) intact, while the Phone can still match its presentation.
+        legacyReplyRevision = if (revision > 1) minOf(original.wakeRevision, revision - 1) else revision
+        legacyRecovery = true
     }
 
     fun command(request: SessionControl.Request, presentationSource: Long? = null): SessionState {
@@ -335,6 +372,7 @@ internal class PhoneActivationEngine(
                 if (handle == null) handle = local.restoreActivation(id, ActivationCause.GLASSES_LAUNCH)
             }
         }
+        recoverLegacyRevision(request)
         reconcilePresentationContext()
         if (presentationSource == null || presentationSource == lastContextRevision)
             request.presentation?.let(::observePresentation)
@@ -424,7 +462,7 @@ internal class PhoneActivationEngine(
         val c = journal.current ?: return false
         return c.desired && report.incarnation == journal.incarnation &&
             report.revision > presentationRevision && report.activationId == c.id && report.ownerEpoch == c.ownerEpoch &&
-            report.wakeRevision in c.revisionBase..c.wakeRevision && admitsPresentation(context(), report)
+            report.wakeRevision in minOf(c.revisionBase, c.wakeRevision)..c.wakeRevision && admitsPresentation(context(), report)
     }
     private fun satisfies(goal: ActivationGoal, mode: ReceiverUsabilityMode) =
         mode == ReceiverUsabilityMode.PROJECTED || goal == ActivationGoal.USABLE && mode == ReceiverUsabilityMode.LOCAL_PANEL
@@ -445,6 +483,11 @@ internal class PhoneActivationEngine(
             TriggerReceipt(id, it.activation, if (it.canceled || it.activation in journal.canceled) TriggerDisposition.CANCELED else TriggerDisposition.MAPPED)
         } ?: if (!isFreshTrigger(id)) TriggerReceipt(id, null, TriggerDisposition.CANCELED) else null }
         val status = if (c?.desired == true && !value.phase.active) setup()?.let { value.copy(detail = it) } ?: value else value
-        return status.copy(activation = ActivationReply(c?.let { ActivationDirective(it.id, it.desired, it.wakeRevision, it.ownerEpoch, it.goal) }, t))
+        val directive = c?.let {
+            val revision = legacyReplyRevision?.takeIf { it <= c.wakeRevision &&
+                c.id == recovered?.id && c.ownerEpoch == recovered.ownerEpoch } ?: c.wakeRevision
+            ActivationDirective(c.id, c.desired, revision, c.ownerEpoch, c.goal)
+        }
+        return status.copy(activation = ActivationReply(directive, t))
     }
 }

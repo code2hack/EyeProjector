@@ -39,6 +39,67 @@ private class Rig(val directory: File = Files.createTempDirectory("activation-so
 
 fun main() {
     val tests=linkedMapOf<String,()->Unit>(
+        "legacy opaque launches and admissions cannot bind after multiple retirements" to {
+            val phone = Rig()
+            val old = mutableListOf<SessionControl.Request>()
+            repeat(3) { index ->
+                val request = SessionControl.Request(SessionControl.Operation.STATUS, startEpoch = "old-R-$index",
+                    intent = ActivationIntent("old-T-$index"), incarnation = phone.incarnation)
+                old.add(request)
+                phone.codec(request)
+                val owner = phone.owner()
+                phone.core.backend(owner, "READY")
+                phone.engine.cancel(phone.engine.handle!!.id)
+                phone.release()
+            }
+            val replacement = phone.engine.request(ActivationCause.PHONE_START)
+            phone.engine.tick()
+            val owner = phone.owner()
+            phone.core.backend(owner, "READY")
+            val restart = PhoneActivationEngine(phone.core, phone.store::read, phone.store::write, { null }, { phone.context })
+            for (request in old) {
+                val receipt = restart.command(request).activation!!.trigger!!
+                check(receipt.disposition == TriggerDisposition.CANCELED)
+                restart.command(SessionControl.Request(SessionControl.Operation.STATUS,
+                    cancelTrigger = CancelTrigger(request.intent!!.triggerId, request.startEpoch)))
+                check(phone.core.command(SessionControl.Request.observeAttempt(request.startEpoch)).receipt!!.owner == null)
+                phone.core.command(SessionControl.Request.cancelStart("", request.startEpoch))
+                check(restart.handle!!.id == replacement.id && phone.owner() == owner && phone.stops.size == 3)
+            }
+            val ordered = SessionControl.Request(SessionControl.Operation.STATUS, startEpoch = "7:admission",
+                intent = ActivationIntent("8:trigger"), incarnation = phone.incarnation)
+            check(restart.command(ordered).activation!!.trigger!!.disposition == TriggerDisposition.MAPPED)
+            check(phone.store.read().retiredLegacy.isEmpty())
+            check(SessionAttemptStore(File(phone.directory, "attempts.properties")).read().retiredLegacy.isEmpty())
+        },
+        "a restored earlier local scope cannot mint a new generation or cancel the newer owner" to {
+            val file = Files.createTempDirectory("scope-replay").resolve("feature.properties").toFile()
+            val glass = ReceiverActivationStore(file)
+            val first = ReceiverLaunchScope("first", "T1", 1)
+            for (scope in listOf(first, ReceiverLaunchScope("second", "T2", 2))) {
+                val admission = glass.newAdmission()
+                glass.launch(scope, admission)
+                val wire = glass.intent()!!.triggerId
+                glass.cancel(scope, null)
+                glass.accept(ActivationReply(trigger = TriggerReceipt(wire, null, TriggerDisposition.CANCELED)))
+            }
+            val current = ReceiverLaunchScope("third", "T3", 3)
+            glass.launch(current, glass.newAdmission())
+            val original = glass.intent()!!
+            glass.accept(ActivationReply(ActivationDirective("H3", true, 1, "A3"),
+                TriggerReceipt(original.triggerId, "H3", TriggerDisposition.MAPPED)))
+            for (target in listOf(glass, ReceiverActivationStore(file))) {
+                val restored = first.copy().also { it.markIssued() }
+                val sequence = target.state.sequence
+                for (stale in listOf(first, restored)) {
+                    target.launch(stale, "stale-admission")
+                    target.cancel(stale, null)
+                    check(target.intent() == original && target.state.sequence == sequence)
+                    check(target.state.pendingCancel.isEmpty() && target.pendingTriggers().isEmpty())
+                    check(!target.cancellationTargetsCurrent(stale, null))
+                }
+            }
+        },
         "new pairing starts its own generation while reconnect and retirement preserve original scope" to {
             val phone = Rig()
             val old = ReceiverActivationStore(File(phone.directory, "receiver-old"))
@@ -97,8 +158,11 @@ fun main() {
                 glass.accept(result.activation)
                 check(result.activation!!.trigger!!.disposition == TriggerDisposition.MAPPED)
                 check(phone.owner() == owner && phone.starts.size == 1 && phone.stops.isEmpty())
+                val activation = result.activation!!.directive!!.activationId
+                val task = ReceiverTaskBinding(ReceiverLaunchScope("presentation-$index", "", index + 10), activation)
+                glass.registerTask(task)
                 check(phone.store.read().triggers.size == 1 && glass.state.triggers.size == 1)
-                check(glass.state.tasks.size == 1)
+                check(glass.state.tasks.size == 2 && glass.state.tasks[task.scope.id] == task)
                 check(phone.directory.listFiles()!!.all { it.length() < 1024 })
             }
             phone.codec(first!!)

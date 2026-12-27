@@ -22,6 +22,7 @@ class SessionController(
         val stopOwner: String? = null, val stopUnresolved: Boolean = false,
         val generation: Long = 0, val retiredAdmission: String? = null, val retiredCanceled: Boolean = false,
         val peerId: String? = null,
+        val retiredLegacy: Set<String> = emptySet(), val migratedLegacy: Boolean = false,
     )
     private var current = SessionState(newEpoch(), initialPhase)
     private var backendStarted = false
@@ -35,6 +36,8 @@ class SessionController(
     private var peerId = initialCorrelation.peerId
     private var retiredAdmission = initialCorrelation.retiredAdmission
     private var retiredCanceled = initialCorrelation.retiredCanceled
+    private var retiredLegacy = initialCorrelation.retiredLegacy
+    private var migratedLegacy = initialCorrelation.migratedLegacy
     private var lastRefresh: RefreshContext? = null
     private var stopOwner = initialCorrelation.stopOwner
     private var stopUnresolved = initialCorrelation.stopUnresolved
@@ -43,7 +46,7 @@ class SessionController(
     private var retentionFailed = false
 
     private fun correlation() = Correlation(actualOwner(), ownerBase, attempts, stopOwner, stopUnresolved,
-        generation, retiredAdmission, retiredCanceled, peerId)
+        generation, retiredAdmission, retiredCanceled, peerId, retiredLegacy, migratedLegacy)
 
     /** The desired state remains retryable after an irreversible backend observation. */
     private fun retain(): Boolean = try {
@@ -66,6 +69,8 @@ class SessionController(
             generation = 0
             retiredAdmission = null
             retiredCanceled = false
+            retiredLegacy = emptySet()
+            migratedLegacy = false
             attempts = attempts.filter { (key, binding) -> binding.canceled || key == actualOwner() }
         }
         peerId = id
@@ -99,7 +104,10 @@ class SessionController(
 
     private fun record(id: String, binding: Binding): Binding {
         if (binding.retired) {
+            val previous = attempts[id]
             attempts = attempts - id
+            if (generation == 0L && !migratedLegacy && previous?.owner != id && ReceiverGeneration.sequence(id) == null)
+                retiredLegacy = retiredLegacy + id
             if (ReceiverGeneration.sequence(id)?.let { it < generation } != true) {
                 retiredAdmission = id
                 retiredCanceled = binding.canceled
@@ -126,12 +134,14 @@ class SessionController(
         val existing = attempts[id]
         if (existing != null) return record(id, refresh(existing))
         val incoming = ReceiverGeneration.sequence(id)
-        if (id == retiredAdmission || incoming != null && incoming <= generation ||
-            incoming == null && generation > 0 && baseline.isEmpty()) {
+        if (id == retiredAdmission || id in retiredLegacy || incoming != null && incoming <= generation ||
+            incoming == null && (generation > 0 || migratedLegacy) && baseline.isEmpty()) {
             return Binding(baseline, null, canceled = id == retiredAdmission && retiredCanceled, retired = true)
         }
         if (incoming != null) {
             generation = incoming
+            retiredLegacy = emptySet()
+            migratedLegacy = false
             // A newer observation supersedes the older receiver admission. Keep pending
             // cancellation and the backend itself until verified release.
             for ((previous, binding) in attempts) {
@@ -194,7 +204,8 @@ class SessionController(
 
     @Synchronized fun cancelStart(expected: String, proposal: String): SessionState {
         val binding = observe(proposal, expected)
-        if (binding.retired && ReceiverGeneration.sequence(proposal)?.let { it < generation } == true)
+        if (binding.retired && (proposal in retiredLegacy ||
+                ReceiverGeneration.sequence(proposal)?.let { it < generation } == true))
             return reply(proposal, canceled = true)
         if (!binding.retired && expected.isNotEmpty() && binding.baseline != expected && binding.owner != expected) return reply(proposal)
         record(proposal, binding.copy(canceled = true, retired = binding.retired || (!binding.unresolved && binding.owner == null)))
@@ -225,6 +236,7 @@ class SessionController(
         val previousAttempts = attempts
         val previousRetired = retiredAdmission
         val previousCanceled = retiredCanceled
+        val previousLegacy = retiredLegacy
         val epoch = id.ifEmpty { newEpoch() }
         current = SessionState(epoch, if (unavailable == null) SessionPhase.STARTING else SessionPhase.FAILED, unavailable.orEmpty())
         ownerBase = previous.epoch
@@ -238,6 +250,7 @@ class SessionController(
             attempts = previousAttempts
             retiredAdmission = previousRetired
             retiredCanceled = previousCanceled
+            retiredLegacy = previousLegacy
 
             return reply(id)
         }
