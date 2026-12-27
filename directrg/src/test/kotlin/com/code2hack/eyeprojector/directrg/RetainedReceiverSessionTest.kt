@@ -33,10 +33,10 @@ class RetainedReceiverSessionTest {
             if (withFeature) {
                 val first = ReceiverLaunchScope("old-scope", "old-trigger", 7)
                 it.launch(first, "old-admission")
-                it.accept(ActivationReply(ActivationDirective("H1", true, 1, "old-owner"), TriggerReceipt("old-trigger", "H1", TriggerDisposition.MAPPED)))
+                it.accept(ActivationReply(ActivationDirective("H1", true, 1, "old-owner"), TriggerReceipt(it.state.triggers.getValue(first.trigger).wireId, "H1", TriggerDisposition.MAPPED)))
                 val current = ReceiverLaunchScope("current-scope", "current-trigger", 8)
                 it.launch(current, "current-admission")
-                it.accept(ActivationReply(ActivationDirective("H2", true, 1, "retained-phone-owner"), TriggerReceipt("current-trigger", "H2", TriggerDisposition.MAPPED)))
+                it.accept(ActivationReply(ActivationDirective("H2", true, 1, "retained-phone-owner"), TriggerReceipt(it.state.triggers.getValue(current.trigger).wireId, "H2", TriggerDisposition.MAPPED)))
             }
         } else null
         val queue = LinkedBlockingQueue<() -> Unit>()
@@ -451,7 +451,7 @@ class RetainedReceiverSessionTest {
             f.feature!!.launch(scope, "original-admission")
             if (oldTrigger) {
                 f.feature.cancel(scope, null)
-                f.feature.accept(ActivationReply(trigger = TriggerReceipt(scope.trigger, null, TriggerDisposition.CANCELED)))
+                f.feature.accept(ActivationReply(trigger = TriggerReceipt(f.feature.state.triggers.getValue(scope.trigger).wireId, null, TriggerDisposition.CANCELED)))
             }
             val original = f.owner.snapshot()
             val video = f.output
@@ -490,7 +490,7 @@ class RetainedReceiverSessionTest {
             f.streaming()
             val scope = ReceiverLaunchScope("old-scope", "old-T", 7)
             f.feature!!.launch(scope, "old-admission"); f.feature.cancel(scope, null)
-            f.feature.accept(ActivationReply(trigger = TriggerReceipt(scope.trigger, null, TriggerDisposition.CANCELED)))
+            f.feature.accept(ActivationReply(trigger = TriggerReceipt(f.feature.state.triggers.getValue(scope.trigger).wireId, null, TriggerDisposition.CANCELED)))
             val original = f.owner.session
             var complete = 0
             f.owner.disconnect(scope = scope, activationId = null, complete = { complete++ })
@@ -577,7 +577,7 @@ class RetainedReceiverSessionTest {
             f.streaming()
             val scope = ReceiverLaunchScope("scope", "T", 7)
             f.feature!!.launch(scope, "admission"); f.feature.cancel(scope, null)
-            f.feature.accept(ActivationReply(trigger = TriggerReceipt(scope.trigger, null, TriggerDisposition.CANCELED)))
+            f.feature.accept(ActivationReply(trigger = TriggerReceipt(f.feature.state.triggers.getValue(scope.trigger).wireId, null, TriggerDisposition.CANCELED)))
             val original = f.owner.snapshot()
             f.owner.disconnect(scope = scope, activationId = null, originalSession = original.session, originalEpoch = "other-epoch")
             assertSame(original.session, f.owner.session); assertEquals(0, f.codec.releases.get())

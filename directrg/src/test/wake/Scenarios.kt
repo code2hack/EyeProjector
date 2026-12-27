@@ -7,7 +7,7 @@ fun main(){
     val feature=ReceiverActivationStore(file);feature.startIncarnation()
     val scope=ReceiverLaunchScope("scope","T",7);feature.launch(scope,"admission")
     val d=ActivationDirective("H",true,1,"A")
-    feature.accept(ActivationReply(d,TriggerReceipt("T","H",TriggerDisposition.MAPPED)))
+    feature.accept(ActivationReply(d,TriggerReceipt(feature.state.triggers.getValue(scope.trigger).wireId,"H",TriggerDisposition.MAPPED)))
     var pairingPage = false
     val c=Context();val wake=ReceiverWake(c,feature) { pairingPage }
     wake.request(d);check(c.launches.size==1 && c.power.locks.none{it.isHeld})

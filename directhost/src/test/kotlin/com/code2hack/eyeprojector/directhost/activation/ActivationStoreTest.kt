@@ -1,185 +1,228 @@
 package com.code2hack.eyeprojector.directhost.activation
 
 import com.code2hack.eyeprojector.directhost.ProjectionContext
+import com.code2hack.eyeprojector.directhost.SessionAttemptStore
 import com.code2hack.eyeprojector.directhost.SessionController
-import com.code2hack.eyeprojector.directhost.history
-import com.code2hack.eyeprojector.protocol.ActivationGoal
-import com.code2hack.eyeprojector.protocol.ReceiverIncarnation
+import com.code2hack.eyeprojector.protocol.*
+import java.io.DataOutputStream
+import java.io.File
+import java.io.IOException
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import java.io.IOException
-import java.util.Properties
 
 class ActivationStoreTest {
     @get:Rule val folder = TemporaryFolder()
     private val file get() = folder.root.resolve("activation.properties")
-    private val current = DesiredActivation("H", wakeRevision = 98, attempt = "A", ownerEpoch = "A",
-        goal = ActivationGoal.PROJECTED, demandId = "D")
+    private val attempts get() = folder.root.resolve("session-attempts.properties")
+    private val current = DesiredActivation("H", wakeRevision = 98, attempt = "A", ownerEpoch = "A", baseline = "base")
+    private val receiver = ReceiverIncarnation("receiver", 1)
+    private val context = ProjectionContext("A", "projection")
 
-    private fun properties() = Properties().apply { file.inputStream().use(::load) }
-
-    @Test fun repeatedWakesReuseHistoryAndSurviveReopen() {
-        val history = (1..45_194).associate { "attempt-$it" to FeatureAttempt("activation-$it", "base-$it") }
-        var visits = 0
-        val attempts = object : Map<String, FeatureAttempt> by history {
-            override val entries get() = history.entries.also { visits++ }
+    @Test fun ordinaryWakeAndPairedStatusNeverInvokeEitherWriter() {
+        val store = ActivationStore(file)
+        val session = SessionAttemptStore(attempts)
+        val core = SessionController({}, {}, newEpoch = { "base" }, retainCorrelation = session::write)
+        core.start(startEpoch = "A")
+        core.backend("A", "READY")
+        store.write(ActivationJournal(current, incarnation = receiver))
+        var writes = 0
+        val engine = PhoneActivationEngine(core, store::read, { writes++; store.write(it) }, { null }, { context })
+        val admission = ReceiverGeneration.id(1, "admission")
+        fun status(revision: Long, mode: ReceiverUsabilityMode): SessionState {
+            val value = engine.journal.current!!
+            return engine.command(SessionControl.Request(SessionControl.Operation.STATUS, startEpoch = admission,
+                incarnation = receiver, presentation = PresentationReport("H", "A", value.wakeRevision,
+                    receiver, revision, mode)))
         }
-        val original = ActivationJournal(current, attempts = attempts, aliases = mapOf("alias" to "H"),
-            triggers = mapOf("trigger" to TriggerBinding("H", "admission")), canceled = setOf("retired"),
-            incarnation = ReceiverIncarnation("receiver", 1),
-            consumedControls = setOf(RemoteControlKey(RemoteControlKind.STOP, "retired", "admission")))
-        val store = ActivationStore(file)
-        assertEquals(ActivationJournal(), store.read())
-        store.write(original)
-        val historyFile = folder.root.resolve("activation.properties.history")
-        val before = historyFile.length()
-        visits = 0
-        for (revision in 99L..101L) {
-            store.write(original.copy(current = current.copy(wakeRevision = revision)))
-            assertEquals(before, historyFile.length())
-            assertEquals(revision, properties().getProperty("wake").toLong())
+        status(1, ReceiverUsabilityMode.PROJECTED)
+        val before = file.readBytes()
+        val beforeCore = attempts.readBytes()
+        val initial = engine.journal.current!!.wakeRevision
+        writes = 0
+        repeat(100) { engine.tick() }
+        repeat(50) { index ->
+            val revision = 2L + 2 * index
+            status(revision, ReceiverUsabilityMode.NONE)
+            val authority = HidInputAuthority(engine.handle, "A", context, 1, revision, 1)
+            val wake = HidWakeRequest(PhoneHidDisposition.NONE, authority, "region", 4L, admitted = true)
+            assertTrue(engine.observeHidWake(wake))
+            assertFalse(engine.observeHidWake(wake))
+            engine.request(ActivationCause.NOTIFICATION, "H", "demand-$index")
+            val result = status(revision + 1, ReceiverUsabilityMode.PROJECTED)
+            assertEquals(initial + 2 * (index + 1), result.activation!!.directive!!.wakeRevision)
+            assertTrue(engine.ready)
         }
-        assertEquals(0, visits)
-        val raw = properties()
-        assertEquals("101", raw.getProperty("wake"))
-        assertEquals("history-v1", raw.getProperty("attempts"))
-        assertEquals(before, raw.getProperty("historyBytes").toLong())
-        val reopened = ActivationStore(file)
-        val restored = reopened.read()
-        assertEquals(original.copy(current = current.copy(wakeRevision = 101), attempts = history), restored)
-        val next = restored.copy(current = restored.current!!.copy(wakeRevision = 102))
-        reopened.write(next)
-        assertEquals(next, ActivationStore(file).read())
+        assertEquals(0, writes)
+        assertArrayEquals(before, file.readBytes())
+        assertArrayEquals(beforeCore, attempts.readBytes())
+        assertEquals(initial, store.read().current!!.wakeRevision)
     }
 
-    @Test fun firstWakeMovesLegacyJournalWithoutRewritingIt() {
-        val legacy = listOf("# old journal", "current=H", "desired=true", "attempt=A", "owner=A",
-            "attempts=1", "a.0.id=A", "a.0.h=H", "wake=9", "a.0.base=base\\:one").joinToString("\r\n")
-        file.writeText(legacy)
+    @Test fun recoveryReservesFreshRangeForSurvivingOwnerBeforeAnyWake() {
         val store = ActivationStore(file)
-        val initial = store.read()
-        assertEquals(ActivationGoal.USABLE, initial.current!!.goal)
-        assertEquals(FeatureAttempt("H", "base:one"), initial.attempts["A"])
-        val next = initial.copy(current = initial.current!!.copy(wakeRevision = 10))
-        store.write(next)
-        val base = folder.root.resolve("activation.properties.base")
-        assertEquals(legacy, base.readText())
-        assertEquals("10", properties().getProperty("wake"))
-        assertEquals("0", properties().getProperty("historyBytes"))
-        assertFalse(folder.root.resolve("activation.properties.history").exists())
-        assertEquals(next, ActivationStore(file).read())
+        val core = SessionController({ fail("Owner should survive") }, {}, initialPhase = SessionPhase.UNKNOWN,
+            initialCorrelation = SessionController.Correlation(owner = "A", baseline = "base"))
+        core.restore("A", "READY")
+        store.write(ActivationJournal(current, incarnation = receiver))
+        fun open() = PhoneActivationEngine(core, store::read, store::write, { null }, { context }).also { it.tick() }
+        val original = open()
+        repeat(8) { original.request(ActivationCause.NOTIFICATION, "H", "demand-$it") }
+        val previous = original.state().activation!!.directive!!
+        val recovered = open()
+        val rebase = recovered.state().activation!!.directive!!
+        assertEquals("H", rebase.activationId)
+        assertEquals("A", rebase.ownerEpoch)
+        assertTrue(rebase.wakeRevision > previous.wakeRevision)
+        assertTrue(WakeRevision.isRebase(rebase.wakeRevision))
+        val stale = PresentationReport("H", "A", previous.wakeRevision, receiver, 100, ReceiverUsabilityMode.PROJECTED)
+        recovered.command(SessionControl.Request(SessionControl.Operation.STATUS, incarnation = receiver, presentation = stale))
+        assertFalse(recovered.inputUsable)
+        recovered.request(ActivationCause.NOTIFICATION, "H", "new-demand")
+        val fresh = recovered.state().activation!!.directive!!
+        assertEquals(rebase.wakeRevision + 1, fresh.wakeRevision)
+        assertFalse(WakeRevision.isRebase(fresh.wakeRevision))
+        assertTrue(open().state().activation!!.directive!!.wakeRevision > fresh.wakeRevision)
     }
 
-    @Test fun regularChangesBetweenWakesKeepTheirOwnHistoryAndOwner() {
+    @Test fun crashAfterCancelAndNewIntentStillStopsOriginalBeforeStartingNextOwner() {
         val store = ActivationStore(file)
-        val initial = ActivationJournal(current, attempts = mapOf("A" to FeatureAttempt("H", "base")))
-        store.write(initial)
-        val first = initial.copy(current = current.copy(wakeRevision = 99))
-        store.write(first)
-        val demand = first.copy(current = first.current!!.copy(wakeRevision = 100, demandId = "new"))
-        store.write(demand)
-        assertEquals(demand, ActivationStore(file).read())
-        val changed = demand.copy(current = demand.current!!.copy(wakeRevision = 101),
-            triggers = mapOf("T" to TriggerBinding("H", "request", canceled = true)),
-            consumedControls = setOf(RemoteControlKey(RemoteControlKind.CANCEL_TRIGGER, "T")))
-        store.write(changed)
-        assertEquals(changed, ActivationStore(file).read())
-        val history = folder.root.resolve("activation.properties.history")
-        val committed = history.length()
-        history.appendBytes(byteArrayOf(0, 0, 1, 0, 12, 34))
-        assertEquals(changed, ActivationStore(file).read())
-        val canceled = changed.copy(current = changed.current!!.copy(desired = false), canceled = setOf("H"))
-        store.write(canceled)
-        assertTrue(history.length() > committed)
-        assertEquals(history.length(), properties().getProperty("historyBytes").toLong())
-        assertEquals(canceled, ActivationStore(file).read())
-        val replacement = canceled.copy(current = DesiredActivation("H2", attempt = "B", ownerEpoch = "B"),
-            attempts = canceled.attempts + ("B" to FeatureAttempt("H2", "A")))
-        store.write(replacement)
-        assertEquals(replacement, ActivationStore(file).read())
-        val next = replacement.copy(current = replacement.current!!.copy(wakeRevision = 2))
-        store.write(next)
-        assertEquals(next, ActivationStore(file).read())
-        val raw = properties()
-        assertEquals("H2", raw.getProperty("current"))
-        assertNull(raw.getProperty("demand"))
+        store.write(ActivationJournal(current, incarnation = receiver))
+        val core = SessionController({}, {}, initialPhase = SessionPhase.UNKNOWN,
+            initialCorrelation = SessionController.Correlation("A", "base"))
+        val engine = PhoneActivationEngine(core, store::read, store::write, { null }, { context })
+        engine.cancel("H")
+        engine.request(ActivationCause.PHONE_START, "replacement")
+        assertEquals("A", store.read().stoppingOwner)
+        val starts = mutableListOf<String>()
+        var stops = 0
+        val restored = SessionController(starts::add, { stops++ }, initialPhase = SessionPhase.UNKNOWN,
+            initialCorrelation = SessionController.Correlation("A", "base"))
+        val next = PhoneActivationEngine(restored, store::read, store::write, { null }, { context })
+        next.tick()
+        assertTrue(starts.isEmpty())
+        restored.restore("A", "READY")
+        next.tick()
+        assertEquals(1, stops)
+        assertTrue(starts.isEmpty())
+        restored.backend("A", "STOPPED")
+        next.tick()
+        assertEquals(1, starts.size)
+        assertNull(store.read().stoppingOwner)
+        assertEquals("replacement", next.handle!!.id)
     }
 
-    @Test fun failedCommitReloadsOriginalAndAllowsRetryWithoutAdvancingTwice() {
+    @Test fun failedCancellationRemainsRetryableAndPublishedResultIsReconciled() {
         val store = ActivationStore(file)
-        val original = ActivationJournal(current, attempts = mapOf("A" to FeatureAttempt("H", "base")))
-        store.write(original)
-        val context = ProjectionContext("A", "projection")
         val core = SessionController({}, {}, newEpoch = { "base" })
         core.start(startEpoch = "A")
         core.backend("A", "READY")
-        var fail = true
+        store.write(ActivationJournal(current))
+        var fail = false
+        var lostReply = false
         val engine = PhoneActivationEngine(core, store::read, { value ->
-            if (fail) {
-                val saved = folder.root.resolve("saved")
-                check(file.renameTo(saved))
-                check(file.mkdir())
-                try {
-                    store.write(value)
-                } finally {
-                    check(file.delete())
-                    check(saved.renameTo(file))
-                }
-            } else store.write(value)
+            if (fail) throw IOException("Failed before publication")
+            store.write(value)
+            if (lostReply) throw IOException("Lost result after publication")
         }, { null }, { context })
         engine.tick()
-        val authority = HidInputAuthority(engine.handle, "A", context, 1, 1, 1)
-        val wake = HidWakeRequest(PhoneHidDisposition.NONE, authority, "region", 4L, admitted = true)
-        assertThrows(IOException::class.java) { engine.observeHidWake(wake) }
-        assertEquals(original, engine.journal)
-        assertEquals(original, ActivationStore(file).read())
-        assertEquals(setOf(file.name, file.name + ".history"), folder.root.list()!!.toSet())
+        fail = true
+        assertThrows(IOException::class.java) { engine.cancel("H") }
+        assertTrue(engine.desired)
+        assertFalse(core.ownership().releasing)
         fail = false
-        assertTrue(engine.observeHidWake(wake))
-        assertEquals(99L, engine.journal.current!!.wakeRevision)
-        assertEquals(engine.journal, ActivationStore(file).read())
+        lostReply = true
         engine.cancel("H")
-        assertFalse(engine.observeHidWake(wake))
-        assertEquals(engine.journal, ActivationStore(file).read())
+        assertFalse(engine.desired)
+        assertTrue(core.ownership().releasing)
+        assertFalse(store.read().current!!.desired)
     }
 
-    @Test fun retryAfterPublishedDemandDoesNotIssueAnotherWakeOrLoseAlias() {
-        val store = ActivationStore(file)
-        store.write(ActivationJournal(current, attempts = mapOf("A" to FeatureAttempt("H", "base"))))
-        val core = SessionController({}, {}, newEpoch = { "base" })
-        core.start(startEpoch = "A")
-        core.backend("A", "READY")
-        val engine = PhoneActivationEngine(core, store::read, { value ->
-            store.write(value)
-            throw IOException("Commit result lost after publication")
-        }, { null }, { ProjectionContext("A", "projection") })
-        engine.tick()
-        engine.request(ActivationCause.NOTIFICATION, "alias", "new-demand")
-        val persisted = ActivationStore(file).read()
-        assertEquals(99L, persisted.current!!.wakeRevision)
-        assertEquals("new-demand", persisted.current!!.demandId)
-        assertEquals("H", persisted.aliases["alias"])
-        assertEquals(engine.journal, persisted)
+    @Test fun legacyAndInterruptedMovePreserveOriginalIntentAndDiscardRetiredRecords() {
+        val legacy = """
+            current=H
+            desired=true
+            attempt=A
+            owner=A
+            wake=9
+            attempts=2
+            a.0.id=old
+            a.0.h=old-H
+            a.0.base=old-base
+            a.1.id=A
+            a.1.h=H
+            a.1.base=base\:one
+            triggers=1
+            t.0.id=T
+            t.0.h=H
+            t.0.a=R
+        """.trimIndent()
+        for (moved in listOf(false, true)) {
+            val path = folder.root.resolve("legacy-$moved.properties")
+            val base = File(path.path + ".base")
+            val tail = File(path.path + ".history")
+            if (moved) {
+                base.writeText(legacy)
+                tail.writeBytes(byteArrayOf(0, 0, 0, 8, 1))
+            } else path.writeText(legacy)
+            val value = ActivationStore(path).read()
+            assertEquals("base:one", value.current!!.baseline)
+            assertEquals("H", value.triggers.getValue("T").activation)
+            assertEquals(value, ActivationStore(path).read())
+            assertFalse(base.exists())
+            assertFalse(tail.exists())
+            assertFalse(path.readText().contains("old-H"))
+        }
     }
 
-    @Test fun movedLegacyBaseAndUnpublishedHistorySurviveInterruptedUpgrade() {
-        val legacy = "current=H\ndesired=true\nwake=4\nattempts=1\na.0.id=A\na.0.h=H\na.0.base=base\n"
-        file.writeText(legacy)
-        val base = folder.root.resolve(file.name + ".base")
-        val history = folder.root.resolve(file.name + ".history")
-        java.nio.file.Files.move(file.toPath(), base.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
-        history.writeBytes(ByteArray(256) { 1 })
-        val store = ActivationStore(file)
-        val old = store.read()
-        assertFalse(file.exists())
-        assertEquals(4L, old.current!!.wakeRevision)
-        assertEquals(FeatureAttempt("H", "base"), old.attempts["A"])
-        val next = old.copy(current = old.current!!.copy(wakeRevision = 5), aliases = old.aliases.history().withEntry("new", "H"))
-        store.write(next)
-        assertEquals(legacy, base.readText())
-        assertTrue(history.length() < 256)
-        assertEquals(next, ActivationStore(file).read())
+    @Test fun incrementalReadUsesOnlyCommittedFramesAndRetainsPendingStop() {
+        val history = File(file.path + ".history")
+        val base = File(file.path + ".base")
+        base.writeText("attempts=0\ntriggers=0\n")
+        val payload = java.io.ByteArrayOutputStream()
+        DataOutputStream(payload).use {
+            it.writeInt(1)
+            it.writeUTF("T")
+            it.writeBoolean(true)
+            it.writeBoolean(true)
+            it.writeUTF("H")
+            it.writeUTF("R")
+            it.writeBoolean(true)
+            it.writeInt(1)
+            it.writeUTF("A")
+            it.writeBoolean(true)
+            it.writeUTF("H")
+            it.writeUTF("base")
+            repeat(3) { _ -> it.writeInt(0) }
+        }
+        DataOutputStream(history.outputStream()).use {
+            it.writeInt(payload.size())
+            it.write(payload.toByteArray())
+            it.writeInt(100)
+        }
+        file.writeText("attempts=history-v1\nbase=true\nhistoryBytes=${payload.size() + 4}\n" +
+            "current=H\ndesired=false\nowner=A\nattempt=A\nwake=73\n")
+        val value = ActivationStore(file).read()
+        assertEquals("A", value.stoppingOwner)
+        assertTrue(value.triggers.getValue("T").canceled)
+        assertEquals("base", value.current!!.baseline)
+        assertFalse(base.exists())
+        assertFalse(history.exists())
+        assertEquals(value, ActivationStore(file).read())
+    }
+
+    @Test fun corruptOrMissingCommittedDataNeverPublishesAnEmptyState() {
+        val history = File(file.path + ".history")
+        val base = File(file.path + ".base")
+        file.writeText("attempts=history-v1\nbase=true\nhistoryBytes=8\n")
+        base.writeText("attempts=0\n")
+        history.writeBytes(byteArrayOf(0, 0, 0, 8, 1))
+        val before = listOf(file, base, history).map { it.readBytes() }
+        assertThrows(IOException::class.java) { ActivationStore(file).read() }
+        listOf(file, base, history).forEachIndexed { index, path -> assertArrayEquals(before[index], path.readBytes()) }
+        file.writeText("attempts=0\ncurrent=H\ndesired=true\nwake=broken\n")
+        assertThrows(NumberFormatException::class.java) { ActivationStore(file).read() }
+        assertTrue(file.readText().contains("wake=broken"))
     }
 }

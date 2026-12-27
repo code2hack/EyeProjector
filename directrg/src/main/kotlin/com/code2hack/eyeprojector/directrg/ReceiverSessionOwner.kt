@@ -314,7 +314,9 @@ internal class ReceiverSessionOwner(
         if (source?.usesStreamAttachment == true && source.transportActive() && attachment.epoch == key.ownerEpoch)
             lastAttachedDemand = key
         if (store.permits(directive) && lastWake != key) {
+            val previous = lastWake
             lastWake = key
+            if (previous?.activationId == key.activationId && WakeRevision.isRebase(key.wakeRevision)) return
             // Changing the workspace for the same demand does not wake a sleeping receiver.
             if (!typed || interactiveState() || previousAttachment?.copy(ownerEpoch = key.ownerEpoch) != key) wake(directive)
         }

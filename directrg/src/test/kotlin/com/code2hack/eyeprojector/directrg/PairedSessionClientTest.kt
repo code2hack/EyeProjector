@@ -93,7 +93,7 @@ class PairedSessionClientTest {
         val old = ReceiverLaunchScope("old-scope", "old-T", 7)
         feature.launch(old, "old-admission"); feature.cancel(old, null)
         feature.accept(com.code2hack.eyeprojector.protocol.ActivationReply(trigger =
-            com.code2hack.eyeprojector.protocol.TriggerReceipt(old.trigger, null,
+            com.code2hack.eyeprojector.protocol.TriggerReceipt(feature.state.triggers.getValue(old.trigger).wireId, null,
                 com.code2hack.eyeprojector.protocol.TriggerDisposition.CANCELED)))
         val initial = CountDownLatch(1); val entered = CountDownLatch(1); val release = CountDownLatch(1)
         val requests = Collections.synchronizedList(mutableListOf<SessionControl.Request>())
@@ -135,7 +135,7 @@ class PairedSessionClientTest {
             val next = ReceiverLaunchScope("new-scope", "new-T", 8)
             feature.launch(old, "old-admission"); feature.cancel(old, null)
             feature.accept(com.code2hack.eyeprojector.protocol.ActivationReply(trigger =
-                com.code2hack.eyeprojector.protocol.TriggerReceipt(old.trigger, null,
+                com.code2hack.eyeprojector.protocol.TriggerReceipt(feature.state.triggers.getValue(old.trigger).wireId, null,
                     com.code2hack.eyeprojector.protocol.TriggerDisposition.CANCELED)))
             val initial = CountDownLatch(1); val entered = CountDownLatch(1); val release = CountDownLatch(1)
             val changed = CountDownLatch(1); val fresh = CountDownLatch(1)
@@ -156,7 +156,7 @@ class PairedSessionClientTest {
                     if (replacement == "close") client.close("S1")
                     changed.countDown()
                 }
-                val epoch = if (replacement == "epoch" && poll >= 2 || request.intent?.triggerId == next.trigger) "S2" else "S1"
+                val epoch = if (replacement == "epoch" && poll >= 2 || request.intent?.triggerId == feature.state.triggers[next.trigger]?.wireId && request.intent != null) "S2" else "S1"
                 SessionState(epoch, SessionPhase.AVAILABLE,
                     receipt = AttemptReceipt(request.startEpoch, epoch, AttemptDisposition.OBSERVED))
             }, feature = feature)
@@ -209,7 +209,7 @@ class PairedSessionClientTest {
                         receipt = AttemptReceipt(request.startEpoch, "S1", AttemptDisposition.OBSERVED))
                 }
                 else -> {
-                    val epoch = if (request.intent?.triggerId == second.trigger) "S2" else "S1"
+                    val epoch = if (request.intent?.triggerId == feature.state.triggers[second.trigger]?.wireId && request.intent != null) "S2" else "S1"
                     if (epoch == "S2") fresh.countDown()
                     SessionState(epoch, SessionPhase.AVAILABLE,
                         receipt = AttemptReceipt(request.startEpoch, epoch, AttemptDisposition.OBSERVED))
@@ -247,7 +247,7 @@ class PairedSessionClientTest {
             requests.add(request)
             if (request.cancelTrigger != null) SessionState("S2", SessionPhase.AVAILABLE,
                 activation = com.code2hack.eyeprojector.protocol.ActivationReply(trigger =
-                    com.code2hack.eyeprojector.protocol.TriggerReceipt(old.trigger, null,
+                    com.code2hack.eyeprojector.protocol.TriggerReceipt(feature.state.triggers.getValue(old.trigger).wireId, null,
                         com.code2hack.eyeprojector.protocol.TriggerDisposition.CANCELED)))
             else SessionState("S2", SessionPhase.AVAILABLE,
                 receipt = AttemptReceipt(request.startEpoch, "S2", AttemptDisposition.OBSERVED))

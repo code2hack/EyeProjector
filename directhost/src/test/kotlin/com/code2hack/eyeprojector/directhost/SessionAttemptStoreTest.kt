@@ -25,7 +25,7 @@ class SessionAttemptStoreTest {
         assertEquals(SessionPhase.AVAILABLE, session.state().phase)
         assertEquals("fresh-C", session.state().epoch)
         assertEquals(AttemptDisposition.CANCELED, session.command(cancel).receipt!!.disposition)
-        assertNull(store.read().attempts.getValue("old-proposal").owner)
+        assertTrue(store.read().attempts.isEmpty())
     }
 
     @Test fun recreatedFailedOwnerRetainsCancellationUntilVerifiedRelease() {
@@ -47,7 +47,7 @@ class SessionAttemptStoreTest {
         assertEquals(1, stops)
         replacement.backend(owner, "STOPPED")
         assertNull(store.read().owner)
-        assertTrue(store.read().attempts.getValue("observation").retired)
+        assertTrue(store.read().attempts.isEmpty())
         replacement.start()
         assertEquals(1, starts)
     }
@@ -195,11 +195,11 @@ class SessionAttemptStoreTest {
         session.command(SessionControl.Request.observeAttempt("another"))
         val base = directory.root.resolve(file.name + ".base")
         val history = directory.root.resolve(file.name + ".history")
-        assertEquals(legacy, base.readText())
-        val before = history.length()
+        assertFalse(base.exists())
+        assertFalse(history.exists())
+        val before = file.readBytes()
         repeat(100) { session.state() }
-        assertEquals(before, history.length())
-        history.appendBytes(ByteArray(256) { 1 })
+        assertArrayEquals(before, file.readBytes())
         val reopened = SessionAttemptStore(file)
         val restored = SessionController({}, { stops.add("old") }, initialPhase = SessionPhase.UNKNOWN,
             initialCorrelation = reopened.read(), retainCorrelation = reopened::write)
@@ -209,11 +209,8 @@ class SessionAttemptStoreTest {
         val committed = SessionAttemptStore(file).read()
         assertNull(committed.owner)
         assertNull(committed.stopOwner)
-        assertEquals(3, committed.attempts.size)
-        assertTrue(committed.attempts.values.all { it.retired })
-        assertTrue(committed.attempts.getValue("retired").canceled)
-        assertTrue(history.length() < before + 256)
-        assertEquals(2, original.attempts.size)
+        assertTrue(committed.attempts.isEmpty())
+        assertEquals(setOf("admission"), original.attempts.keys)
     }
 
     @Test fun interruptedLegacyMoveRecoversPendingStopBeforePublishingNewHead() {
@@ -246,8 +243,8 @@ class SessionAttemptStoreTest {
         val released = SessionAttemptStore(file).read()
         assertNull(released.owner)
         assertNull(released.stopOwner)
-        assertTrue(released.attempts.getValue("proposal").retired)
-        assertEquals(legacy, base.readText())
+        assertTrue(released.attempts.isEmpty())
+        assertFalse(base.exists())
     }
 
     @Test fun unknownCommitOutcomeRetriesCancellationWithoutDispatchingTwice() {
@@ -266,12 +263,11 @@ class SessionAttemptStoreTest {
         assertEquals(AttemptDisposition.RETRYABLE, session.command(cancel).receipt!!.disposition)
         assertEquals(0, stops)
         assertTrue(SessionAttemptStore(file).read().attempts.getValue("proposal").canceled)
-        val history = directory.root.resolve(file.name + ".history")
-        val before = history.length()
+        val before = file.readBytes()
         fail = false
         assertEquals(AttemptDisposition.CANCEL_PENDING, session.command(cancel).receipt!!.disposition)
         assertEquals(1, stops)
-        assertEquals(before, history.length())
+        assertArrayEquals(before, file.readBytes())
     }
 
     @Test fun correlationSurvivesPhoneProcessRestartUntilActualOwnerRelease() {
@@ -313,7 +309,7 @@ class SessionAttemptStoreTest {
         first.command(SessionControl.Request.cancelStart(baseline, "proposal"))
         val fresh = first.start().epoch
         first.backend(fresh, "READY")
-        assertNull(store.read().attempts.getValue("proposal").owner)
+        assertTrue(store.read().attempts.keys.none { it == "proposal" })
         val replacement = SessionController({ fail("must not start again") }, { fail("must not stop fresh owner") },
             initialPhase = SessionPhase.UNKNOWN, initialCorrelation = store.read(), retainCorrelation = store::write)
         replacement.restore(fresh, "READY")

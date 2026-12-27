@@ -39,6 +39,89 @@ private class Rig(val directory: File = Files.createTempDirectory("activation-so
 
 fun main() {
     val tests=linkedMapOf<String,()->Unit>(
+        "repeated session turnover bounds both peers and rejects old launches, admissions and cancellations" to {
+            val phone = Rig()
+            val file = File(phone.directory, "receiver-activation.properties")
+            val glass = ReceiverActivationStore(file)
+            val inc = glass.startIncarnation()
+            var firstLaunch: SessionControl.Request? = null
+            var firstCancel: SessionControl.Request? = null
+            var firstActivation: String? = null
+            repeat(250) { n ->
+                val scope = ReceiverLaunchScope("scope-$n", "trigger-$n", n)
+                val admission = glass.newAdmission()
+                glass.launch(scope, admission)
+                val launch = SessionControl.Request(SessionControl.Operation.STATUS, startEpoch = admission,
+                    intent = glass.intent(), incarnation = inc)
+                val opened = phone.codec(launch)
+                val active = opened.activation!!.directive!!
+                glass.accept(opened.activation)
+                val owner = phone.owner()
+                phone.core.backend(owner, "READY")
+                val cancel = SessionControl.Request(SessionControl.Operation.STATUS,
+                    cancelTrigger = CancelTrigger(launch.intent!!.triggerId, admission), incarnation = inc)
+                if (n == 0) {
+                    firstLaunch = launch
+                    firstCancel = cancel
+                    firstActivation = active.activationId
+                } else {
+                    check(phone.codec(firstLaunch!!).activation!!.trigger!!.disposition == TriggerDisposition.CANCELED)
+                    check(phone.codec(firstCancel!!).activation!!.trigger!!.disposition == TriggerDisposition.CANCELED)
+                    phone.codec(SessionControl.Request(SessionControl.Operation.STATUS, cancelActivation = CancelActivation(firstActivation!!)))
+                    val stale = phone.codec(SessionControl.Request.observeAttempt(firstLaunch!!.startEpoch))
+                    check(stale.receipt!!.disposition == AttemptDisposition.RETIRED)
+                    check(phone.owner() == owner && phone.engine.desired && phone.stops.size == n)
+                }
+                check(phone.codec(launch).activation!!.directive!!.activationId == active.activationId)
+                glass.cancel(scope, active.activationId)
+                val stopped = phone.codec(cancel)
+                glass.accept(stopped.activation)
+                glass.accept(phone.codec(SessionControl.Request(SessionControl.Operation.STATUS,
+                    cancelActivation = CancelActivation(active.activationId))).activation)
+                check(glass.pendingTriggers().isEmpty() && glass.state.pendingCancel.isEmpty())
+                phone.release()
+                check(phone.store.read().triggers.size == 1)
+                check(glass.state.triggers.size == 1)
+                check(phone.directory.listFiles()!!.all { it.length() < 1024 })
+            }
+            check(phone.starts.size == 250 && phone.stops.size == 250)
+            val restored = Rig(phone.directory)
+            restored.codec(firstLaunch!!)
+            check(!restored.engine.desired && restored.starts.isEmpty())
+            check(ReceiverActivationStore(file).intent() == null)
+        },
+        "process recovery rejects old push and presentation, publishes a fresh revision on the same owner" to {
+            val phone = Rig()
+            val glass = ReceiverActivationStore(File(phone.directory, "receiver-activation.properties"))
+            val inc = glass.startIncarnation()
+            val scope = ReceiverLaunchScope("scope", "trigger", 7)
+            val admission = glass.newAdmission()
+            glass.launch(scope, admission)
+            val launch = SessionControl.Request(SessionControl.Operation.STATUS, startEpoch = admission,
+                intent = glass.intent(), incarnation = inc)
+            glass.accept(phone.codec(launch).activation)
+            val owner = phone.owner()
+            phone.core.backend(owner, "READY")
+            phone.context = ProjectionContext(owner, "surviving")
+            phone.engine.tick()
+            phone.engine.request(ActivationCause.NOTIFICATION, phone.engine.handle!!.id, "demand")
+            val previous = phone.engine.state().activation!!.directive!!
+            check(glass.acceptStreamWake(previous, owner))
+            val restored = PhoneActivationEngine(phone.core, phone.store::read, phone.store::write,
+                { null }, { phone.context })
+            val status = restored.command(launch)
+            glass.accept(status.activation)
+            val rebase = glass.directive!!
+            check(rebase.activationId == previous.activationId && rebase.ownerEpoch == owner)
+            check(rebase.wakeRevision > previous.wakeRevision && WakeRevision.isRebase(rebase.wakeRevision))
+            check(!glass.acceptStreamWake(previous, owner))
+            glass.accept(ActivationReply(previous))
+            check(glass.directive == rebase)
+            restored.request(ActivationCause.NOTIFICATION, restored.handle!!.id, "fresh")
+            val fresh = restored.state().activation!!.directive!!
+            check(glass.acceptStreamWake(fresh, owner) && !glass.acceptStreamWake(fresh, owner))
+            check(phone.starts.size == 1 && phone.stops.isEmpty())
+        },
         "fresh HID press retries a pending wake on the same owner" to {
             val r = Rig()
             r.request()
@@ -54,14 +137,15 @@ fun main() {
             val authority = HidInputAuthority(handle, before.attempt, r.context, 1, 1, 1)
             val first = HidWakeRequest(PhoneHidDisposition.NONE, authority, "fixture-region", 4L, admitted = true)
             check(r.engine.observeHidWake(first))
-            val initialWake = r.store.read().current!!
+            val initialWake = r.engine.journal.current!!
+            check(r.store.read().current!!.wakeRevision == before.revisionBase)
             check(initialWake.wakeRevision == before.wakeRevision + 1)
 
             // The first wake was submitted but no matching projection presentation completed.
             r.present(2, false)
             val next = first.copy(authority = authority.copy(admissionRevision = 2))
             check(r.engine.observeHidWake(next))
-            val retried = r.store.read().current!!
+            val retried = r.engine.journal.current!!
             check(retried.wakeRevision == initialWake.wakeRevision + 1) { "Fresh press was absorbed by pending wake" }
             check(retried.id == initialWake.id && retried.attempt == owner && retried.ownerEpoch == owner)
             check(r.starts == listOf(owner) && r.stops.isEmpty())
@@ -71,10 +155,11 @@ fun main() {
             check(r.engine.ready)
 
             r.engine.request(ActivationCause.NOTIFICATION, handle.id, "fixture-notification-demand")
-            val sameTurnWake = r.store.read().current!!
+            val sameTurnWake = r.engine.journal.current!!
             check(sameTurnWake.wakeRevision == retried.wakeRevision + 1)
             check(r.engine.observeHidWake(first.copy(authority = authority.copy(admissionRevision = 3)), wakeAlreadyIssued = true))
-            check(r.store.read().current == sameTurnWake)
+            check(r.engine.journal.current == sameTurnWake)
+            check(r.store.read().current!!.wakeRevision == before.revisionBase)
             check(r.starts == listOf(owner) && r.stops.isEmpty())
         },
         "retained stream wake keeps the original owner and survives an older STATUS reply" to {
@@ -145,9 +230,9 @@ fun main() {
             val restored=ReceiverActivationStore(file)
             check(restored.intent()==null && restored.pendingTriggers().single().admission=="R")
             val phone=Rig(); val cancel=restored.pendingTriggers().single()
-            val reply=phone.codec(SessionControl.Request(SessionControl.Operation.STATUS,cancelTrigger=CancelTrigger(cancel.scope.trigger,cancel.admission)))
+            val reply=phone.codec(SessionControl.Request(SessionControl.Operation.STATUS,cancelTrigger=CancelTrigger(cancel.wireId,cancel.admission)))
             restored.accept(reply.activation)
-            check(restored.pendingTriggers().isEmpty()); phone.request(); check(phone.starts.isEmpty())
+            check(restored.pendingTriggers().isEmpty()); phone.request(cancel.wireId); check(phone.starts.isEmpty())
             restored.launch(scope,"new-R"); check(restored.intent()==null)
         },
         "actual paired client preserves original canceled T across a lost first reply" to {
@@ -158,7 +243,7 @@ fun main() {
             val scope=ReceiverLaunchScope("scope","client-T",31)
             val client=PairedSessionClient(dir,{}, {}, { request,_ ->
                 val result=phone.codec(request)
-                if (request.intent?.triggerId=="client-T") { mapped.countDown(); release.await(2,java.util.concurrent.TimeUnit.SECONDS) }
+                if (request.intent?.triggerId==feature.state.triggers[scope.trigger]?.wireId) { mapped.countDown(); release.await(2,java.util.concurrent.TimeUnit.SECONDS) }
                 if (request.cancelTrigger != null) acknowledged.countDown()
                 result
             }, feature=feature)
@@ -170,7 +255,7 @@ fun main() {
                 check(ReceiverActivationStore(File(dir,"feature.properties")).pendingTriggers().single().scope==scope)
                 release.countDown()
                 check(acknowledged.await(3,java.util.concurrent.TimeUnit.SECONDS))
-                check(!phone.engine.desired && phone.engine.journal.triggers[scope.trigger]!!.canceled)
+                check(!phone.engine.desired && phone.engine.journal.triggers[feature.state.triggers[scope.trigger]!!.wireId]!!.canceled)
             } finally { release.countDown(); client.close() }
         },
         "C2 whole H Stop cancels newer automatic B but delayed A cleanup cannot" to {

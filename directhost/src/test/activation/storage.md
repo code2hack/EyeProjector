@@ -1,53 +1,82 @@
-# Phone activation storage checks
+# Activation and upgrade checks
 
-Run `ActivationStoreTest`, `SessionAttemptStoreTest`, `SessionControllerTest`,
-`RetainedWorkspaceActivationTest` and `RetainedWorkspaceCancellationTest` in the
-directhost JVM suite. The store tests cover legacy loading, partial writes, retries,
-repeated wakes and an interrupted upgrade. Use the actual Phone actor for wake ordering.
+Run the directhost JVM tests for ActivationStore, SessionAttemptStore, SessionController,
+RetainedWorkspaceActivation and RetainedWorkspaceCancellation. Run the paired client,
+retained receiver and media recovery tests on directrg. Use the paired apps for Android
+verification. Keep each installation's existing signing key, pairing and application data.
 
-## Inspecting an isolated upgrade
+## Prepare independent Phone fixtures
 
-Use the Phone app's private files directory in an isolated test installation. Seed
-`activation.properties` and `session-attempts.properties` with the v0.4.5 writers
-before upgrading. Preserve a copy of the complete original fixture for comparisons.
-The stores upgrade independently on the first changed commit. Reading a legacy
-file alone leaves it in its original format.
+Use separate disposable debug installations or restore an isolated test snapshot between
+runs. Record the original package hashes, pairing identity and a saved app, HID profile
+and notification setting. Keep the fixture files private. The generator creates both
+Phone stores with 45,000 retired records and one current owner. The incremental variant
+includes an uncommitted tail after the selected prefix.
 
-| File | Contents after its first changed commit |
-| --- | --- |
-| Original `.properties` path | Atomic commit record. Activation uses `attempts=history-v1` and session uses `count=history-v1`. |
-| Original path plus `.base` | Original Properties bytes when `base=true`. The upgrade moves the original file with a same-directory atomic rename. |
-| Original path plus `.history` | Changed records through `historyBytes`. A zero length allows the file to be absent. |
+```sh
+python3 directhost/src/test/activation/upgrade_fixture.py "$RUN/legacy"
+python3 directhost/src/test/activation/upgrade_fixture.py "$RUN/incremental" --incremental
+python3 directhost/src/test/activation/upgrade_fixture.py "$RUN/stop" --incremental --pending-stop
+```
 
-Inspect the current activation with the head's `current`, `desired`, `wake`,
-`attempt`, `owner`, `goal` and optional `demand` fields. The session head contains
-the current `owner`, `baseline`, `stopOwner` and `stopUnresolved` fields when applicable.
-For full history, use `ActivationStore(file).read()` and `SessionAttemptStore(file).read()`
-in the Phone test process. They combine the selected base and committed records.
-Read a consistent fixture with the writer idle. Copy all selected files together
-for an independent process reopen. If the process stops after the move and before
-publication, the original path is absent. The new reader then uses the complete
-legacy state in `.base` and ignores unpublished history. The next changed commit
-publishes the head.
+With the selected test Phone reserved and its installed package stopped, copy only the
+fixture's files. Set `PHONE` to the reserved serial and `FIXTURE` to one of the directories.
+Use a fresh, isolated installation for each variant so no unrelated sidecar is included.
 
-The v0.4.5 readers reject upgraded heads because their count fields now identify
-the format. During an interrupted move they would treat the missing original
-path as empty. Downgrading an upgraded or interrupted installation is unsupported.
-Use a separate original fixture for a v0.4.5 comparison.
+```sh
+pkg=com.code2hack.eyeprojector.directhost
+adb -s "$PHONE" shell am force-stop "$pkg"
+for file in "$FIXTURE"/*; do
+    name=${file##*/}
+    adb -s "$PHONE" exec-in run-as "$pkg" sh -c "'cat > files/$name'" < "$file"
+done
+adb -s "$PHONE" install -r "$PHONE_APK"
+adb -s "$PHONE" shell monkey -p "$pkg" -c android.intent.category.LAUNCHER 1
+```
 
-## Comparing work
+The test Phone must use the same signature and a debuggable build for `run-as`.
+Start the paired receiver only after inspecting the recovered Phone state. The synthetic
+owner is absent on a clean installation. Wait for authoritative release before expecting
+a new owner. To test a *surviving* owner, use an actual paired projection and restart only
+the Phone app process. For pending Stop, interrupt the app process after saving Stop
+and before the backend confirms release. Observe the original owner through release.
 
-Use about 45,000 retired attempt identities in each store and a current owner.
-On the same owner, exercise the first wake after upgrade, repeated HID wakes,
-changed notification demand, a new alias and a remote intent. Check that the wake
-directive matches a fresh store read at delivery. The original base hashes should
-match the seed. Wakes and demand-only changes should keep `historyBytes` constant.
-Identical observations should issue zero writes. Compare bytes written during each
-operation, including temporary head writes. File size alone misses replacement work.
+## Inspect the upgrade
 
-Cancel the original trigger, restore with Stop pending, verify release and admit a
-replacement. Reopen in a separate process and check every original binding, canceled
-identity, alias and consumed control, plus the new owner. Retry an old cancellation
-and check that the replacement survives. For interrupted writes append a partial
-record after the committed offset in a test copy. Reopen and commit another change,
-then verify the recovered state again. The writer replaces the unpublished suffix.
+Read only the activation files with the writer idle. Verify `format=current-v2` in
+both Phone files and that the `.base` and `.history` files disappeared after successful
+conversion. A failed load must leave the input files intact. Inspect the receiver's
+`files/receiver-activation.properties` separately. Confirm pairing and user settings
+through the apps.
+
+```sh
+adb -s "$PHONE" shell run-as "$pkg" cat files/activation.properties
+adb -s "$PHONE" shell run-as "$pkg" cat files/session-attempts.properties
+adb -s "$GLASSES" shell run-as com.code2hack.eyeprojector.directrg cat files/receiver-activation.properties
+```
+
+The activation head records `current`, `desired`, `attempt`, `owner`, `baseline`,
+`stoppingOwner` when pending, the receiver incarnation, `triggerGeneration` and the
+reserved `wake` base. The session head records the live owner, baseline, admission
+generation and pending Stop. The live revision is in the directive. A Phone restart
+reserves a higher base, and explicit wakes advance from it in memory.
+
+For either active fixture expect `fixture-H` to remain desired. A missing backend can
+receive a new owner after release. For the Stop fixture expect no replacement until
+a new explicit trigger. Reopen after migration and retry a delayed old cancellation.
+
+## Compare steady state
+
+Capture file hashes, lengths, modification times and inodes with a stable owner and
+receiver. Monitor create, modify, rename and delete events on the activation files
+and their temporary files, including the paired STATUS and presentation exchanges.
+Repeat idle, sleep, Lock/Wake and enabled notification wake. Expect zero activation
+writes on these paths. Verify the same display, workspace and owner, a fresh live
+revision on a genuine wake, and one notification launch. Compare a process restart
+while asleep with the first real wake after that restart.
+
+Repeat launch, cancellation, release and new launch. Confirm that completed sessions
+do not accumulate. Lose a launch reply and disconnect offline, then restart both apps
+and confirm that reconciliation cancels the original projection. Run the same upgrade
+against both previous formats and record source, APK hashes, installed bytes, actual
+device identities and results separately from the JVM evidence.
