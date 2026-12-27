@@ -21,6 +21,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import com.code2hack.eyeprojector.protocol.ReceiverInput
+import com.code2hack.eyeprojector.protocol.ReceiverDemand
 import com.code2hack.eyeprojector.directrg.localcamera.forwarding.ReceiverCameraPermissionRequest
 import java.io.File
 import java.lang.ref.WeakReference
@@ -32,6 +33,9 @@ class ReceiverSessionService : Service() {
         val owner get() = this@ReceiverSessionService.owner
         val feature get() = this@ReceiverSessionService.feature
         val bluetoothWake get() = this@ReceiverSessionService.bluetoothWake
+        fun requestWindowWake(demand: ReceiverDemand, turnScreenOn: (Boolean) -> Unit) =
+            wake.requestWindowWake(demand, turnScreenOn)
+        fun releaseWindowWake(turnScreenOn: (Boolean) -> Unit) = wake.releaseWindowWake(turnScreenOn)
         fun attachCameraPermissionHost(identity: Any, request: (ReceiverCameraPermissionRequest) -> Unit) =
             cameras.attachPermissionHost(identity, request)
         fun detachCameraPermissionHost(identity: Any) = cameras.detachPermissionHost(identity)
@@ -76,7 +80,7 @@ class ReceiverSessionService : Service() {
         val actual = interactiveState()
         if (actual == lastInteractive) return
         lastInteractive = actual
-        if (!actual) wake.sleepObserved()
+        if (actual) wake.releaseWindowWake() else wake.sleepObserved()
         owner.powerChanged(actual)
     }
     private val powerReceiver = object : BroadcastReceiver() {
