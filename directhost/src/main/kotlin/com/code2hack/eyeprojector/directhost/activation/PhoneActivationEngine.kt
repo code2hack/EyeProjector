@@ -290,10 +290,11 @@ internal class PhoneActivationEngine(
     private fun bindTrigger(value: ActivationJournal, id: String, binding: TriggerBinding): ActivationJournal {
         val generation = ReceiverGeneration.sequence(id) ?: 0L
         // Only the current activation can still be canceled by a lost trigger reply.
+        // An ordered watermark cannot acknowledge an opaque launch from the earlier peer.
         val acknowledged = ReceiverGeneration.acknowledged(id)
         val active = value.triggers.filter { (trigger, previous) ->
             previous.activation != null && previous.activation == value.current?.id &&
-                (ReceiverGeneration.sequence(trigger)?.let { it > acknowledged } ?: (generation == 0L))
+                (ReceiverGeneration.sequence(trigger)?.let { it > acknowledged } ?: true)
         }
         val bindings = active + (id to binding)
         val legacy = if (generation == 0L && !value.orderedReceiver)

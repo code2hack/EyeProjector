@@ -171,6 +171,38 @@ class SessionAttemptStoreTest {
         assertEquals(1, starts)
     }
 
+    @Test fun orderedAdmissionFencesRetiredOpaqueCancellationWithTheOriginalBaseline() {
+        val store = SessionAttemptStore(directory.root.resolve("attempts.properties"))
+        val starts = mutableListOf<String>()
+        var stops = 0
+        val session = SessionController(starts::add, { stops++ }, retainCorrelation = store::write)
+        val baseline = session.state().epoch
+        val retired = SessionControl.Request.cancelStart(baseline, "old-proposal")
+        session.command(retired)
+        session.command(SessionControl.Request.cancelStart(baseline, "later-proposal"))
+        val owner = session.start(baseline, "phone-owner").epoch
+        session.backend(owner, "READY")
+        session.command(SessionControl.Request.observeAttempt("2:ordered"))
+        val replacement = SessionController(starts::add, { stops++ }, initialPhase = SessionPhase.UNKNOWN,
+            initialCorrelation = store.read(), retainCorrelation = store::write)
+        replacement.restore(owner, "READY")
+        val response = replacement.command(retired)
+        assertEquals(AttemptDisposition.CANCELED, response.receipt!!.disposition)
+        assertNull(response.receipt!!.owner)
+        assertEquals(SessionPhase.AVAILABLE, response.phase)
+        assertEquals(0, stops)
+        assertEquals(owner, replacement.ownership().resourceOwner)
+        replacement.stop(owner)
+        replacement.backend(owner, "STOPPED")
+        val fresh = replacement.state().epoch
+        val oldStart = SessionControl.Request(SessionControl.Operation.START, fresh, "retired-opaque")
+        assertEquals(AttemptDisposition.RETIRED, replacement.command(oldStart).receipt!!.disposition)
+        assertEquals(listOf(owner), starts)
+        assertEquals("phone-replacement", replacement.start(fresh, "phone-replacement").epoch)
+        assertEquals(listOf(owner, "phone-replacement"), starts)
+        assertEquals(1, stops)
+    }
+
     @Test fun migratedRetirementsRejectOnlyOriginalAdmissionsUntilAnOrderedStatus() {
         val file = directory.root.resolve("session-attempts.properties")
         file.writeText("""
@@ -206,7 +238,13 @@ class SessionAttemptStoreTest {
         assertEquals("original", ordered.receipt!!.owner)
         assertFalse(keys.exists())
         assertTrue(store.read().migratedKeys.isEmpty())
+        for (id in initial.migratedKeys) {
+            val reply = session.command(SessionControl.Request.cancelStart("before", id))
+            assertEquals(AttemptDisposition.CANCELED, reply.receipt!!.disposition)
+            assertNull(reply.receipt!!.owner)
+        }
         assertEquals(0, stops)
+        assertEquals("original", session.ownership().resourceOwner)
     }
 
     @Test fun pendingStopSurvivesLegacyUpgradeAndAnUncommittedTail() {
