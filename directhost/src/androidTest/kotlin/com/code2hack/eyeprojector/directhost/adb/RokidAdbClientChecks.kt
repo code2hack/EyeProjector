@@ -94,13 +94,17 @@ internal object RokidAdbClientChecks {
                             val input = DataInputStream(it.inputStream)
                             val output = it.outputStream
                             send(output, "CNXN", 0x01000001, 65536, "device::features=;\u0000")
-                            listOf("ADB_SETUP_IDENTITY", "ADB_SETUP_IDENTITY", "NativePadReader").forEachIndexed { index, expected ->
+                            listOf("ADB_SETUP_IDENTITY", "--es wakeRequest $request", "ADB_SETUP_IDENTITY", "NativePadReader").forEachIndexed { index, expected ->
                                 var open = read(input)
                                 while (open.command == "CLSE" || open.command == "OKAY") open = read(input)
                                 check(open.command == "OPEN" && open.body.toString(Charsets.UTF_8).contains(expected))
                                 val remote = 10 + index
                                 send(output, "OKAY", remote, open.sender)
-                                val response = if (index == 2) "Fixture helper checked." else "Broadcast completed: result=-1, data=\"$request\""
+                                val response = when (index) {
+                                    1 -> "Broadcast completed: result=-1, data=\"$request:granted\""
+                                    3 -> "Fixture helper checked."
+                                    else -> "Broadcast completed: result=-1, data=\"$request\""
+                                }
                                 send(output, "WRTE", remote, open.sender, "$response\n\nEYEPROJECTOR_EXIT=0\n")
                                 check(read(input).command in setOf("CLSE", "OKAY"))
                                 send(output, "CLSE", remote, open.sender)
@@ -120,7 +124,7 @@ internal object RokidAdbClientChecks {
                     check(!client.connected(target))
                     client.pair(pairing, code)
                     check(!client.connected(target))
-                    check(client.connect(target, request))
+                    check(client.connect(target, request) == AdbWakeResult.ALREADY_GRANTED)
                     check(client.connected(target))
                     check(client.checkHelper(target, request) == "Fixture helper checked.")
                 }
