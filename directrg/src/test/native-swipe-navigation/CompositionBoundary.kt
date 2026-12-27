@@ -56,7 +56,7 @@ internal class HeldActivityWiring(val feature: ReceiverActivationStore, director
     var appNavigation = 0
     var connectRequested = false
     var visibleActivation: String? = null
-    val registeredActivations = mutableSetOf<String>()
+    var registeredActivation: String? = null
     val cameraPermissionHost = Any()
     val cameraPermissionRequests = mutableMapOf<Int, Any>()
     var bound = false

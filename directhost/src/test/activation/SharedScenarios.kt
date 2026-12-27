@@ -37,6 +37,79 @@ private class Rig(val directory: File = Files.createTempDirectory("activation-so
     }
 }
 
+private fun queuedReceiptExit(interrupted: Boolean, releaseFirst: Boolean) {
+    val phone = Rig()
+    val file = File(phone.directory, "receiver-activation.properties")
+    val original = ReceiverLaunchScope("first", "T1", 1)
+    val successor = ReceiverLaunchScope("second", "T2", 2)
+    val main = java.util.concurrent.LinkedBlockingQueue<() -> Unit>()
+    val visible = mutableListOf<String>()
+    val online = java.util.concurrent.atomic.AtomicBoolean(true)
+    var glass = ReceiverActivationStore(file)
+    fun client() = PairedSessionClient(phone.directory, { state ->
+        visible.add(state.activation!!.trigger!!.triggerId)
+    }, {}, { request, _ -> if (online.get()) phone.codec(request) else null },
+        { main.put(it) }, glass)
+    fun nextDelivery() = main.poll(3, java.util.concurrent.TimeUnit.SECONDS) ?: error("No queued STATUS")
+    var paired = client()
+    try {
+        paired.launch(original)
+        val queued = nextDelivery()
+        val activation = glass.state.triggers.getValue(original.trigger).activation!!
+        val owner = phone.owner()
+        phone.core.backend(owner, "READY")
+        check(visible.isEmpty())
+        if (interrupted) {
+            // Only the receipt reached disk. No Activity callback ran before process loss.
+            online.set(false)
+            paired.close()
+            glass = ReceiverActivationStore(file)
+            paired = client()
+            online.set(true)
+        }
+        // The next service launch runs ahead of the first posted callback.
+        paired.launch(successor)
+        val next = nextDelivery()
+        queued()
+        check(visible.isEmpty())
+        next()
+        check(visible == listOf(glass.intent()!!.triggerId))
+        check(glass.state.triggers.getValue(successor.trigger).activation == activation)
+        check(phone.starts == listOf(owner))
+        online.set(false)
+        paired.close()
+        glass = ReceiverActivationStore(file)
+        check(glass.state.triggers[original.trigger]?.activation == activation)
+        check(glass.cancellationTargetsCurrent(original, null))
+        if (releaseFirst) {
+            phone.engine.cancel(activation)
+            phone.release()
+            phone.engine.request(ActivationCause.PHONE_START)
+            phone.engine.tick()
+            glass.accept(phone.engine.state().activation)
+            check(original.trigger !in glass.state.triggers)
+        }
+        paired = client()
+        val completed = java.util.concurrent.CountDownLatch(1)
+        paired.disconnect(null, scope = original, activationId = null, complete = { completed.countDown() })
+        if (releaseFirst) {
+            check(completed.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            check(glass.state.pendingCancel.isEmpty() && glass.pendingTriggers().isEmpty())
+            check(phone.owner() != owner && phone.engine.desired && phone.stops == listOf(owner))
+        } else {
+            check(ReceiverActivationStore(file).state.pendingCancel == setOf(activation))
+            online.set(true)
+            paired.presentationChanged()
+            check(completed.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            check(!phone.engine.desired && phone.stops == listOf(owner))
+            check(glass.state.pendingCancel.isEmpty() && glass.pendingTriggers().isEmpty())
+        }
+    } finally {
+        online.set(false)
+        paired.close()
+    }
+}
+
 private fun reconciledLaunchExit(legacy: Boolean, multiple: Boolean, releaseFirst: Boolean) {
     val phone = Rig()
     val file = File(phone.directory, "receiver-activation.properties")
@@ -156,6 +229,10 @@ private fun reconciledLaunchExit(legacy: Boolean, multiple: Boolean, releaseFirs
 
 fun main() {
     val tests=linkedMapOf<String,()->Unit>(
+        "queued original receipt survives suppressed delivery and process loss until exit or release" to {
+            for (interrupted in listOf(false, true)) for (releaseFirst in listOf(false, true))
+                queuedReceiptExit(interrupted, releaseFirst)
+        },
         "background reconciliation preserves original exit through restart and retires it on release" to {
             for (legacy in listOf(false, true)) for (multiple in listOf(false, true))
                 for (releaseFirst in listOf(false, true)) reconciledLaunchExit(legacy, multiple, releaseFirst)
@@ -406,6 +483,7 @@ fun main() {
                 check(result.activation!!.trigger!!.disposition == TriggerDisposition.MAPPED)
                 check(phone.owner() == owner && phone.starts.size == 1 && phone.stops.isEmpty())
                 val activation = result.activation!!.directive!!.activationId
+                glass.delivered(scope, activation)
                 val task = ReceiverTaskBinding(ReceiverLaunchScope("presentation-$index", "", index + 10), activation)
                 glass.registerTask(task)
                 check(phone.store.read().triggers.size == 1 && glass.state.triggers.size == 1)
