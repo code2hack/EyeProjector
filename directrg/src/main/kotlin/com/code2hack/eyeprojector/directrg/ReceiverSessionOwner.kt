@@ -155,6 +155,16 @@ internal class ReceiverSessionOwner(
 
     fun openWirelessDebugging(): Boolean = listener?.openWirelessDebugging() == true
     fun start() = client.start()
+    fun networkRestored(routeChanged: Boolean) {
+        if (closed) return
+        if (routeChanged) {
+            attachment.networkRestored()
+            // Retirement of a superseded connection already requests a fresh observation.
+            if (session?.networkRestored() == true) return
+        }
+        client.connectivityReturned(routeChanged)
+    }
+
     fun powerChanged(interactive: Boolean) {
         if (closed || androidInteractive == interactive) return
         androidInteractive = interactive
@@ -164,6 +174,7 @@ internal class ReceiverSessionOwner(
         }
         advanceInputRevision()
         session?.power(interactive)
+        if (interactive) client.connectivityReturned(routeChanged = false)
         if (!interactive) {
             try { output?.invalidate() }
             catch (_: Exception) { failOutput(); return }
@@ -446,9 +457,11 @@ internal class ReceiverSessionOwner(
                     } else { displayed = false; source.presentation(false) }
                     if (value !in setOf("CONNECTING", "WAITING_FOR_VIDEO", "STREAMING")) {
                         if (request != null && value in setOf("DISCONNECTED", "CONNECTION_OR_VIDEO_FAILED",
-                                "TRANSPORT_STALLED", "WRITE_STALLED", "VIDEO_STALLED")) {
+                                "TRANSPORT_STALLED", "WRITE_STALLED", "VIDEO_STALLED", "ROUTE_REPLACED")) {
+                            // A working stream gets one immediate reattachment. A declined or
+                            // failed setup keeps the normal retry spacing until connectivity returns.
+                            attachment.retry(epoch, immediate = source.responsiveMedia || value == "ROUTE_REPLACED")
                             client.mediaLost()
-                            attachment.retry(epoch)
                             advanceInputRevision()
                             requested = connectionDesired()
                             if (requested) mediaState = "RETRYING_PEER"
