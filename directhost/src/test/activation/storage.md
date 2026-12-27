@@ -45,7 +45,10 @@ and before the backend confirms release. Observe the original owner through rele
 
 Read only the activation files with the writer idle. Verify `format=current-v2` in
 both Phone files and that the `.base` and `.history` files disappeared after successful
-conversion. A failed load must leave the input files intact. Inspect the receiver's
+conversion. While a legacy receiver is paired, a temporary `.legacy-ids` file may
+contain exact retired opaque IDs. Its count is in `legacyKeys`. Check that its bytes
+and inode are stable during ordinary wake and that the first ordered STATUS removes
+it. A failed load must leave the input files intact. Inspect the receiver's
 `files/receiver-activation.properties` separately. Confirm pairing and user settings
 through the apps.
 
@@ -67,7 +70,9 @@ a new explicit trigger. Reopen after migration and retry a delayed old cancellat
 The fixtures include a retired mapped launch and an unmapped canceled launch. Replay
 both and the first two retired admissions before and after the first ordered request.
 A surviving original launch must continue to resolve to its original activation.
-Check both mixed upgrade orders. With an older receiver, issue a real wake, sleep,
+Check both mixed upgrade orders. Start the older receiver in a fresh process and
+confirm the first opaque STATUS has an OBSERVED receipt for the active owner.
+With an older receiver, issue a real wake, sleep,
 restart the Phone process and observe that the receiver retains its entire previous
 demand. A later genuine wake must advance beyond that demand. With an ordered receiver
 the new base is a presentation rebind and must leave the display asleep.

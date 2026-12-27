@@ -1,6 +1,7 @@
 package com.code2hack.eyeprojector.directhost
 
 import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -34,13 +35,14 @@ internal class SessionAttemptStore(file: File) {
             }
         }
         val owner = head.getProperty("owner")
-        val current = SessionController.Correlation(owner, head.getProperty("baseline"),
-            attempts.filterValues { !it.retired && (it.owner == owner || it.unresolved) },
+        val live = attempts.filterValues { !it.retired && (it.owner == owner || it.unresolved) }
+        val migratedKeys = if (source.legacy) attempts.keys - live.keys else store.readKeys(head)
+        val current = SessionController.Correlation(owner, head.getProperty("baseline"), live,
             head.getProperty("stopOwner"), head.flag("stopUnresolved"),
             head.getProperty("generation", "0").toLong(), head.getProperty("retiredAdmission"),
             head.flag("retiredCanceled"), head.getProperty("peerId"),
             (0 until head.count("retiredLegacy")).mapTo(mutableSetOf()) { head.required("legacy.$it") },
-            source.legacy || head.flag("migratedLegacy"))
+            migratedKeys)
         store.finishRead(source) { write(current) }
         return current.also { committed = it }
     }
@@ -56,7 +58,6 @@ internal class SessionAttemptStore(file: File) {
             setProperty("generation", value.generation.toString())
             value.retiredAdmission?.let { setProperty("retiredAdmission", it) }
             setProperty("retiredCanceled", value.retiredCanceled.toString())
-            setProperty("migratedLegacy", value.migratedLegacy.toString())
             setProperty("retiredLegacy", value.retiredLegacy.size.toString())
             value.retiredLegacy.forEachIndexed { index, id -> setProperty("legacy.$index", id) }
             setProperty("count", value.attempts.size.toString())
@@ -70,7 +71,7 @@ internal class SessionAttemptStore(file: File) {
             }
         }
         committed = null
-        store.write(head)
+        store.write(head, value.migratedKeys)
         committed = value
     }
 }
@@ -85,11 +86,14 @@ internal class CurrentStateFile(private val file: File, private val countKey: St
     private val base = File(file.path + ".base")
     private val history = File(file.path + ".history")
     private val directory = file.parentFile.toPath()
+    private val legacyKeys = File(file.path + ".legacy-ids")
+    private var loadedKeys: Set<String> = emptySet()
     private var publicationPending = false
 
     private fun properties(path: File) = Properties().apply { path.inputStream().use(::load) }
 
     fun read(): StateSource? {
+        loadedKeys = emptySet()
         if (publicationPending) syncDirectory()
         if (Files.notExists(file.toPath())) {
             if (Files.notExists(base.toPath())) {
@@ -115,9 +119,24 @@ internal class CurrentStateFile(private val file: File, private val countKey: St
         }
     }
 
+    // A legacy receiver issues opaque IDs. Retain only exact retirement keys from the
+    // migration, once, outside the hot head. An ordered admission supersedes this file.
+    fun readKeys(head: Properties): Set<String> {
+        val count = head.count("legacyKeys")
+        if (count == 0) return emptySet()
+        val keys = mutableSetOf<String>()
+        DataInputStream(legacyKeys.inputStream().buffered()).use { input ->
+            repeat(count) { keys.add(input.readUTF()) }
+            if (keys.size != count || input.read() != -1) throw IOException("Incomplete legacy identities")
+        }
+        loadedKeys = keys
+        return keys
+    }
+
     fun finishRead(source: StateSource, publish: () -> Unit) {
         if (source.legacy) publish()
-        else if (!Files.notExists(base.toPath()) || !Files.notExists(history.toPath())) {
+        else if (!Files.notExists(base.toPath()) || !Files.notExists(history.toPath()) ||
+            loadedKeys.isEmpty() && !Files.notExists(legacyKeys.toPath())) {
             syncDirectory()
             removeLegacyFiles()
         }
@@ -128,18 +147,31 @@ internal class CurrentStateFile(private val file: File, private val countKey: St
         return StateSource(head, head, legacy = true)
     }
 
-    fun write(head: Properties) {
+    fun write(head: Properties, keys: Set<String>) {
+        if (keys.isNotEmpty() && keys !== loadedKeys) {
+            publish(legacyKeys) { output ->
+                val data = DataOutputStream(output.buffered())
+                keys.forEach(data::writeUTF)
+                data.flush()
+            }
+        }
+        head.setProperty("legacyKeys", keys.size.toString())
         head.setProperty("format", FORMAT)
-        val pending = Files.createTempFile(directory, file.name, ".tmp")
+        publish(file) { head.store(it, null) }
+        loadedKeys = keys
+        removeLegacyFiles()
+    }
+
+    private fun publish(target: File, write: (FileOutputStream) -> Unit) {
+        val pending = Files.createTempFile(directory, target.name, ".tmp")
         try {
             FileOutputStream(pending.toFile()).use { output ->
-                head.store(output, null)
+                write(output)
                 output.fd.sync()
             }
             publicationPending = true
-            Files.move(pending, file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            Files.move(pending, target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
             syncDirectory()
-            removeLegacyFiles()
         } finally {
             Files.deleteIfExists(pending)
         }
@@ -148,7 +180,8 @@ internal class CurrentStateFile(private val file: File, private val countKey: St
     private fun removeLegacyFiles() {
         val removedBase = Files.deleteIfExists(base.toPath())
         val removedHistory = Files.deleteIfExists(history.toPath())
-        if (removedBase || removedHistory) syncDirectory()
+        val removedKeys = loadedKeys.isEmpty() && Files.deleteIfExists(legacyKeys.toPath())
+        if (removedBase || removedHistory || removedKeys) syncDirectory()
     }
 
     private fun syncDirectory() {

@@ -171,6 +171,44 @@ class SessionAttemptStoreTest {
         assertEquals(1, starts)
     }
 
+    @Test fun migratedRetirementsRejectOnlyOriginalAdmissionsUntilAnOrderedStatus() {
+        val file = directory.root.resolve("session-attempts.properties")
+        file.writeText("""
+            owner=original
+            baseline=before
+            count=2
+            attempt.0.id=retired-a
+            attempt.0.baseline=earlier
+            attempt.0.retired=true
+            attempt.1.id=retired-b
+            attempt.1.baseline=earlier
+            attempt.1.retired=true
+        """.trimIndent())
+        val initial = SessionAttemptStore(file).read()
+        val keys = directory.root.resolve(file.name + ".legacy-ids")
+        assertEquals(setOf("retired-a", "retired-b"), initial.migratedKeys)
+        val before = keys.readBytes()
+        val store = SessionAttemptStore(file)
+        var stops = 0
+        val session = SessionController({}, { stops++ }, initialPhase = SessionPhase.UNKNOWN,
+            initialCorrelation = store.read(), retainCorrelation = store::write)
+        session.restore("original", "READY")
+        val fresh = session.command(SessionControl.Request.observeAttempt("new-opaque"))
+        assertEquals(AttemptDisposition.OBSERVED, fresh.receipt!!.disposition)
+        assertEquals("original", fresh.receipt!!.owner)
+        for (id in initial.migratedKeys) {
+            assertEquals(AttemptDisposition.RETIRED, session.command(SessionControl.Request.observeAttempt(id)).receipt!!.disposition)
+            assertEquals(AttemptDisposition.CANCELED, session.command(SessionControl.Request.cancelStart("", id)).receipt!!.disposition)
+        }
+        assertEquals(0, stops)
+        assertArrayEquals(before, keys.readBytes())
+        val ordered = session.command(SessionControl.Request.observeAttempt("2:ordered"))
+        assertEquals("original", ordered.receipt!!.owner)
+        assertFalse(keys.exists())
+        assertTrue(store.read().migratedKeys.isEmpty())
+        assertEquals(0, stops)
+    }
+
     @Test fun pendingStopSurvivesLegacyUpgradeAndAnUncommittedTail() {
         val file = directory.root.resolve("session-attempts.properties")
         val legacy = """

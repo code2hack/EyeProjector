@@ -230,6 +230,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
     }
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("activationScope", launchScope.id); outState.putString("activationTrigger", launchScope.trigger)
+        outState.putBoolean("activationIssued", launchScope.issued)
         outState.putInt("activationTask", launchScope.taskId); outState.putString("visibleActivation", visibleActivation)
         outState.putBoolean("panelVisible", presentation.panelVisible); outState.putBoolean("hadLive", presentation.live)
         appliedDemand?.let { d ->
@@ -277,7 +278,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         launchScope = ReceiverLaunchScope(restored ?: UUID.randomUUID().toString(),
             savedInstanceState?.getString("activationTrigger") ?: if (intent.hasExtra(ReceiverWake.ACTIVATION)) "" else UUID.randomUUID().toString(),
             if (restored != null) savedInstanceState.getInt("activationTask") else taskId)
-        if (restored != null) launchScope.markIssued()
+        if (restored != null && savedInstanceState.getBoolean("activationIssued", true)) launchScope.markIssued()
         visibleActivation = savedInstanceState?.getString("visibleActivation")
         if (savedInstanceState != null) {
             presentation.restoreSelection(savedInstanceState.getBoolean("panelVisible", true), savedInstanceState.getBoolean("hadLive", false))
