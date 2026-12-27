@@ -1,6 +1,7 @@
 package com.code2hack.eyeprojector.directhost
 
 import android.content.Context
+import com.code2hack.eyeprojector.directhost.input.PhoneHidOriginal
 import com.code2hack.eyeprojector.protocol.*
 import java.io.Closeable
 import java.util.concurrent.ScheduledFuture
@@ -77,7 +78,7 @@ internal class PhoneBluetoothWake(
     fun deliver(
         directive: ActivationDirective,
         incarnation: ReceiverIncarnation,
-        wifi: ((Boolean) -> Unit) -> Boolean,
+        route: PhoneHidOriginal?,
     ) {
         val original = Pending(directive, incarnation)
         synchronized(this) {
@@ -87,7 +88,18 @@ internal class PhoneBluetoothWake(
             original.timeout = deadlines.schedule({ fallback(original) }, 300, TimeUnit.MILLISECONDS)
         }
         // Binder dispatch only submits the original request. A stalled stream writer cannot delay the timer.
-        if (!wifi { awake -> if (awake) confirmed(original) else fallback(original) }) fallback(original)
+        if (route?.wake(directive, incarnation) { awake ->
+                if (awake) confirmed(original) else fallback(original)
+            } != true) fallback(original)
+    }
+
+    /** Only the presentation already admitted by the activation engine on this control turn. */
+    @Synchronized fun observed(report: PresentationReport) {
+        val original = pending ?: return
+        val directive = original.directive
+        if (report.presented && report.incarnation == original.incarnation && report.ownerEpoch == directive.ownerEpoch &&
+            report.activationId == directive.activationId && report.wakeRevision == directive.wakeRevision)
+            confirmed(original)
     }
 
     @Synchronized private fun confirmed(original: Pending) {

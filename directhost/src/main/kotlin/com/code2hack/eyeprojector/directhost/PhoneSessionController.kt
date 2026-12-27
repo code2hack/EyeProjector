@@ -428,6 +428,7 @@ class PhoneSessionController private constructor(context: Context) {
                 if (consumed) activation.consumeRemoteControl(receipt?.request ?: request)
                 else activation.command(request, presentationSource)
             }
+            control?.presentation?.takeIf { it === activation.inputPresentation }?.let(bluetoothWake::observed)
             synchronized(fastLock) { pendingRequest.getAndSet(null) }?.let(::applyLocalRequest)
             pendingForget.getAndSet(null)?.let { done ->
                 try { activation.stop(); bootstrap.stopBeforeForget(done) }
@@ -468,9 +469,7 @@ class PhoneSessionController private constructor(context: Context) {
                 val route = if (hidApplied) request.wakeRoute else bootstrap.modeOwner.captureOriginal()
                 val incarnation = activation.journal.incarnation
                 if (incarnation != null && currentWake(next, incarnation)) {
-                    bluetoothWake.deliver(next, incarnation) { result ->
-                        currentWake(next, incarnation) && route?.wake(next, incarnation, result) == true
-                    }
+                    bluetoothWake.deliver(next, incarnation, route)
                 } else if (incarnation == null) route?.wake(next)
             }
         } catch (error: Exception) {
