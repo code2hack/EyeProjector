@@ -34,12 +34,12 @@ if a.tls:
     files=[f for f in files if f not in [suite/'ReceiverStartupTest.kt'] and '/src/test/kotlin/com/code2hack/' not in str(f) and f.name not in ['Transport.kt','StartupPeer.kt'] and '/protocol/src/main/' not in str(f)]
     classes=['VideoSilenceTest']
     files += [tests/'com/code2hack/eyeprojector/directrg/VideoSilenceTest.kt']
-    files += [f for f in sorted(protocol.glob('*.kt')) if f.name!='PairingPanel.kt']
+    files += [f for f in sorted(protocol.glob('*.kt')) if f.name not in ['PairingPanel.kt','BluetoothWakeButton.kt','AndroidBluetoothWake.kt']]
     files += [root/'directhost/src/test/adapter/doubles/Annotation.kt']
 if a.client:
     classes=['PairedSessionClientTest']
     files=[glass/(n+'.kt') for n in ['PairedSessionClient','ReceiverActivationStore']]
-    files += [f for f in sorted(protocol.glob('*.kt')) if f.name!='PairingPanel.kt']
+    files += [f for f in sorted(protocol.glob('*.kt')) if f.name not in ['PairingPanel.kt','BluetoothWakeButton.kt','AndroidBluetoothWake.kt']]
     files += [tests/'com/code2hack/eyeprojector/directrg'/(n+'.kt') for n in ['PairedSessionClientTest','ControlOutcomePrivacyTest']]
     files += [tests/'android/util/Log.kt',tests/'android/os/SystemClock.kt',root/'directhost/src/test/adapter/doubles/Annotation.kt']
 support = None

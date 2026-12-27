@@ -2,13 +2,14 @@ package com.code2hack.eyeprojector.directhost
 
 import android.content.Context
 import com.code2hack.eyeprojector.protocol.*
+import java.io.Closeable
 
 /** Only an admitted Phone request can submit a wake. Ordinary session updates just prepare the link. */
 internal class PhoneBluetoothWake(
     context: Context,
     store: PeerStore,
     private val current: (ActivationDirective, ReceiverIncarnation) -> Boolean,
-) {
+) : Closeable {
     val radio = AndroidBluetoothWake(context, store)
     private val client = BluetoothWakeClient(store, radio::open, radio::event)
     private data class Owner(val activation: String, val epoch: String, val incarnation: ReceiverIncarnation)
@@ -18,18 +19,22 @@ internal class PhoneBluetoothWake(
 
     init {
         radio.changed = ::radioChanged
+        radio.aclChanged = ::aclChanged
         radio.watch()
     }
 
     @Synchronized fun update(directive: ActivationDirective?, incarnation: ReceiverIncarnation?) {
         val next = if (directive?.desired == true && directive.ownerEpoch.isNotEmpty() && incarnation != null)
             Owner(directive.activationId, directive.ownerEpoch, incarnation) else null
-        if (next != owner) {
-            retire()
-            owner = next
-            if (next != null) client.prepare()
-        }
+        if (replaceOwner(next) && next != null) client.prepare()
         if (pending?.directive != directive) pending = null
+    }
+
+    private fun replaceOwner(next: Owner?): Boolean {
+        if (owner == next) return false
+        retire()
+        owner = next
+        return true
     }
 
     @Synchronized fun retire() {
@@ -40,12 +45,19 @@ internal class PhoneBluetoothWake(
     }
 
     @Synchronized private fun radioChanged() {
-        // A permission or adapter change may invalidate both an in-progress setup and a retained socket.
-        // Keep the original deadline and Wi-Fi fallback for an outstanding wake.
+        if (!radio.enabled || !radio.permitted()) {
+            client.disconnected()
+            radio.event(if (radio.enabled) "PERMISSION_REQUIRED" else "ADAPTER_OFF")
+            return
+        }
         if (pending != null) return
         client.reset()
-        if (owner != null && radio.enabled) client.prepare()
-        else if (!radio.enabled) radio.event("ADAPTER_OFF")
+        if (owner != null) client.prepare()
+    }
+
+    @Synchronized private fun aclChanged(connected: Boolean) {
+        if (!connected) client.disconnected()
+        else if (owner != null && radio.enabled) client.prepare()
     }
 
     @Synchronized fun deliver(
@@ -54,6 +66,8 @@ internal class PhoneBluetoothWake(
         incarnation: ReceiverIncarnation,
         fallback: () -> Unit,
     ) {
+        // The first local request can arrive before the first publication of a restored owner.
+        replaceOwner(Owner(directive.activationId, directive.ownerEpoch, incarnation))
         val original = Pending(pending?.previous ?: previous, directive)
         pending = original
         client.wake(directive, incarnation, { current(directive, incarnation) }) { accepted ->
@@ -75,5 +89,11 @@ internal class PhoneBluetoothWake(
         val reply = state.activation ?: return state
         if (reply.directive != original.directive) return state
         return state.copy(activation = reply.copy(directive = original.previous))
+    }
+
+    override fun close() {
+        retire()
+        client.close()
+        radio.close()
     }
 }
