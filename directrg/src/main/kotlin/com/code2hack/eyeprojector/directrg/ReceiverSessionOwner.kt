@@ -155,6 +155,29 @@ internal class ReceiverSessionOwner(
 
     fun openWirelessDebugging(): Boolean = listener?.openWirelessDebugging() == true
     fun start() = client.start()
+    fun bindPeer(id: String) {
+        if (client.bindPeer(id)) {
+            lastWake = null
+            lastAttachedDemand = null
+            peer = null
+            disconnect(notifyPeer = false)
+        }
+    }
+    fun pairingRemoved() = client.pairingRemoved()
+    fun networkLost() = client.networkLost()
+    fun networkRestored(routeChanged: Boolean) {
+        if (closed) return
+        if (routeChanged) {
+            attachment.networkRestored()
+            // Retirement of a superseded connection already requests a fresh observation.
+            if (session?.networkRestored() == true) {
+                client.networkLost()
+                return
+            }
+        }
+        client.connectivityReturned(routeChanged)
+    }
+
     fun powerChanged(interactive: Boolean) {
         if (closed || androidInteractive == interactive) return
         androidInteractive = interactive
@@ -164,6 +187,7 @@ internal class ReceiverSessionOwner(
         }
         advanceInputRevision()
         session?.power(interactive)
+        if (interactive) client.connectivityReturned(routeChanged = false)
         if (!interactive) {
             try { output?.invalidate() }
             catch (_: Exception) { failOutput(); return }
@@ -231,8 +255,12 @@ internal class ReceiverSessionOwner(
             if (marker != lastReport) {
                 lastReport = marker
                 lastPublishedInputRevision = inputRevision
-                attachment.epoch?.let { originalEpoch -> session?.usability(ReceiverUsability(originalEpoch, incarnation,
-                    sourceRevision, inputRevision, mode)) }
+                attachment.epoch?.let { originalEpoch ->
+                    val awake = d?.takeIf { it == lastWake && it.ownerEpoch == originalEpoch && androidInteractive &&
+                        feature?.directive?.let(feature::permits) == true }
+                    current?.usability(ReceiverUsability(originalEpoch, incarnation, sourceRevision, inputRevision, mode),
+                        awake?.wakeRevision)
+                }
                 if (d != null) {
                     // The queued request carries this sample even if its attachment is replaced in flight.
                     feature.report(d, ++reportRevision, mode, if (shown) mode.name else "DISPLAY_DETACHED", sampledAttachment)
@@ -253,6 +281,7 @@ internal class ReceiverSessionOwner(
     fun launch(scope: ReceiverLaunchScope) {
         if (closed) return
         if (feature?.state?.triggers?.get(scope.trigger)?.canceled == true) return
+        if (scope.issued && feature != null && scope.trigger !in feature.state.triggers) return
         try {
             client.launch(scope); pendingLaunch = null
             if (session == null) { requested = true; mediaState = "CONNECTING" }
@@ -294,6 +323,26 @@ internal class ReceiverSessionOwner(
         requested = true; mediaState = "CONNECTING"; publish(); client.connect()
     }
 
+    /** A radio packet can advance only the admitted wake of this receiver incarnation.
+     * The paired control exchange still owns connection, activation and cancellation. */
+    fun acceptBluetoothWake(directive: ActivationDirective, incarnation: ReceiverIncarnation): Boolean {
+        val store = feature ?: return false
+        if (closed || store.incarnation != incarnation || !connectionDesired()) return false
+        // A fallback for a wake already admitted over Wi-Fi gets a signed receipt without
+        // submitting another wake, even if Android has since put the display back to sleep.
+        if (store.permits(directive) && lastWake == store.demand(directive)) return true
+        val epoch = store.directive?.ownerEpoch?.takeIf { it.isNotEmpty() } ?: return false
+        return acceptWake(directive, epoch, typed = true)
+    }
+
+    private fun acceptWake(directive: ActivationDirective, epoch: String, typed: Boolean): Boolean {
+        val store = feature ?: return false
+        if (!store.acceptStreamWake(directive, epoch)) return false
+        wakeIfPending(typed)
+        publish()
+        return store.permits(directive)
+    }
+
     private fun wakeIfPending(typed: Boolean) {
         val store = feature ?: return
         val directive = store.directive ?: return
@@ -303,7 +352,9 @@ internal class ReceiverSessionOwner(
         if (source?.usesStreamAttachment == true && source.transportActive() && attachment.epoch == key.ownerEpoch)
             lastAttachedDemand = key
         if (store.permits(directive) && lastWake != key) {
+            val previous = lastWake
             lastWake = key
+            if (previous?.activationId == key.activationId && WakeRevision.isRebase(key.wakeRevision)) return
             // Changing the workspace for the same demand does not wake a sleeping receiver.
             if (!typed || interactiveState() || previousAttachment?.copy(ownerEpoch = key.ownerEpoch) != key) wake(directive)
         }
@@ -446,9 +497,11 @@ internal class ReceiverSessionOwner(
                     } else { displayed = false; source.presentation(false) }
                     if (value !in setOf("CONNECTING", "WAITING_FOR_VIDEO", "STREAMING")) {
                         if (request != null && value in setOf("DISCONNECTED", "CONNECTION_OR_VIDEO_FAILED",
-                                "TRANSPORT_STALLED", "WRITE_STALLED", "VIDEO_STALLED")) {
+                                "TRANSPORT_STALLED", "WRITE_STALLED", "VIDEO_STALLED", "ROUTE_REPLACED")) {
+                            // A working stream gets one immediate reattachment. A declined or
+                            // failed setup keeps the normal retry spacing until connectivity returns.
+                            attachment.retry(epoch, immediate = source.responsiveMedia || value == "ROUTE_REPLACED")
                             client.mediaLost()
-                            attachment.retry(epoch)
                             advanceInputRevision()
                             requested = connectionDesired()
                             if (requested) mediaState = "RETRYING_PEER"
@@ -469,11 +522,8 @@ internal class ReceiverSessionOwner(
                         listener?.mode(source,result)
                     }
                 } }, onWake = { source, directive -> deliver {
-                    if (!closed && session === source && source.transportActive() && attachment.epoch == epoch &&
-                        feature?.acceptStreamWake(directive, epoch) == true) {
-                        wakeIfPending(source.usesStreamAttachment)
-                        publish()
-                    }
+                    if (!closed && session === source && source.transportActive() && attachment.epoch == epoch)
+                        acceptWake(directive, epoch, source.usesStreamAttachment)
                 } }, interactiveState = interactiveState, deliverState = deliver, attachmentRequest = request)
             // This source record exists even with the optional window observer disabled.
             // A synchronous camera callback can retire it before attachProjection returns.

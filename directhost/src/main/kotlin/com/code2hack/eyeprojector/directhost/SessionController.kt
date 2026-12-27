@@ -4,7 +4,7 @@ import com.code2hack.eyeprojector.protocol.*
 import java.io.IOException
 import java.util.UUID
 
-/** Phone and paired Receiver commands share one owner and a durable admission/cancellation ledger. */
+/** Phone and paired Receiver commands share one owner and a durable generation and pending cancellation. */
 class SessionController(
     private val startBackend: (String) -> Unit,
     private val stopBackend: () -> Unit,
@@ -20,6 +20,9 @@ class SessionController(
     data class Correlation(
         val owner: String? = null, val baseline: String? = null, val attempts: Map<String, Binding> = emptyMap(),
         val stopOwner: String? = null, val stopUnresolved: Boolean = false,
+        val generation: Long = 0, val retiredAdmission: String? = null, val retiredCanceled: Boolean = false,
+        val peerId: String? = null,
+        val retiredLegacy: Set<String> = emptySet(), val migratedKeys: Set<String> = emptySet(),
     )
     private var current = SessionState(newEpoch(), initialPhase)
     private var backendStarted = false
@@ -28,24 +31,50 @@ class SessionController(
     private var ownerBase = initialCorrelation.baseline
     private var releasing = false
     private var terminalFailure: String? = null
-    private val attempts = initialCorrelation.attempts.toMutableMap()
+    private var attempts = initialCorrelation.attempts.filterValues { !it.retired }
+    private var generation = initialCorrelation.generation
+    private var peerId = initialCorrelation.peerId
+    private var retiredAdmission = initialCorrelation.retiredAdmission
+    private var retiredCanceled = initialCorrelation.retiredCanceled
+    private var retiredLegacy = initialCorrelation.retiredLegacy
+    private var migratedKeys = initialCorrelation.migratedKeys
+    private var lastRefresh: RefreshContext? = null
     private var stopOwner = initialCorrelation.stopOwner
     private var stopUnresolved = initialCorrelation.stopUnresolved
     private var stopIssued: String? = null
-    private var retained = initialCorrelation
+    private var retained = initialCorrelation.copy(attempts = attempts)
     private var retentionFailed = false
 
-    private fun correlation() = Correlation(backendEpoch ?: recoveredOwner, ownerBase, attempts.toMap(), stopOwner, stopUnresolved)
+    private fun correlation() = Correlation(actualOwner(), ownerBase, attempts, stopOwner, stopUnresolved,
+        generation, retiredAdmission, retiredCanceled, peerId, retiredLegacy, migratedKeys)
 
     /** The desired state remains retryable after an irreversible backend observation. */
     private fun retain(): Boolean = try {
         val value = correlation()
-        if (value != retained) { retainCorrelation(value); retained = value }
+        if (retentionFailed || value != retained) {
+            retainCorrelation(value)
+            retained = value
+        }
         retentionFailed = false
         true
     } catch (_: IOException) {
         retentionFailed = true
         false
+    }
+
+    @Synchronized fun bindPeer(id: String): Boolean {
+        if (peerId != null && peerId != id) {
+            // A new pairing has an independent receiver sequence. Owner release and any
+            // in-flight cancellation remain scoped to the original backend.
+            generation = 0
+            retiredAdmission = null
+            retiredCanceled = false
+            retiredLegacy = emptySet()
+            migratedKeys = emptySet()
+            attempts = attempts.filter { (key, binding) -> binding.canceled || key == actualOwner() }
+        }
+        peerId = id
+        return retain()
     }
 
     private fun actualOwner() = backendEpoch ?: recoveredOwner
@@ -71,8 +100,29 @@ class SessionController(
             binding.copy(retired = true) else binding
     }
 
+    private data class RefreshContext(val epoch: String, val unknown: Boolean, val owner: String?, val baseline: String?)
+
+    private fun record(id: String, binding: Binding): Binding {
+        if (binding.retired) {
+            val previous = attempts[id]
+            attempts = attempts - id
+            if (generation == 0L && previous?.owner != id && ReceiverGeneration.sequence(id) == null)
+                retiredLegacy = retiredLegacy + id
+            if (ReceiverGeneration.sequence(id)?.let { it < generation } != true) {
+                retiredAdmission = id
+                retiredCanceled = binding.canceled
+            }
+        } else if (attempts[id] != binding) {
+            attempts = attempts + (id to binding)
+        }
+        return binding
+    }
+
     private fun refreshAttempts() {
-        attempts.replaceAll { _, binding -> refresh(binding) }
+        val context = RefreshContext(current.epoch, current.phase == SessionPhase.UNKNOWN, actualOwner(), ownerBase)
+        if (context == lastRefresh) return
+        lastRefresh = context
+        for ((id, binding) in attempts) record(id, refresh(binding))
         if (stopUnresolved && current.phase != SessionPhase.UNKNOWN) {
             stopOwner = actualOwner()
             stopUnresolved = false
@@ -80,22 +130,38 @@ class SessionController(
         if (stopOwner != null && actualOwner() != stopOwner && current.phase != SessionPhase.UNKNOWN) stopOwner = null
     }
 
-    private fun observe(id: String, baseline: String = ""): Binding {
+    private fun observe(id: String, baseline: String = "", phoneStart: Boolean = false): Binding {
         val existing = attempts[id]
-        if (existing != null) return refresh(existing).also { attempts[id] = it }
+        if (existing != null) return record(id, refresh(existing))
+        val incoming = ReceiverGeneration.sequence(id)
+        if (id == retiredAdmission || id in retiredLegacy || id in migratedKeys ||
+            incoming != null && incoming <= generation || incoming == null && generation > 0 && !phoneStart) {
+            return Binding(baseline, null, canceled = id == retiredAdmission && retiredCanceled, retired = true)
+        }
+        if (incoming != null) {
+            generation = incoming
+            retiredLegacy = emptySet()
+            migratedKeys = emptySet()
+            // A newer observation supersedes the older receiver admission. Keep pending
+            // cancellation and the backend itself until verified release.
+            for ((previous, binding) in attempts) {
+                if (previous != actualOwner() && !binding.canceled)
+                    record(previous, binding.copy(owner = null, retired = true))
+            }
+        }
         val unknown = current.phase == SessionPhase.UNKNOWN
         val owner = if (baseline.isEmpty()) actualOwner() else associatedOwner(baseline)
         return Binding(baseline.ifEmpty { if (unknown) "" else current.epoch }, owner,
             unresolved = unknown && owner == null,
             retired = !unknown && baseline.isNotEmpty() && baseline != current.epoch && owner == null)
-            .also { attempts[id] = it }
+            .also { record(id, it) }
     }
 
     /** Dispatch only after the intent is retained; a recreated Phone derives this again from its ledger. */
     private fun driveCancellation() {
         val owner = backendEpoch ?: return
         if (current.phase == SessionPhase.UNKNOWN) return
-        if (owner != stopOwner && attempts.values.none { it.canceled && !it.retired && it.owner == owner }) return
+        if (owner != stopOwner && attempts.values.none { it.canceled && it.owner == owner }) return
         if (!retain()) return
         if (stopIssued == owner) return
         stopIssued = owner
@@ -105,14 +171,14 @@ class SessionController(
         stopBackend()
     }
 
-    private fun reply(id: String = ""): SessionState {
+    private fun reply(id: String = "", canceled: Boolean = false): SessionState {
         val value = if (retentionFailed) current.copy(detail = STORAGE_FAILURE) else current
         if (id.isEmpty()) return value
         val binding = attempts[id]
         val disposition = when {
             retentionFailed -> AttemptDisposition.RETRYABLE
-            binding == null -> AttemptDisposition.RETRYABLE
-            binding.retired -> if (binding.canceled) AttemptDisposition.CANCELED else AttemptDisposition.RETIRED
+            binding == null && (canceled || id == retiredAdmission && retiredCanceled) -> AttemptDisposition.CANCELED
+            binding == null -> AttemptDisposition.RETIRED
             binding.canceled -> AttemptDisposition.CANCEL_PENDING
             else -> AttemptDisposition.OBSERVED
         }
@@ -127,21 +193,24 @@ class SessionController(
         val id = request.startEpoch
         when (request.operation) {
             SessionControl.Operation.STATUS -> if (id.isNotEmpty()) { observe(id); retain(); driveCancellation() }
-            SessionControl.Operation.START -> start(request.epoch, id, unavailable)
+            SessionControl.Operation.START -> startNow(request.epoch, id, unavailable, phoneStart = false)
             SessionControl.Operation.STOP -> if (id.isNotEmpty()) cancelStart(request.epoch, id) else stop(request.epoch)
             SessionControl.Operation.CONNECTING -> receiverConnecting(request.epoch)
             SessionControl.Operation.RENDERED -> receiverRendered(request.epoch)
             SessionControl.Operation.FAILED -> if (current.epoch == request.epoch) backend(request.epoch, "FAILED", "RECEIVER_FAILED")
         }
-        return reply(id)
+        return reply(id, request.operation == SessionControl.Operation.STOP)
     }
 
     @Synchronized fun cancelStart(expected: String, proposal: String): SessionState {
         val binding = observe(proposal, expected)
+        if (binding.retired && (proposal in retiredLegacy || proposal in migratedKeys ||
+                (ReceiverGeneration.sequence(proposal) ?: 0L) < generation))
+            return reply(proposal, canceled = true)
         if (!binding.retired && expected.isNotEmpty() && binding.baseline != expected && binding.owner != expected) return reply(proposal)
-        attempts[proposal] = binding.copy(canceled = true, retired = binding.retired || (!binding.unresolved && binding.owner == null))
+        record(proposal, binding.copy(canceled = true, retired = binding.retired || (!binding.unresolved && binding.owner == null)))
         if (retain()) driveCancellation()
-        return reply(proposal)
+        return reply(proposal, canceled = true)
     }
 
     @Synchronized fun state(): SessionState {
@@ -151,10 +220,13 @@ class SessionController(
         return reply()
     }
 
-    @Synchronized fun start(expectedEpoch: String? = null, startEpoch: String? = null, unavailable: String? = null): SessionState {
+    @Synchronized fun start(expectedEpoch: String? = null, startEpoch: String? = null, unavailable: String? = null): SessionState =
+        startNow(expectedEpoch, startEpoch, unavailable, phoneStart = true)
+
+    private fun startNow(expectedEpoch: String?, startEpoch: String?, unavailable: String?, phoneStart: Boolean): SessionState {
         refreshAttempts()
         val id = startEpoch.orEmpty()
-        val binding = if (id.isNotEmpty()) observe(id, expectedEpoch.orEmpty()) else null
+        val binding = if (id.isNotEmpty()) observe(id, expectedEpoch.orEmpty(), phoneStart) else null
         if (binding != null && (binding.canceled || binding.retired || binding.owner != null || binding.unresolved)) {
             retain(); driveCancellation(); return reply(id)
         }
@@ -164,18 +236,25 @@ class SessionController(
         }
         val previous = current
         val previousCorrelation = correlation()
-        val previousAttempts = attempts.toMap()
+        val previousAttempts = attempts
+        val previousRetired = retiredAdmission
+        val previousCanceled = retiredCanceled
+        val previousLegacy = retiredLegacy
         val epoch = id.ifEmpty { newEpoch() }
         current = SessionState(epoch, if (unavailable == null) SessionPhase.STARTING else SessionPhase.FAILED, unavailable.orEmpty())
         ownerBase = previous.epoch
         backendEpoch = epoch.takeIf { unavailable == null }
         recoveredOwner = null
-        if (id.isNotEmpty()) attempts[id] = Binding(previous.epoch, backendEpoch, retired = unavailable != null)
+        if (id.isNotEmpty()) record(id, Binding(previous.epoch, backendEpoch, retired = unavailable != null))
         if (!retain()) {
             current = previous.copy(phase = SessionPhase.FAILED, detail = STORAGE_FAILURE)
             ownerBase = previousCorrelation.baseline; backendEpoch = previousCorrelation.owner
             recoveredOwner = null
-            attempts.clear(); attempts.putAll(previousAttempts)
+            attempts = previousAttempts
+            retiredAdmission = previousRetired
+            retiredCanceled = previousCanceled
+            retiredLegacy = previousLegacy
+
             return reply(id)
         }
         backendStarted = false

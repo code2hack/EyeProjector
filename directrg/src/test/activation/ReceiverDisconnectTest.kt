@@ -19,7 +19,7 @@ class ReceiverDisconnectTest {
                 f.feature!!.launch(scope, "ui-admission")
                 if (canceled) {
                     f.feature.cancel(scope, null)
-                    f.feature.accept(ActivationReply(trigger = TriggerReceipt(scope.trigger, null, TriggerDisposition.CANCELED)))
+                    f.feature.accept(ActivationReply(trigger = TriggerReceipt(f.feature.state.triggers.getValue(scope.trigger).wireId, null, TriggerDisposition.CANCELED)))
                 }
                 f.transport = { request -> SessionState("retired", SessionPhase.INACTIVE,
                     activation = request.cancelTrigger?.let {

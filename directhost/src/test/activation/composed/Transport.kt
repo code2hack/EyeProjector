@@ -13,5 +13,7 @@ object Tls {
 
 enum class PeerRole { PHONE }
 class LanPairing(val store: PeerStore, role: PeerRole, val changed: () -> Unit, control: (java.net.Socket) -> Unit) {
+    constructor(store: PeerStore, role: PeerRole, changed: () -> Unit, adb: AdbSetup.Phone?,
+                command: (SessionControl.Request) -> SessionState) : this(store, role, changed, {})
     fun start() = Unit
 }

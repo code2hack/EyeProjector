@@ -7,7 +7,7 @@ fun main(){
     val feature=ReceiverActivationStore(file);feature.startIncarnation()
     val scope=ReceiverLaunchScope("scope","T",7);feature.launch(scope,"admission")
     val d=ActivationDirective("H",true,1,"A")
-    feature.accept(ActivationReply(d,TriggerReceipt("T","H",TriggerDisposition.MAPPED)))
+    feature.accept(ActivationReply(d,TriggerReceipt(feature.state.triggers.getValue(scope.trigger).wireId,"H",TriggerDisposition.MAPPED)))
     var pairingPage = false
     val c=Context();val wake=ReceiverWake(c,feature) { pairingPage }
     wake.request(d);check(c.launches.size==1 && c.power.locks.none{it.isHeld})
@@ -58,4 +58,48 @@ fun main(){
     feature.accept(ActivationReply(afterSleep)); wake.request(afterSleep)
     check(c.launches.size==11 && ReceiverWake.readIntent(c.launches.last())==feature.demand())
     println("PASS confirmed sleep suppresses old unfinished wake retries and the next distinct wake demand still runs")
+
+    val window = mutableListOf<Boolean>()
+    val turnOn: (Boolean) -> Unit = { window.add(it) }
+    val oldDemand = feature.demand()!!
+    c.power.isInteractive = true
+    wake.requestWindowWake(oldDemand, turnOn)
+    check(window.isEmpty())
+    wake.sleepObserved()
+    c.power.isInteractive = false
+    wake.requestWindowWake(oldDemand, turnOn)
+    repeat(4) { wake.reconcile(feature.presentation, true); wake.retryPending() }
+    check(window.isEmpty() && c.launches.size == 11)
+    println("PASS awake delivery and sleeping transport recovery leave the window flag off")
+
+    c.power.denyWake = true
+    val requested = afterSleep.copy(wakeRevision = 3)
+    feature.accept(ActivationReply(requested))
+    wake.request(requested)
+    check(c.launches.size == 12 && c.power.locks.none { it.isHeld })
+    val demand = ReceiverWake.readIntent(c.launches.last())!!
+    wake.requestWindowWake(oldDemand, turnOn)
+    check(window.isEmpty())
+    wake.requestWindowWake(demand, turnOn)
+    check(window == listOf(true))
+    c.power.isInteractive = true
+    wake.releaseWindowWake()
+    check(window == listOf(true, false))
+    c.power.isInteractive = false
+    wake.sleepObserved()
+    wake.requestWindowWake(demand, turnOn)
+    check(window == listOf(true, false))
+    println("PASS denied power request still delivers a valid sleeping wake, then retires its window flag")
+
+    val fresh = requested.copy(wakeRevision = 4)
+    feature.accept(ActivationReply(fresh))
+    wake.request(fresh)
+    wake.requestWindowWake(feature.demand()!!, turnOn)
+    wake.releaseWindowWake { error("Another window must not release this request") }
+    check(window.last())
+    feature.cancel(null, fresh.activationId)
+    wake.reconcile(feature.presentation, false)
+    check(window == listOf(true, false, true, false))
+    check(c.power.locks.none { it.isHeld })
+    println("PASS cancellation clears only the original window and stale delivery cannot rearm it")
 }

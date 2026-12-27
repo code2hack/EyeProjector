@@ -65,6 +65,8 @@ class ProjectionSession(
     private val pendingPower = java.util.ArrayDeque<ReceiverPower>()
     @Volatile private var controlReady = false
     @Volatile private var sourceUsability: ReceiverUsability? = null
+    @Volatile private var interactiveWake: Pair<ReceiverUsability, Long>? = null
+    private var confirmedWakeRevision: Long? = null // outputLock
     private var serializedUsability: ReceiverUsability? = null
     private var ownerUsabilityRevision = -1L
     // Separate from native timed input cancellation; both use the existing serialized stream writer.
@@ -75,8 +77,11 @@ class ProjectionSession(
             // Selection of latest mode and latest point is atomic after output-lock waits.
             var mode = sourceUsability
             if (point != null && mode != null && point.revision > mode.inputRevision) {
-                mode = mode.copy(inputRevision = point.revision, revision = nextUsabilityRevision())
-                sourceUsability = mode
+                val awake = interactiveWake?.takeIf { it.first === mode }
+                val next = mode.copy(inputRevision = point.revision, revision = nextUsabilityRevision())
+                interactiveWake = awake?.let { next to it.second }
+                sourceUsability = next
+                mode = next
             }
             val selectedMode = mode
             val selectedPoint = point?.let { p ->
@@ -119,7 +124,10 @@ class ProjectionSession(
         presentationActive = active
         if (!active) {
             sourceUsability?.let { fact ->
-                usability(fact.copy(mode = ReceiverUsabilityMode.NONE, revision = nextUsabilityRevision())) }
+                // Presentation can still be unavailable after a real screen-on observation.
+                val awake = interactiveWake?.takeIf { it.first === fact }?.second
+                usability(fact.copy(mode = ReceiverUsabilityMode.NONE, revision = nextUsabilityRevision()), awake)
+            }
 
             cancelPendingInput()
             lastHeadPointer?.let {
@@ -136,6 +144,7 @@ class ProjectionSession(
     internal val observationStartedMonoNs: Long get() = started
     internal fun observationUsability(): ReceiverUsability? = sourceUsability
     internal val usesStreamAttachment get() = attachmentRequest != null
+    internal val responsiveMedia get() = mediaHeartbeat?.established == true
     internal fun presentationAttachmentAttempt(demand: ReceiverDemand): Long? =
         attachmentRequest?.takeIf { it.ownerEpoch == demand.ownerEpoch && it.incarnation == demand.incarnation }?.attempt
     internal fun transportActive(): Boolean = running.get()
@@ -219,20 +228,28 @@ class ProjectionSession(
         stats.put("errorType", error.javaClass.simpleName).put("causeClasses", causes)
     }
 
-    fun usability(fact: ReceiverUsability) {
+    fun usability(fact: ReceiverUsability, awakeRevision: Long? = null) {
         headPointer.sourceChanged {
             val old = sourceUsability
             if (old == null || old.incarnation == fact.incarnation && fact.revision > ownerUsabilityRevision ||
                 fact.incarnation.sequence > old.incarnation.sequence) {
                 ownerUsabilityRevision = fact.revision
-                sourceUsability = fact.copy(revision = nextUsabilityRevision())
+                val next = fact.copy(revision = nextUsabilityRevision())
+                interactiveWake = awakeRevision?.let { next to it }
+                sourceUsability = next
             }
         }
     }
     private fun writeUsabilityLocked(fact: ReceiverUsability?) {
         writePowerLocked()
         if (controlReady && fact != null && fact != serializedUsability) {
-            writeFrameLocked(Frame(Wire.RECEIVER_USABILITY, Wire.STREAM_WAKE_CAPABILITY, fact.bytes()))
+            // The first advertisement and all power frames retain their original format.
+            // Older Phones ignore the optional stamp on subsequent usability observations.
+            val awake = interactiveWake?.takeIf { it.first === fact && serializedUsability != null &&
+                it.second != confirmedWakeRevision && sourcePower.interactive && interactiveState() }
+            val stamp = awake?.let { -it.second } ?: Wire.STREAM_WAKE_CAPABILITY
+            writeFrameLocked(Frame(Wire.RECEIVER_USABILITY, stamp, fact.bytes()))
+            if (awake != null) confirmedWakeRevision = awake.second
             serializedUsability = fact
         }
     }
@@ -241,6 +258,7 @@ class ProjectionSession(
         val retirement = synchronized(inputLock) {
             if (!running.get()) return
             val changed = sourcePower.interactive != interactive
+            if (changed && interactive) mediaHeartbeat?.recheck()
             applyPower(interactive)
             if (changed && !interactive) synchronized(lifecycleLock) {
                 val original = decoder.takeIf { decoderEpoch != null }
@@ -387,13 +405,34 @@ class ProjectionSession(
         }, 250, 250, TimeUnit.MILLISECONDS)
     }
 
+    /** A route change can also strand a connect or welcome on the previous network. */
+    internal fun networkRestored(): Boolean {
+        val heartbeat = mediaHeartbeat ?: return false
+        if (!running.get()) return false
+        if (controlReady) {
+            heartbeat.recheck()
+            return false
+        }
+        // The outstanding connect belongs to the old route. Even a late successful
+        // handshake must close its own socket before sending an attachment request.
+        closeWithState("ROUTE_REPLACED")
+        return true
+    }
+
     internal fun heartbeat(nowNs: Long = System.nanoTime(), elapsedNs: Long = SystemClock.elapsedRealtimeNanos()) {
-        val stamp = System.nanoTime()
-        if (mediaHeartbeat?.beginProbe(stamp, elapsedNs) == false) {
+        val sent = synchronized(outputLock) {
+            writeUsabilityLocked(sourceUsability)
+            val stamp = System.nanoTime()
+            if (mediaHeartbeat?.beginProbe(stamp, elapsedNs) == false) false
+            else {
+                writeFrameLocked(Frame(Wire.PING, stamp))
+                true
+            }
+        }
+        if (!sent) {
             closeWithState("TRANSPORT_STALLED")
             return
         }
-        send(Frame(Wire.PING, stamp))
         val expiry = videoReadiness.expiry(nowNs)
         if (expiry != null) closeWithState("VIDEO_STALLED", expiry) else record()
     }
@@ -500,7 +539,10 @@ class ProjectionSession(
                                 rendered++; delay?.let(renderDelayMs::addLast)
                                 if (renderDelayMs.size > 256) renderDelayMs.removeFirst()
                             }
-                            if (first && running.get()) state("STREAMING", epoch)
+                            if (first && running.get()) {
+                                mediaHeartbeat?.rendered()
+                                state("STREAMING", epoch)
+                            }
                         }
                     }, { name -> synchronized(this) { stats.put("decoder", name) } },
                         { format -> if (decoderEpoch === epoch) synchronized(this) { stats.put("decoderFormat", format) } }, { error ->
@@ -612,15 +654,31 @@ class ProjectionSession(
 private const val HEARTBEAT_INTERVAL_NS = 1_000_000_000L
 // Allow the Phone's bounded startup to finish before judging its control reader unreachable.
 private const val UNANSWERED_HEARTBEATS = 10
+// Give the retained stream two full heartbeat intervals to answer after a disruption.
+private const val RESUME_PROBES = 2
 
 private class MediaHeartbeat {
     private val pending = ArrayDeque<Long>()
     private var lastProbeNs: Long? = null
+    private var checking = false
+    @Volatile var established = false
+        private set
+
+    @Synchronized fun rendered() { established = true }
+
+    @Synchronized fun recheck() {
+        // Keep the Phone's startup allowance until a round trip or decoded frame proves it started.
+        if (!established || checking) return
+        checking = true
+        pending.clear()
+    }
 
     @Synchronized fun beginProbe(stamp: Long, elapsedNs: Long): Boolean {
-        // elapsedRealtime includes suspend. A delayed timer starts with a fresh probe.
-        if (lastProbeNs?.let { elapsedNs - it >= 2 * HEARTBEAT_INTERVAL_NS } == true) pending.clear()
-        if (pending.size >= UNANSWERED_HEARTBEATS) return false
+        // elapsedRealtime includes suspend. Repeated gaps must not keep restarting a check.
+        if (lastProbeNs?.let { elapsedNs - it >= 2 * HEARTBEAT_INTERVAL_NS } == true) {
+            if (established) recheck() else pending.clear()
+        }
+        if (pending.size >= (if (checking) RESUME_PROBES else UNANSWERED_HEARTBEATS)) return false
         lastProbeNs = elapsedNs
         pending.addLast(stamp)
         return true
@@ -628,6 +686,10 @@ private class MediaHeartbeat {
 
     @Synchronized fun reply(stamp: Long) {
         // The Phone may coalesce responses. Any outstanding matching PONG proves the round trip.
-        if (stamp in pending) pending.clear()
+        if (stamp in pending) {
+            established = true
+            checking = false
+            pending.clear()
+        }
     }
 }

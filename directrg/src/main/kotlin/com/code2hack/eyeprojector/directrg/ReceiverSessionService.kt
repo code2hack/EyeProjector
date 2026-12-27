@@ -11,6 +11,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Handler
@@ -18,6 +21,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import com.code2hack.eyeprojector.protocol.ReceiverInput
+import com.code2hack.eyeprojector.protocol.ReceiverDemand
 import com.code2hack.eyeprojector.directrg.localcamera.forwarding.ReceiverCameraPermissionRequest
 import java.io.File
 import java.lang.ref.WeakReference
@@ -28,6 +32,10 @@ class ReceiverSessionService : Service() {
     internal inner class LocalBinder : Binder() {
         val owner get() = this@ReceiverSessionService.owner
         val feature get() = this@ReceiverSessionService.feature
+        val bluetoothWake get() = this@ReceiverSessionService.bluetoothWake
+        fun requestWindowWake(demand: ReceiverDemand, turnScreenOn: (Boolean) -> Unit) =
+            wake.requestWindowWake(demand, turnScreenOn)
+        fun releaseWindowWake(turnScreenOn: (Boolean) -> Unit) = wake.releaseWindowWake(turnScreenOn)
         fun attachCameraPermissionHost(identity: Any, request: (ReceiverCameraPermissionRequest) -> Unit) =
             cameras.attachPermissionHost(identity, request)
         fun detachCameraPermissionHost(identity: Any) = cameras.detachPermissionHost(identity)
@@ -54,6 +62,7 @@ class ReceiverSessionService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private lateinit var feature: ReceiverActivationStore
     private lateinit var wake: ReceiverWake
+    private lateinit var bluetoothWake: ReceiverBluetoothWake
     private lateinit var pairingOwner: ReceiverPairingOwner
     private lateinit var tasks: ReceiverTaskRegistry
     private var mediaActive = false
@@ -61,13 +70,17 @@ class ReceiverSessionService : Service() {
     private var pendingUnpairedStop = false
     private var destroying = false
     private var powerReceiverRegistered = false
+    private var networkRegistered = false
+    private val networkCallback = WifiRouteCallback({ if (!destroying) owner.networkLost() }) { routeChanged ->
+        if (!destroying) owner.networkRestored(routeChanged)
+    }
     private var lastInteractive: Boolean? = null
     private fun interactiveState() = getSystemService(PowerManager::class.java).isInteractive
     private fun reconcilePower() {
         val actual = interactiveState()
         if (actual == lastInteractive) return
         lastInteractive = actual
-        if (!actual) wake.sleepObserved()
+        if (actual) wake.releaseWindowWake() else wake.sleepObserved()
         owner.powerChanged(actual)
     }
     private val powerReceiver = object : BroadcastReceiver() {
@@ -77,7 +90,24 @@ class ReceiverSessionService : Service() {
         }
     }
     @Volatile private var cameraForeground = false
-    private val pairingChanged: () -> Unit = { main.post { updateResources(); updateNotification() } }
+    private val pairingChanged: () -> Unit = { main.post {
+        if (!destroying) {
+            bindPairedPhone()
+            bluetoothWake.pairingChanged()
+        }
+        updateResources()
+        updateNotification()
+    } }
+
+    private fun bindPairedPhone() {
+        val peer = pairingOwner.pairing.store.pairedPeer()
+        if (peer == null) {
+            if (::owner.isInitialized) owner.pairingRemoved()
+            return
+        }
+        if (::owner.isInitialized) owner.bindPeer(peer.identityId)
+        else feature.bindPeer(peer.identityId)
+    }
     private val reconcile = object : Runnable {
         override fun run() {
             reconcilePower()
@@ -97,9 +127,10 @@ class ReceiverSessionService : Service() {
         wifiLock = lock
         feature = ReceiverActivationStore(File(filesDir, "receiver-activation.properties"))
         tasks = ReceiverTaskRegistry(feature.state.tasks.values)
-        adbSetup = RokidAdbSetup(applicationContext) { owner.openWirelessDebugging() }
+        adbSetup = RokidAdbSetup(applicationContext, { owner.openWirelessDebugging() }, { bluetoothWake.refresh() })
         wake = ReceiverWake(this, feature) { adbSetup.pairingPageRequested }
         pairingOwner = ReceiverPairingOwner.get(this)
+        bindPairedPhone()
         pairingOwner.observe(pairingChanged); pairingOwner.start()
         val originalService = WeakReference(this)
         val originalMain = main
@@ -114,10 +145,10 @@ class ReceiverSessionService : Service() {
             { source, input -> originalService.get()?.authenticatedControl(source, input) },
             feature = feature, wake = wake::request, cameraOwner = cameras,
             clientFactory = { state, unavailable ->
-                PairedSessionClient(directory, state, unavailable, { request, opened ->
-                    pairedControl(directory, request, opened, adbSetup)
-                }, { action -> originalMain.post { action() } }, feature)
+                PairedSessionClient(directory, state, unavailable,
+                    deliver = { action -> originalMain.post { action() } }, feature = feature, adb = adbSetup)
             }, interactiveState = ::interactiveState)
+        bluetoothWake = ReceiverBluetoothWake(this, pairingOwner.pairing.store, main, owner)
         @Suppress("UnspecifiedRegisterReceiverFlag")
         registerReceiver(powerReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF); addAction(Intent.ACTION_SCREEN_ON)
@@ -126,6 +157,10 @@ class ReceiverSessionService : Service() {
         reconcilePower()
         startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         updateResources(); owner.start(); main.post(reconcile)
+        // A Phone hotspot can be a local-only network even when another route is the default.
+        val wifi = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+        getSystemService(ConnectivityManager::class.java).registerNetworkCallback(wifi, networkCallback, main)
+        networkRegistered = true
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -247,9 +282,14 @@ class ReceiverSessionService : Service() {
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
     }
     override fun onDestroy() {
+        destroying = true
+        if (::bluetoothWake.isInitialized) bluetoothWake.close()
+        if (networkRegistered) {
+            getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkCallback)
+            networkRegistered = false
+        }
         if (powerReceiverRegistered) { unregisterReceiver(powerReceiver); powerReceiverRegistered = false }
         adbSetup.close()
-        destroying = true
         main.removeCallbacks(reconcile)
         val physical = ::cameras.isInitialized && (cameras.hasResources() ||
             ::owner.isInitialized && owner.hasCameraRetirementDuty())

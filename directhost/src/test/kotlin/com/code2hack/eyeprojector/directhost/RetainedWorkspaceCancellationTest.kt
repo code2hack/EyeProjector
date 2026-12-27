@@ -22,6 +22,8 @@ class RetainedWorkspaceCancellationTest {
             override fun acceptsPresentation(incarnationId: String, incarnationSequence: Long, hasAttempt: Boolean,
                 attachmentAttempt: Long) = false
             override fun wake(directive: ByteArray) = Unit
+            override fun wakeWithResult(directive: ByteArray, incarnationId: String, incarnationSequence: Long,
+                result: IPhoneWakeResult) = result.unavailable()
             override fun edge(routeId: Long, typedEdge: ByteArray, regionId: String, word: Long) = Unit
         }
         val original = PhoneHidOriginal(source, ProjectionContext(owner, "original-media")) { true }

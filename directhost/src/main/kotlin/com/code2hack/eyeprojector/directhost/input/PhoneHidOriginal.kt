@@ -2,6 +2,8 @@ package com.code2hack.eyeprojector.directhost.input
 
 import com.code2hack.eyeprojector.directhost.ProjectionContext
 import com.code2hack.eyeprojector.directhost.IPhoneInputSession
+import com.code2hack.eyeprojector.directhost.IPhoneWakeResult
+import com.code2hack.eyeprojector.protocol.ReceiverIncarnation
 import com.code2hack.eyeprojector.protocol.ActivationDirective
 import com.code2hack.eyeprojector.protocol.StreamWake
 import com.code2hack.eyeprojector.protocol.PhoneHidEdge
@@ -24,6 +26,19 @@ internal class PhoneHidOriginal(private val remote: IPhoneInputSession?, val con
             // STATUS remains the durable recovery path if this original Binder disappeared.
             runCatching { remote?.wake(StreamWake.encode(directive)) }
         }
+    }
+
+    fun wake(directive: ActivationDirective, incarnation: ReceiverIncarnation, result: (Boolean) -> Unit): Boolean {
+        val source = remote ?: return false
+        if (!current() || !context.available || context.ownerEpoch != directive.ownerEpoch) return false
+        val callback = object : IPhoneWakeResult.Stub() {
+            override fun unavailable() = result(false)
+            override fun interactive() = result(current())
+        }
+        return runCatching {
+            source.wakeWithResult(StreamWake.encode(directive), incarnation.id, incarnation.sequence, callback)
+            true
+        }.getOrDefault(false)
     }
     fun route(down: PhoneHidEdge, region: String, word: Long, binding: Long, routeId: Long): PhoneHidRoute? {
         val source = remote ?: return null

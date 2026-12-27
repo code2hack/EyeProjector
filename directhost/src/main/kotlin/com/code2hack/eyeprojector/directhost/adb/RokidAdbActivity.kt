@@ -184,10 +184,9 @@ class RokidAdbActivity : Activity() {
             val target = RokidAdbClient.Target(endpoint.address, endpoint.report.connectPort)
             if (tried != target) {
                 tried = target
-                perform("Connecting to ${target.serial}…", { it.connect(target, id) }) { authorized ->
-                    if (authorized) {
-                        connected = target
-                        message = ""
+                perform("Connecting to ${target.serial}…", { it.connect(target, id) }) { result ->
+                    if (result != null) {
+                        connected(target, result)
                     } else {
                         enterPairing("The Rokid needs to authorize this Phone’s ADB key.")
                     }
@@ -232,9 +231,14 @@ class RokidAdbActivity : Activity() {
         val id = request ?: return
         val original = connected ?: return
         perform("Opening port 5555 and reconnecting…", { it.openTcp(original, id) }) {
-            connected = it
-            message = "Connected on port 5555."
+            connected(original.copy(port = 5555), it)
         }
+    }
+
+    private fun connected(target: RokidAdbClient.Target, result: AdbWakeResult) {
+        connected = target
+        message = result.message
+        if (result.granted) sessions.bluetoothWake.prepareAfterAdbSetup()
     }
 
     private fun checkHelper() {

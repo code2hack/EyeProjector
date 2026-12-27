@@ -44,6 +44,7 @@ import com.code2hack.eyeprojector.protocol.Navigation
 import com.code2hack.eyeprojector.protocol.Scroll
 import com.code2hack.eyeprojector.protocol.Tap
 import com.code2hack.eyeprojector.protocol.PairingPanel
+import com.code2hack.eyeprojector.protocol.BluetoothWakeButton
 import com.code2hack.eyeprojector.protocol.PeerRole
 import com.code2hack.eyeprojector.protocol.ActivationGoal
 import com.code2hack.eyeprojector.protocol.ReceiverDemand
@@ -79,6 +80,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var connectionView: FrameLayout
     private lateinit var connectionScroll: ScrollView
     private lateinit var pairingPanel: PairingPanel
+    private lateinit var bluetoothWake: BluetoothWakeButton
     private lateinit var connectButton: Button
     private val presentation = SessionPresentation()
     private var owner: ReceiverSessionOwner? = null
@@ -91,7 +93,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var launchScope: ReceiverLaunchScope
     private var visibleActivation: String? = null
     private var bindingValid = true
-    private val registeredActivations = mutableSetOf<String>()
+    private var registeredActivation: String? = null
     private var connectRequested = false
     private var disconnectBeforeBinding = false
     private var connectBeforeBinding = false
@@ -108,6 +110,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
                 return
             }
             if (!bindingValid) return
+            bluetoothWake.bind(local.bluetoothWake.radio)
             val requestedWake = intent.getStringExtra(ReceiverWake.ACTIVATION)
             if (requestedWake != null && !validWake(local, intent)) {
                 bindingValid = false; finish(); return
@@ -127,6 +130,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
             if (!canceledBeforeBinding && requestedWake != null) ReceiverWake.readIntent(intent)?.let(::applyReceiverDemand)
         }
         override fun onServiceDisconnected(name: ComponentName) {
+            bluetoothWake.bind(null)
             serviceBinder?.detachCameraPermissionHost(cameraPermissionHost)
             owner = null; serviceBinder = null
             showSnapshot(ReceiverSessionOwner.Snapshot(null, null, null, false, "DISCONNECTED", null))
@@ -180,6 +184,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (bluetoothWake.permissionResult(requestCode)) return
         val captured = cameraPermissionRequests.remove(requestCode) ?: return
         val index = permissions.indexOf(Manifest.permission.CAMERA)
         val granted = index >= 0 && index < grantResults.size && grantResults[index] == PackageManager.PERMISSION_GRANTED
@@ -194,6 +199,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         val source = owner ?: return
         if (!bindingValid || pendingExit != null || source.currentDemand() != demand || appliedDemand == demand) return
         appliedDemand = demand // Before any callback-producing UI work; repeated intents cannot reset the redraw.
+        serviceBinder?.requestWindowWake(demand, ::setTurnScreenOn)
         if (demand.goal == ActivationGoal.PROJECTED && presentation.panelVisible) {
             // Fence hidden projected output before cancellation/layout can publish another UI fact.
             source.presentation(sessionView, false, false)
@@ -224,6 +230,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
     }
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("activationScope", launchScope.id); outState.putString("activationTrigger", launchScope.trigger)
+        outState.putBoolean("activationIssued", launchScope.issued)
         outState.putInt("activationTask", launchScope.taskId); outState.putString("visibleActivation", visibleActivation)
         outState.putBoolean("panelVisible", presentation.panelVisible); outState.putBoolean("hadLive", presentation.live)
         appliedDemand?.let { d ->
@@ -267,11 +274,11 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setTurnScreenOn(true)
         val restored = savedInstanceState?.getString("activationScope")
         launchScope = ReceiverLaunchScope(restored ?: UUID.randomUUID().toString(),
             savedInstanceState?.getString("activationTrigger") ?: if (intent.hasExtra(ReceiverWake.ACTIVATION)) "" else UUID.randomUUID().toString(),
             if (restored != null) savedInstanceState.getInt("activationTask") else taskId)
+        if (restored != null && savedInstanceState.getBoolean("activationIssued", true)) launchScope.markIssued()
         visibleActivation = savedInstanceState?.getString("visibleActivation")
         if (savedInstanceState != null) {
             presentation.restoreSelection(savedInstanceState.getBoolean("panelVisible", true), savedInstanceState.getBoolean("hadLive", false))
@@ -305,14 +312,18 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
             } }
         }
         localButtons.add(connectButton)
+        bluetoothWake = BluetoothWakeButton(this, phone = false).apply { visibility = View.GONE }
+        localButtons.add(bluetoothWake)
         pairingPanel = PairingPanel(this, PeerRole.GLASSES, { paired ->
             connectButton.visibility = if (paired) View.VISIBLE else View.GONE
+            bluetoothWake.visibility = if (paired) View.VISIBLE else View.GONE
         }, { complete ->
             if (!cancelInput()) return@PairingPanel
             val source = owner
             if (source == null) pendingForget = complete else source.disconnect(complete = complete, scope = launchScope, activationId = visibleActivation)
         }, ReceiverPairingOwner.get(this).pairing, { action -> localControl(ReceiverControlSource.LOCAL_UI, action) })
         pairingPanel.addView(connectButton, 2)
+        pairingPanel.addView(bluetoothWake, 3)
         localButtons.add(pairingPanel.forgetButton)
         val settingsPanel = LocalInputSettingsPanel(this, settings, changed = {
             pointer.sensitivity(settings.pointerXGain, settings.pointerYGain)
@@ -1138,8 +1149,11 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
     private fun showSnapshot(snapshot: ReceiverSessionOwner.Snapshot) {
         if (usable() && snapshot.activationId != null) {
             visibleActivation = snapshot.activationId
-            if (registeredActivations.add(snapshot.activationId)) registerTask(
-                ReceiverLaunchScope(UUID.randomUUID().toString(), "", taskId), snapshot.activationId)
+            serviceBinder?.feature?.delivered(launchScope, snapshot.activationId)
+            if (registeredActivation != snapshot.activationId) {
+                registerTask(ReceiverLaunchScope(UUID.randomUUID().toString(), "", taskId), snapshot.activationId)
+                registeredActivation = snapshot.activationId
+            }
         }
         val oldSession = session
         val oldGeometry = currentGeometry
@@ -1185,6 +1199,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
     }
     override fun onResume() {
         super.onResume(); resumed = true; pointer.start(); longTouch.start(); padContact.start()
+        serviceBinder?.bluetoothWake?.refresh()
         if (hasWindowFocus()) { if (owner != null) functionInput.start(); nativeSwipeInput.start() }
         attachCameraPermissionHost()
         attachPresentation()
@@ -1198,6 +1213,7 @@ class ReceiverActivity : Activity(), SurfaceHolder.Callback {
         }
     }
     override fun onPause() {
+        serviceBinder?.releaseWindowWake(::setTurnScreenOn)
         resumed = false; cancelInputOperation(cancelFunction = false, reason = "pause")
         serviceBinder?.detachCameraPermissionHost(cameraPermissionHost)
         nativeSwipeInput.stop(); longTouch.stop(); padContact.stop(); pointer.stop()

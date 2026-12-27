@@ -1,147 +1,149 @@
 package com.code2hack.eyeprojector.directhost.activation
 
-import com.code2hack.eyeprojector.protocol.ReceiverIncarnation
+import com.code2hack.eyeprojector.directhost.*
 import com.code2hack.eyeprojector.protocol.ActivationGoal
+import com.code2hack.eyeprojector.protocol.ReceiverIncarnation
+import com.code2hack.eyeprojector.protocol.ReceiverGeneration
 import java.io.File
-import java.io.FileOutputStream
-import java.io.IOException
-import java.nio.channels.FileChannel
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.util.Properties
 
 internal data class TriggerBinding(val activation: String?, val admission: String, val canceled: Boolean = false)
-internal data class FeatureAttempt(val activation: String, val baseline: String)
 internal data class DesiredActivation(val id: String, val desired: Boolean = true, val wakeRevision: Long = 1,
     val attempt: String? = null, val ownerEpoch: String = "",
-    val goal: ActivationGoal = ActivationGoal.USABLE, val demandId: String? = null)
+    val goal: ActivationGoal = ActivationGoal.USABLE, val demandId: String? = null,
+    val baseline: String? = null, val revisionBase: Long = wakeRevision,
+    val initialGoal: ActivationGoal = goal)
+
 internal data class ActivationJournal(
     val current: DesiredActivation? = null,
     val triggers: Map<String, TriggerBinding> = emptyMap(),
-    val attempts: Map<String, FeatureAttempt> = emptyMap(),
-    val canceled: Set<String> = emptySet(),
     val incarnation: ReceiverIncarnation? = null,
+    val triggerGeneration: Long = 0,
+    val stoppingOwner: String? = null,
+    val peerId: String? = null,
+    val orderedReceiver: Boolean = false,
+    val migratedKeys: Set<String> = emptySet(),
+    val retiredLegacy: Set<String> = emptySet(),
     val aliases: Map<String, String> = emptyMap(),
     val consumedControls: Set<RemoteControlKey> = emptySet(),
-)
+) {
+    val canceled get() = current?.takeUnless { it.desired }?.let { setOf(it.id) }.orEmpty()
 
-/** Feature intent precedes core ledger admission. No credentials, Ready target or projection token is stored. */
-internal class ActivationStore(private val file: File) {
-    // The feature writer publishes immutable snapshots. Keep the last snapshot by reference,
-    // not another copy of its history or a cached serialization.
-    private data class Committed(val journal: ActivationJournal, val wakeOffset: Long)
-    private var committed: Committed? = null
+    // A notification's launch target, local aliases and ordinary wake revisions belong to this
+    // process. The durable range is reserved before a directive from that range can be sent.
+    fun durable() = copy(aliases = emptyMap(), current = current?.let {
+        it.copy(wakeRevision = it.revisionBase, goal = it.initialGoal, demandId = null)
+    })
+}
+
+/** Only current intent, the receiver generation and unfinished cancellation survive process loss. */
+internal class ActivationStore(file: File) {
+    private val store = CurrentStateFile(file, "attempts")
+    private var committed: ActivationJournal? = null
 
     fun read(): ActivationJournal {
         committed = null
-        if (!file.exists()) return ActivationJournal()
-        val p = Properties().apply { file.inputStream().use(::load) }
-        val current = p.getProperty("current")?.let { DesiredActivation(it, p.getProperty("desired").toBoolean(),
-            p.getProperty("wake").toLong(), p.getProperty("attempt"), p.getProperty("owner", ""),
-            ActivationGoal.valueOf(p.getProperty("goal", ActivationGoal.USABLE.name)), p.getProperty("demand")) }
-        val triggers = (0 until p.getProperty("triggers", "0").toInt()).associate { i ->
-            p.getProperty("t.$i.id") to TriggerBinding(p.getProperty("t.$i.h"), p.getProperty("t.$i.a", ""), p.getProperty("t.$i.cancel").toBoolean()) }
-        val attempts = (0 until p.getProperty("attempts", "0").toInt()).associate { i ->
-            p.getProperty("a.$i.id") to FeatureAttempt(p.getProperty("a.$i.h"), p.getProperty("a.$i.base")) }
-        val canceled = (0 until p.getProperty("canceled", "0").toInt()).map { p.getProperty("c.$it") }.toSet()
-        val incarnation = p.getProperty("receiver")?.let { ReceiverIncarnation(it, p.getProperty("receiverSequence").toLong()) }
-        val aliases = (0 until p.getProperty("aliases", "0").toInt()).associate { i -> p.getProperty("alias.$i.id") to p.getProperty("alias.$i.h") }
-        val consumed = (0 until p.getProperty("consumedControls", "0").toInt()).map { i ->
-            RemoteControlKey(RemoteControlKind.valueOf(p.getProperty("consumed.$i.kind")),
-                p.getProperty("consumed.$i.id"), p.getProperty("consumed.$i.admission", ""))
-        }.toSet()
-        val journal = ActivationJournal(current, triggers, attempts, canceled, incarnation, aliases, consumed)
-        current?.let { locateWake(it.wakeRevision) }?.let { committed = Committed(journal, it) }
-        return journal
-    }
-
-    // Older Properties.store files place wake anywhere. Locate its ASCII value once on
-    // reopen, keeping only the byte offset. New files put it on the first line.
-    private fun locateWake(revision: Long): Long? {
-        val digits = revision.toString()
-        val line = "wake=$digits".toByteArray()
-        file.inputStream().buffered().use { input ->
-            var position = 0L
-            var matched = 0
-            while (true) {
-                val next = input.read()
-                if (next == -1 || next == '\n'.code || next == '\r'.code) {
-                    if (matched == line.size) return position - digits.length
-                    if (next == -1) return null
-                    matched = 0
-                } else if (matched >= 0) {
-                    matched = if (matched < line.size && next == line[matched].toInt()) matched + 1 else -1
-                }
-                position++
+        val source = store.read() ?: return ActivationJournal().also { committed = it }
+        val head = source.head
+        val current = head.getProperty("current")?.let {
+            DesiredActivation(it, head.required("desired").toBooleanStrict(), head.required("wake").toLong(),
+                head.getProperty("attempt"), head.getProperty("owner", ""),
+                ActivationGoal.valueOf(head.getProperty("goal", ActivationGoal.USABLE.name)), head.getProperty("demand"),
+                head.getProperty("baseline"))
+        }
+        val incarnation = head.getProperty("receiver")?.let {
+            ReceiverIncarnation(it, head.required("receiverSequence").toLong())
+        }
+        val base = source.base
+        val triggers = mutableMapOf<String, TriggerBinding>()
+        val attempts = mutableMapOf<String, Pair<String, String>>()
+        val canceled = mutableSetOf<String>()
+        val consumed = mutableSetOf<RemoteControlKey>()
+        repeat(base.count("triggers")) { i ->
+            triggers[base.required("t.$i.id")] = TriggerBinding(base.getProperty("t.$i.h"),
+                base.getProperty("t.$i.a", ""), base.flag("t.$i.cancel"))
+        }
+        repeat(base.count("attempts")) { i ->
+            attempts[base.required("a.$i.id")] = base.required("a.$i.h") to base.required("a.$i.base")
+        }
+        repeat(base.count("canceled")) { i -> canceled.add(base.required("c.$i")) }
+        repeat(base.count("consumedControls")) { i ->
+            consumed.add(RemoteControlKey(RemoteControlKind.valueOf(base.required("consumed.$i.kind")),
+                base.required("consumed.$i.id"), base.getProperty("consumed.$i.admission", "")))
+        }
+        source.replay {
+            readChanges(triggers) { TriggerBinding(readNullable(), readUTF(), readBoolean()) }
+            readChanges(attempts) { readUTF() to readUTF() }
+            // Local aliases have no callers after process loss.
+            repeat(readInt().also { require(it >= 0) }) {
+                readUTF()
+                if (readBoolean()) readUTF()
+            }
+            repeat(readInt().also { require(it >= 0) }) {
+                val id = readUTF()
+                if (readBoolean()) canceled.add(id) else canceled.remove(id)
+            }
+            repeat(readInt().also { require(it >= 0) }) {
+                val key = RemoteControlKey(RemoteControlKind.valueOf(readUTF()), readUTF(), readUTF())
+                if (readBoolean()) consumed.add(key) else consumed.remove(key)
             }
         }
-    }
-
-    private fun ActivationJournal.isWakeOnly(previous: ActivationJournal): Boolean {
-        val before = previous.current ?: return false
-        val after = current ?: return false
-        return before.desired && before.ownerEpoch.isNotEmpty() && before.attempt != null &&
-            after.wakeRevision != before.wakeRevision && after == before.copy(wakeRevision = after.wakeRevision) &&
-            attempts === previous.attempts && triggers === previous.triggers && canceled === previous.canceled &&
-            aliases === previous.aliases && incarnation == previous.incarnation && consumedControls === previous.consumedControls
+        val active = current?.copy(desired = current.desired && current.id !in canceled,
+            baseline = current.baseline ?: attempts[current.attempt]?.second)
+        val pending = head.getProperty("stoppingOwner") ?: active?.takeUnless { it.desired }?.attempt
+        val relevant = triggers.filterValues { it.activation != null && it.activation == active?.id }
+        val generation = head.getProperty("triggerGeneration", "0").toLong()
+        val migratedKeys = if (source.legacy) triggers.keys - relevant.keys else store.readKeys(head)
+        val value = ActivationJournal(active, if (source.legacy) relevant else triggers, incarnation, generation,
+            pending, head.getProperty("peerId"), head.flag("orderedReceiver") || generation > 0, migratedKeys,
+            retiredLegacy = (0 until head.count("retiredLegacy")).mapTo(mutableSetOf()) { head.required("legacy.$it") },
+            consumedControls = consumed.filterTo(mutableSetOf()) {
+                it.id == active?.id || it.id == active?.attempt || it.id in relevant
+            }).durable()
+        store.finishRead(source) { write(value) }
+        return value.also { committed = it }
     }
 
     fun write(value: ActivationJournal) {
-        val previous = committed?.takeIf { value.isWakeOnly(it.journal) }
-        file.parentFile?.mkdirs()
-        val temporary = Files.createTempFile(file.parentFile.toPath(), "activation-", ".tmp")
-        try {
-            FileOutputStream(temporary.toFile()).use { output ->
-                if (previous != null) {
-                    replaceWake(output, previous.wakeOffset, previous.journal.current!!.wakeRevision, value.current!!.wakeRevision)
-                } else {
-                    value.current?.let { output.write("wake=${it.wakeRevision}\n".toByteArray()) }
-                    properties(value).store(output, null)
-                }
-                output.fd.sync()
+        val durable = value.durable()
+        if (durable == committed) return
+        val head = Properties().apply {
+            durable.current?.let {
+                setProperty("current", it.id)
+                setProperty("desired", it.desired.toString())
+                setProperty("wake", it.revisionBase.toString())
+                setProperty("goal", it.initialGoal.name)
+                setProperty("owner", it.ownerEpoch)
+                it.attempt?.let { id -> setProperty("attempt", id) }
+                it.baseline?.let { id -> setProperty("baseline", id) }
             }
-            Files.move(temporary, file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            committed = value.current?.let { Committed(value, previous?.wakeOffset ?: "wake=".length.toLong()) }
-        } finally { Files.deleteIfExists(temporary) }
-    }
-
-    private fun replaceWake(output: FileOutputStream, offset: Long, before: Long, after: Long) {
-        file.inputStream().use { input ->
-            val source = input.channel
-            val suffix = offset + before.toString().length
-            source.copyRange(0, offset, output.channel)
-            output.write(after.toString().toByteArray())
-            source.copyRange(suffix, source.size() - suffix, output.channel)
+            durable.incarnation?.let {
+                setProperty("receiver", it.id)
+                setProperty("receiverSequence", it.sequence.toString())
+            }
+            durable.stoppingOwner?.let { setProperty("stoppingOwner", it) }
+            durable.peerId?.let { setProperty("peerId", it) }
+            setProperty("orderedReceiver", durable.orderedReceiver.toString())
+            setProperty("triggerGeneration", durable.triggerGeneration.toString())
+            setProperty("retiredLegacy", durable.retiredLegacy.size.toString())
+            durable.retiredLegacy.forEachIndexed { index, id -> setProperty("legacy.$index", id) }
+            setProperty("attempts", "0")
+            setProperty("triggers", durable.triggers.size.toString())
+            durable.triggers.entries.forEachIndexed { index, (id, binding) ->
+                setProperty("t.$index.id", id)
+                binding.activation?.let { setProperty("t.$index.h", it) }
+                setProperty("t.$index.a", binding.admission)
+                setProperty("t.$index.cancel", binding.canceled.toString())
+            }
+            setProperty("consumedControls", durable.consumedControls.size.toString())
+            durable.consumedControls.forEachIndexed { index, key ->
+                setProperty("consumed.$index.kind", key.kind.name)
+                setProperty("consumed.$index.id", key.id)
+                setProperty("consumed.$index.admission", key.admission)
+            }
         }
-    }
-
-    private fun FileChannel.copyRange(start: Long, count: Long, target: FileChannel) {
-        var copied = 0L
-        while (copied < count) {
-            val written = transferTo(start + copied, count - copied, target)
-            if (written == 0L) throw IOException("Incomplete activation journal copy")
-            copied += written
-        }
-    }
-
-    private fun properties(value: ActivationJournal): Properties {
-        val p = Properties()
-        value.current?.let { c -> p.setProperty("current", c.id); p.setProperty("desired", c.desired.toString())
-            c.attempt?.let { p.setProperty("attempt", it) }; p.setProperty("owner", c.ownerEpoch); p.setProperty("goal", c.goal.name); c.demandId?.let { p.setProperty("demand", it) } }
-        p.setProperty("triggers", value.triggers.size.toString())
-        value.triggers.entries.forEachIndexed { i, (id,t) -> p.setProperty("t.$i.id",id); t.activation?.let { p.setProperty("t.$i.h",it) }
-            p.setProperty("t.$i.a",t.admission); p.setProperty("t.$i.cancel",t.canceled.toString()) }
-        p.setProperty("attempts", value.attempts.size.toString())
-        value.attempts.entries.forEachIndexed { i,(id,a) -> p.setProperty("a.$i.id",id); p.setProperty("a.$i.h",a.activation); p.setProperty("a.$i.base",a.baseline) }
-        p.setProperty("canceled",value.canceled.size.toString()); value.canceled.forEachIndexed { i,id -> p.setProperty("c.$i",id) }
-        p.setProperty("aliases",value.aliases.size.toString())
-        value.aliases.entries.forEachIndexed { i,(id,h) -> p.setProperty("alias.$i.id",id); p.setProperty("alias.$i.h",h) }
-        value.incarnation?.let { p.setProperty("receiver",it.id); p.setProperty("receiverSequence",it.sequence.toString()) }
-        p.setProperty("consumedControls", value.consumedControls.size.toString())
-        value.consumedControls.forEachIndexed { i, key ->
-            p.setProperty("consumed.$i.kind", key.kind.name); p.setProperty("consumed.$i.id", key.id)
-            p.setProperty("consumed.$i.admission", key.admission)
-        }
-        return p
+        committed = null
+        store.write(head, durable.migratedKeys)
+        committed = durable
     }
 }

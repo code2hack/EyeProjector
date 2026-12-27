@@ -1,9 +1,11 @@
 package com.code2hack.eyeprojector.directrg
 
+import android.Manifest
 import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Handler
@@ -17,14 +19,29 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
+/** The optional wake check belongs to the same live request as the identity reply. */
+internal class AdbWakeRequest(val id: UUID, private val refresh: () -> Unit) {
+    fun reply(wakeRequest: String?, permitted: () -> Boolean): String {
+        if (wakeRequest != id.toString()) return id.toString()
+        if (!permitted()) return "$id:missing"
+        refresh()
+        return "$id:granted"
+    }
+}
+
 /** An authorized ADB shell can identify the receiver from its current paired setup request. */
 class AdbSetupIdentityReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == ACTION) activeRequest?.let { setResult(Activity.RESULT_OK, it.toString(), null) }
+        if (intent.action != ACTION) return
+        val request = activeRequest ?: return
+        val reply = request.reply(intent.getStringExtra("wakeRequest")) {
+            context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        }
+        setResult(Activity.RESULT_OK, reply, null)
     }
     companion object {
         const val ACTION = "com.code2hack.eyeprojector.directrg.ADB_SETUP_IDENTITY"
-        @Volatile internal var activeRequest: UUID? = null
+        @Volatile internal var activeRequest: AdbWakeRequest? = null
     }
 }
 
@@ -40,8 +57,11 @@ internal fun requestWirelessDebugging(enabled: Boolean?, enable: () -> Boolean):
 }
 
 /** The authenticated control request is handled by the Receiver service even while it projects. */
-internal class RokidAdbSetup(private val context: Context, private val openWirelessDebugging: () -> Boolean) :
-    AdbSetup.Receiver, Closeable {
+internal class RokidAdbSetup(
+    private val context: Context,
+    private val openWirelessDebugging: () -> Boolean,
+    private val refreshBluetoothWake: () -> Unit,
+) : AdbSetup.Receiver, Closeable {
     private val main = Handler(Looper.getMainLooper())
     private val nsd = context.getSystemService(NsdManager::class.java)
     private var closed = false
@@ -86,7 +106,7 @@ internal class RokidAdbSetup(private val context: Context, private val openWirel
                 if (request != null) {
                     owner = peer
                     current = request.id
-                    AdbSetupIdentityReceiver.activeRequest = request.id
+                    AdbSetupIdentityReceiver.activeRequest = AdbWakeRequest(request.id, refreshBluetoothWake)
                     wireless = requestWirelessDebugging(wirelessEnabled()) {
                         Settings.Global.putInt(context.contentResolver, "adb_wifi_enabled", 1)
                     }
@@ -252,7 +272,7 @@ internal class RokidAdbSetup(private val context: Context, private val openWirel
 
     private fun clearRequest() {
         main.removeCallbacks(expire)
-        if (AdbSetupIdentityReceiver.activeRequest == current) AdbSetupIdentityReceiver.activeRequest = null
+        if (AdbSetupIdentityReceiver.activeRequest?.id == current) AdbSetupIdentityReceiver.activeRequest = null
         current = null
         owner = null
         snapshot = null

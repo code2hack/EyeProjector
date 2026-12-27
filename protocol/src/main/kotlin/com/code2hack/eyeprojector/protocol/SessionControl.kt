@@ -1,5 +1,6 @@
 package com.code2hack.eyeprojector.protocol
 
+import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -13,6 +14,8 @@ object SessionControl {
     private const val VERSION = 3 // Typed attempt receipts; independent of media Wire7.
     private const val ATTACHMENT = "eyeprojector-stream-attachment/2"
     private const val ATTACHMENT_ADB = "eyeprojector-stream-attachment-adb/2" // Same ADB extension as setup /3.
+    private const val PERSISTENT = "eyeprojector-stream-attachment/3"
+    private const val PERSISTENT_ADB = "eyeprojector-stream-attachment-adb/3"
     enum class Operation { STATUS, START, STOP, CONNECTING, RENDERED, FAILED }
     // startEpoch is the admission identity, allocated before STATUS; empty retains legacy owner operations.
     data class Request(val operation: Operation, val epoch: String = "", val startEpoch: String = "",
@@ -29,88 +32,199 @@ object SessionControl {
         exchange(directory, peer, request, null, opened)
 
     fun exchange(directory: File, peer: RememberedPeer, request: Request, adb: AdbSetup.Receiver?,
-                 opened: (Socket) -> Unit): SessionState {
-        Socket().use { raw ->
+                 opened: (Socket) -> Unit): SessionState =
+        connect(directory, peer, adb, false, opened).use { it.exchange(request) }
+
+    /** One serial caller owns the connection. A failed exchange is never replayed. */
+    class Client(private val directory: File, private val adb: AdbSetup.Receiver? = null) : Closeable {
+        @Volatile private var retained: Connection? = null
+
+        fun exchange(peer: RememberedPeer, request: Request, opened: (Socket) -> Unit): SessionState {
+            val current = retained
+            if (current != null && !current.matches(peer)) close()
+            val connection = retained ?: connect(directory, peer, adb, true, opened)
+            try {
+                if (connection === retained) opened(connection.raw)
+                if (connection.persistent) retained = connection
+                return connection.exchange(request)
+            } catch (failure: Throwable) {
+                closeConnection(connection)
+                throw failure
+            } finally {
+                if (!connection.persistent) closeConnection(connection)
+            }
+        }
+
+        private fun closeConnection(connection: Connection) {
+            if (retained === connection) retained = null
+            runCatching { connection.close() }
+        }
+
+        override fun close() {
+            retained?.let(::closeConnection)
+        }
+    }
+
+    private fun connect(directory: File, peer: RememberedPeer, adb: AdbSetup.Receiver?, reuse: Boolean,
+                        opened: (Socket) -> Unit): Connection {
+        val store = PeerStore(directory)
+        val revision = store.pairingRevision()
+        val raw = Socket()
+        try {
             opened(raw)
             raw.connect(InetSocketAddress(peer.endpoint.host, peer.endpoint.pairingPort), 3000)
             val socket = Tls.context(directory).socketFactory.createSocket(raw, peer.tlsName, peer.endpoint.pairingPort, true) as SSLSocket
-            socket.use {
-                configure(it, adb != null)
-                it.sslParameters = it.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
-                it.startHandshake()
-                Tls.requireTrustedPeer(it, directory)
-                val protocol = socket.applicationProtocol
-                val attachment = supportsAttachment(protocol)
-                val pairing = protocol == ATTACHMENT_ADB || protocol == AdbSetup.ALPN
-                val directAdb = pairing || protocol == AdbSetup.SWITCH_ALPN
-                val input = DataInputStream(it.inputStream)
-                val output = DataOutputStream(it.outputStream)
-                writeRequest(output, request, attachment)
-                if (directAdb) {
-                    AdbSetup.writeReport(output, checkNotNull(adb).report(peer.identityId, socket.localAddress), pairing)
-                } else if (protocol == AdbSetup.SETTINGS_ALPN) {
-                    AdbSetup.writeReport(output, null)
-                }
-                val state = readState(input)
-                if (directAdb) {
-                    checkNotNull(adb).requested(peer.identityId, AdbSetup.readRequest(input, pairing))
-                } else if (protocol == AdbSetup.SETTINGS_ALPN) {
-                    AdbSetup.discardSettingsRequest(input)
-                }
-                return state.copy(supportsStreamAttachment = attachment)
+            try {
+                configure(socket, adb != null, reuse)
+                socket.sslParameters = socket.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
+                socket.startHandshake()
+                Tls.requireTrustedPeer(socket, directory)
+                return Connection(raw, socket, peer, adb, store, revision)
+            } catch (failure: Throwable) {
+                socket.close()
+                throw failure
             }
+        } catch (failure: Throwable) {
+            raw.close()
+            throw failure
         }
+    }
+
+    private class Connection(val raw: Socket, private val socket: SSLSocket, private val peer: RememberedPeer,
+                             private val adb: AdbSetup.Receiver?, private val store: PeerStore,
+                             private val revision: Long) : Closeable {
+        private val profile = Profile(socket.applicationProtocol)
+        val persistent get() = profile.persistent
+        private val input = DataInputStream(socket.inputStream)
+        private val output = DataOutputStream(socket.outputStream)
+
+        fun matches(current: RememberedPeer) = peer == current && !raw.isClosed && revision == store.pairingRevision()
+
+        private fun checkPairing() {
+            check(!raw.isClosed && store.pairingRevision() == revision && store.pairedPeer() == peer)
+            (socket.session.peerCertificates.first() as java.security.cert.X509Certificate).checkValidity()
+        }
+
+        fun exchange(request: Request): SessionState {
+            if (persistent) checkPairing()
+            writeRequest(output, request, profile.attachment)
+            if (profile.directAdb) {
+                AdbSetup.writeReport(output, checkNotNull(adb).report(peer.identityId, socket.localAddress), profile.pairing)
+            } else if (profile.settings) {
+                AdbSetup.writeReport(output, null)
+            }
+            val state = readState(input)
+            val setup = if (profile.directAdb) AdbSetup.readRequest(input, profile.pairing) else null
+            if (profile.settings) AdbSetup.discardSettingsRequest(input)
+            if (persistent) checkPairing()
+            if (profile.directAdb) checkNotNull(adb).requested(peer.identityId, setup)
+            return state.copy(supportsStreamAttachment = profile.attachment)
+        }
+
+        override fun close() = socket.close()
     }
 
     fun serve(directory: File, raw: Socket, handle: (Request) -> SessionState) = serve(directory, raw, null, handle)
 
     /** Peers without a matching profile continue using the original control framing. */
-    fun serve(directory: File, raw: Socket, adb: AdbSetup.Phone?, handle: (Request) -> SessionState) {
+    fun serve(directory: File, raw: Socket, adb: AdbSetup.Phone?, handle: (Request) -> SessionState) =
+        accept(directory, raw, adb).use { it.serve(handle) }
+
+    internal fun accept(directory: File, raw: Socket, adb: AdbSetup.Phone?): Accepted {
+        val store = PeerStore(directory)
+        val revision = store.pairingRevision()
+        val peer = store.pairedPeer()
         val socket = Tls.context(directory).socketFactory.createSocket(raw, raw.inetAddress.hostAddress, raw.port, true) as SSLSocket
-        socket.use {
-            it.useClientMode = false
-            it.needClientAuth = true
-            configure(it, adb != null)
-            it.startHandshake()
-            Tls.requireTrustedPeer(it, directory)
-            val protocol = socket.applicationProtocol
-            val input = DataInputStream(it.inputStream)
-            val output = DataOutputStream(it.outputStream)
-            val attachment = supportsAttachment(protocol)
-            val decoded = readRequest(input, attachment)
-            val request = if (attachment && decoded.presentation != null && decoded.presentation.attachmentAttempt == null)
-                decoded.copy(presentation = null) else decoded
-            if (protocol == AdbSetup.SETTINGS_ALPN) AdbSetup.discardSettingsReport(input)
-            val pairing = protocol == ATTACHMENT_ADB || protocol == AdbSetup.ALPN
-            val directAdb = pairing || protocol == AdbSetup.SWITCH_ALPN
-            val report = if (directAdb) AdbSetup.readReport(input, pairing) else null
-            val state = handle(request)
-            writeState(output, state)
-            if (directAdb) {
-                val certificate = socket.session.peerCertificates.first() as java.security.cert.X509Certificate
-                AdbSetup.writeRequest(output, checkNotNull(adb).exchange(PeerStore.fingerprint(certificate), raw.inetAddress, report), pairing)
-            } else if (protocol == AdbSetup.SETTINGS_ALPN) {
-                AdbSetup.writeRequest(output, null)
-            }
+        try {
+            socket.useClientMode = false
+            socket.needClientAuth = true
+            configure(socket, adb != null, true)
+            socket.startHandshake()
+            Tls.requireTrustedPeer(socket, directory)
+            return Accepted(raw, socket, adb, store, revision, peer).also { it.checkPairing() }
+        } catch (failure: Throwable) {
+            socket.close()
+            throw failure
         }
     }
 
-    private fun supportsAttachment(protocol: String?) = protocol == ATTACHMENT || protocol == ATTACHMENT_ADB
+    internal class Accepted(private val raw: Socket, private val socket: SSLSocket, private val adb: AdbSetup.Phone?,
+                            private val store: PeerStore, private val revision: Long, private val peer: RememberedPeer?) : Closeable {
+        private val profile = Profile(socket.applicationProtocol)
+        private val input = DataInputStream(java.io.BufferedInputStream(socket.inputStream))
+        private val output = DataOutputStream(socket.outputStream)
+        private val certificate = socket.session.peerCertificates.first() as java.security.cert.X509Certificate
+        private val identity = PeerStore.fingerprint(certificate)
 
-    private fun configure(socket: SSLSocket, adb: Boolean) {
+        fun checkPairing() {
+            check(!raw.isClosed && store.pairingRevision() == revision && store.pairedPeer() == peer)
+            certificate.checkValidity()
+        }
+
+        fun serve(handle: (Request) -> SessionState) {
+            while (true) {
+                val decoded = readRequest(input, profile.attachment)
+                val request = if (profile.attachment && decoded.presentation != null && decoded.presentation.attachmentAttempt == null)
+                    decoded.copy(presentation = null) else decoded
+                if (profile.settings) AdbSetup.discardSettingsReport(input)
+                val report = if (profile.directAdb) AdbSetup.readReport(input, profile.pairing) else null
+                // Recheck the original pairing after the blocking read, immediately before dispatch.
+                checkPairing()
+                val state = handle(request)
+                writeState(output, state)
+                if (profile.directAdb) {
+                    checkPairing()
+                    AdbSetup.writeRequest(output, checkNotNull(adb).exchange(identity, raw.inetAddress, report), profile.pairing)
+                } else if (profile.settings) {
+                    AdbSetup.writeRequest(output, null)
+                }
+                if (!profile.persistent) break
+                // EOF between complete requests is a normal end of the session. A truncated
+                // request still fails in the existing decoder.
+                // Idle time between polls is not a blocked request. Keep the existing
+                // read deadline for handshake, first request and all in-progress frames.
+                socket.soTimeout = 0
+                input.mark(1)
+                if (input.read() == -1) break
+                input.reset()
+                socket.soTimeout = 4000
+            }
+        }
+
+        override fun close() = socket.close()
+    }
+
+    private class Profile(protocol: String?) {
+        val persistent = protocol == PERSISTENT || protocol == PERSISTENT_ADB
+        val attachment = persistent || protocol == ATTACHMENT || protocol == ATTACHMENT_ADB
+        val pairing = protocol == PERSISTENT_ADB || protocol == ATTACHMENT_ADB || protocol == AdbSetup.ALPN
+        val directAdb = pairing || protocol == AdbSetup.SWITCH_ALPN
+        val settings = protocol == AdbSetup.SETTINGS_ALPN
+    }
+
+    private fun configure(socket: SSLSocket, adb: Boolean, reuse: Boolean) {
         socket.soTimeout = 4000; socket.tcpNoDelay = true
         socket.enabledProtocols = socket.supportedProtocols.filter { it in listOf("TLSv1.3", "TLSv1.2") }.toTypedArray()
-        val withAdb = arrayOf(ATTACHMENT_ADB, ATTACHMENT, AdbSetup.ALPN, AdbSetup.SWITCH_ALPN, AdbSetup.SETTINGS_ALPN)
+        val profiles = buildList {
+            if (reuse && adb) add(PERSISTENT_ADB)
+            if (reuse) add(PERSISTENT)
+            if (adb) add(ATTACHMENT_ADB)
+            add(ATTACHMENT)
+            if (adb) {
+                add(AdbSetup.ALPN)
+                add(AdbSetup.SWITCH_ALPN)
+            }
+            if (adb || socket.useClientMode) add(AdbSetup.SETTINGS_ALPN)
+        }
         if (socket.useClientMode) {
             // Setup /1 exchanges empty fields with v0.4.3 without invoking either ADB callback.
             socket.sslParameters = socket.sslParameters.apply {
-                applicationProtocols = if (adb) withAdb else arrayOf(ATTACHMENT, AdbSetup.SETTINGS_ALPN)
+                applicationProtocols = profiles.toTypedArray()
             }
         } else {
-            val supported = if (adb) withAdb else arrayOf(ATTACHMENT)
             socket.setHandshakeApplicationProtocolSelector { _, offered ->
                 // Empty selects ordinary session control when the older client only offers ADB.
-                supported.firstOrNull { it in offered }.orEmpty()
+                profiles.firstOrNull { it in offered }.orEmpty()
             }
         }
     }

@@ -1,6 +1,7 @@
 package com.code2hack.eyeprojector.directrg
 
 import android.media.MediaCodec
+import android.net.Network
 import android.opengl.EGL14
 import android.os.SystemClock
 import android.view.Surface
@@ -9,11 +10,14 @@ import com.code2hack.eyeprojector.protocol.*
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.IOException
+import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -22,6 +26,270 @@ import org.junit.rules.TemporaryFolder
 /** Real owner, control reconciliation, media framing and decoder on modeled network/Android boundaries. */
 class PairedMediaRecoveryTest {
     @get:Rule val temporary = TemporaryFolder()
+    private val tick = TimeUnit.SECONDS.toNanos(1)
+
+    @Test fun wifiCallbackReportsEachReplacementOnceInEitherOrder() {
+        val changes = mutableListOf<Boolean>()
+        val callback = WifiRouteCallback { changes.add(it) }
+        val old = Network(1)
+        val next = Network(2)
+        val spare = Network(3)
+        callback.onAvailable(old)
+        callback.onAvailable(Network(1))
+        callback.onAvailable(spare)
+        callback.onLost(spare)
+        callback.onLost(spare)
+        callback.onAvailable(next)
+        assertEquals(listOf(false), changes)
+        callback.onLost(old)
+        callback.onLost(old)
+        callback.onAvailable(next)
+        assertEquals(listOf(false, true), changes)
+        callback.onLost(next)
+        assertEquals(listOf(false, true), changes)
+        callback.onAvailable(spare)
+        callback.onAvailable(spare)
+        assertEquals(listOf(false, true, true), changes)
+    }
+
+    @Test fun scheduledHeartbeatRecoversBlackholedMediaAfterWifiReturnsWhileSleeping() {
+        Fixture().use { f ->
+            val callback = WifiRouteCallback(f.owner::networkRestored)
+            val old = Network(1)
+            callback.onAvailable(old)
+            val first = f.attachment(1)
+            val original = f.owner.session!!
+            f.await("initial heartbeat") { first.frames().any { it.channel == Wire.PING } }
+            f.replyToProbe(first, original, 1)
+            f.sleep()
+            f.await("original sleep reported") { !f.power(first).interactive }
+            f.online = false
+            callback.onLost(old)
+            f.await("paired transport failed") { f.unavailable.get() > 0 }
+            f.online = true
+            callback.onAvailable(Network(2))
+            // The original socket accepts every write indefinitely. Only the replacement responds.
+            val next = f.attachment(2)
+            assertEquals(first.attachment().copy(attempt = 2), next.attachment())
+            assertTrue(first.isClosed)
+            assertFalse(f.power(next).interactive)
+            assertEquals(1, f.wakes.get())
+            assertEquals(2, f.peers.size)
+        }
+    }
+
+    @Test fun nativeWakeRechecksRetainedMediaAndIgnoresPongsFromBeforeSuspend() {
+        Fixture().use { f ->
+            val first = f.attachment(1)
+            val original = f.owner.session!!
+            f.quietTimer(original, first)
+            val size = Geometry(480, 640)
+            f.video(first, size, f.power(first).revision)
+            f.await("decoded before sleep") { original.projectedVideoReady() }
+            f.sleep()
+            val before = SystemClock.elapsedRealtimeNanos()
+            original.heartbeat(elapsedNs = before)
+            val oldPing = first.frames().last { it.channel == Wire.PING }.stamp
+            f.online = false
+            f.await("paired STATUS failed") { f.unavailable.get() > 0 }
+
+            f.awake = true
+            f.online = true
+            f.owner.powerChanged(true)
+            val resumed = before + 30 * tick
+            original.heartbeat(elapsedNs = resumed)
+            original.receive(Frame(Wire.PONG, oldPing))
+            original.heartbeat(elapsedNs = resumed + tick)
+            assertTrue(original.transportActive())
+            // A second timer gap must not start another ten-probe sequence.
+            original.heartbeat(elapsedNs = resumed + 5 * tick)
+            assertFalse(original.transportActive())
+            val replacement = f.attachment(2)
+            assertTrue(first.isClosed)
+            assertEquals(first.attachment().copy(attempt = 2), replacement.attachment())
+            assertFalse(original.navigate(Navigation.HOME))
+            assertEquals(1, f.wakes.get())
+            f.installCodec()
+            f.video(replacement, size, f.power(replacement).revision)
+            f.await("fresh frame on the same workspace") { f.owner.session?.projectedVideoReady() == true }
+            assertEquals(2, f.peers.size)
+        }
+    }
+
+    @Test fun nativeWakeInterruptsStatusThatSpannedSuspendBeforeMediaTimesOut() {
+        Fixture().use { f ->
+            val first = f.attachment(1)
+            val original = f.owner.session!!
+            f.quietTimer(original, first)
+            f.replyToProbe(first, original, 1)
+            val opened = CountDownLatch(1)
+            val interrupted = CountDownLatch(1)
+            f.blockStatus.set { register ->
+                register(object : Socket() { override fun close() { interrupted.countDown() } })
+                opened.countDown()
+                check(interrupted.await(3, TimeUnit.SECONDS))
+                SessionState("old", SessionPhase.INACTIVE)
+            }
+            f.sleep()
+            assertTrue(opened.await(3, TimeUnit.SECONDS))
+            val now = SystemClock.elapsedRealtimeNanos()
+            val oldReplies = f.statusReplies.get()
+            try {
+                SystemClock.elapsedNs = now + 30 * tick
+                f.awake = true
+                f.owner.powerChanged(true)
+                assertTrue(interrupted.await(1, TimeUnit.SECONDS))
+                f.await("new authenticated STATUS") { f.statusReplies.get() > oldReplies }
+                assertSame(original, f.owner.session)
+                assertTrue(original.transportActive())
+            } finally { SystemClock.elapsedNs = null }
+        }
+    }
+
+    @Test fun sleepingAndStaticMediaThatAnswersAfterReturnKeepsTheOriginalSocket() {
+        Fixture().use { f ->
+            val callback = WifiRouteCallback(f.owner::networkRestored)
+            val old = Network(1)
+            callback.onAvailable(old)
+            val peer = f.attachment(1)
+            val original = f.owner.session!!
+            f.quietTimer(original, peer)
+            f.replyToProbe(peer, original, 1)
+            f.sleep()
+            callback.onAvailable(Network(2))
+            callback.onLost(old)
+            val now = SystemClock.elapsedRealtimeNanos() + 30 * tick
+            original.heartbeat(elapsedNs = now)
+            original.heartbeat(elapsedNs = now + tick)
+            f.replyToProbe(peer, original, 2)
+            assertFalse(f.power(peer).interactive)
+            assertEquals(1, f.wakes.get())
+            f.awake = true
+            f.owner.powerChanged(true)
+            f.owner.powerChanged(true)
+            original.heartbeat(elapsedNs = now + 2 * tick)
+            f.replyToProbe(peer, original, 3)
+            f.video(peer, Geometry(480, 640), f.power(peer).revision)
+            f.await("fresh frame on original socket") { original.projectedVideoReady() }
+            repeat(3) { i ->
+                original.heartbeat(elapsedNs = now + (i + 3) * tick)
+                f.replyToProbe(peer, original, (i + 4).toLong())
+            }
+            assertSame(original, f.owner.session)
+            assertEquals(1, f.peers.size)
+            assertEquals(1, f.wakes.get())
+        }
+    }
+
+    @Test fun overlappingWifiHandoverReobservesEvenWithOldStatusBlockedAndNoNativeWake() {
+        Fixture().use { f ->
+            val callback = WifiRouteCallback(f.owner::networkRestored)
+            val old = Network(1)
+            callback.onAvailable(old)
+            val first = f.attachment(1)
+            val original = f.owner.session!!
+            f.quietTimer(original, first)
+            f.replyToProbe(first, original, 1)
+            f.sleep()
+            val entered = CountDownLatch(1)
+            val interrupted = CountDownLatch(1)
+            f.blockStatus.set { opened ->
+                opened(object : Socket() { override fun close() { interrupted.countDown() } })
+                entered.countDown()
+                check(interrupted.await(3, TimeUnit.SECONDS))
+                // This reply belongs to the old route, including an obsolete wake request.
+                SessionState("obsolete", SessionPhase.STREAMING,
+                    activation = ActivationReply(ActivationDirective("obsolete-H", true, 9, "obsolete")))
+            }
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            // Keep the heartbeat continuous so only the Wi-Fi callback can start the short check.
+            val now = SystemClock.elapsedRealtimeNanos()
+            original.heartbeat(elapsedNs = now)
+            f.replyToProbe(first, original, 2)
+            callback.onAvailable(Network(2))
+            callback.onLost(old)
+            assertTrue(interrupted.await(1, TimeUnit.SECONDS))
+            original.heartbeat(elapsedNs = now + tick)
+            original.heartbeat(elapsedNs = now + 2 * tick)
+            original.heartbeat(elapsedNs = now + 3 * tick)
+            val next = f.attachment(2)
+            assertEquals(first.attachment().copy(attempt = 2), next.attachment())
+            assertFalse(f.power(next).interactive)
+            assertEquals("H", f.store.directive?.activationId)
+            assertEquals(1, f.wakes.get())
+            assertEquals(2, f.peers.size)
+            f.wakeRevision = 2
+            f.await("new authenticated pending Lock/Wake observed") { f.wakes.get() == 2 }
+        }
+    }
+
+    @Test fun stopDuringRecoverySuppressesLateStatusAndNetworkReturn() {
+        Fixture().use { f ->
+            val first = f.attachment(1)
+            val original = f.owner.session!!
+            f.quietTimer(original, first)
+            f.replyToProbe(first, original, 1)
+            f.sleep()
+            f.online = false
+            f.owner.networkRestored(routeChanged = true)
+            val now = SystemClock.elapsedRealtimeNanos()
+            repeat(3) { original.heartbeat(elapsedNs = now + it * tick) }
+            f.await("stalled session retired") { f.owner.session == null }
+            f.owner.disconnect(scope = f.scope, activationId = "H")
+            f.online = true
+            f.owner.networkRestored(routeChanged = true)
+            f.await("offline Stop reconciled") { "H" !in f.store.state.pendingCancel }
+            f.await("peer offered a new epoch") {
+                f.epoch = "after-stop"
+                f.owner.snapshot().peer?.epoch == "after-stop"
+            }
+            assertNull(f.owner.session)
+            assertEquals(1, f.peers.size)
+            assertEquals(1, f.wakes.get())
+            assertTrue(first.isClosed)
+        }
+    }
+
+    @Test fun delayedConnectCannotSendAnAttachmentAfterItsRouteWasReplaced() {
+        val opening = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        Fixture(initialConnect = {
+            opening.countDown()
+            check(release.await(5, TimeUnit.SECONDS))
+        }).use { f ->
+            try {
+                f.await("old media connect started") { opening.count == 0L }
+                val old = f.owner.session!!
+                f.owner.networkRestored(routeChanged = true)
+                val replacement = f.attachment(2)
+                assertFalse(old.transportActive())
+                assertEquals(2L, replacement.attachment().attempt)
+                assertEquals("retained", replacement.attachment().ownerEpoch)
+                assertTrue(f.power(replacement).interactive)
+                release.countDown()
+                f.await("late socket closed") { f.peers.first().isClosed }
+                assertTrue(runCatching { f.peers.first().request() }.isFailure)
+                assertEquals(2, f.peers.size)
+                assertEquals(1, f.wakes.get())
+            } finally { release.countDown() }
+        }
+    }
+
+    @Test fun unansweredStartupRetainsTenProbesEvenAfterScreenOn() {
+        Fixture().use { f ->
+            val peer = f.attachment(1)
+            val source = f.owner.session!!
+            f.quietTimer(source, peer)
+            f.sleep()
+            f.awake = true
+            f.owner.powerChanged(true)
+            val now = SystemClock.elapsedRealtimeNanos() + 10 * tick
+            repeat(10) { source.heartbeat(elapsedNs = now + it * tick) }
+            assertTrue(source.transportActive())
+            source.heartbeat(elapsedNs = now + 10 * tick)
+            assertFalse(source.transportActive())
+        }
+    }
 
     @Test fun mediaOperationFollowsNegotiatedSupportForEachCurrentPeer() {
         Fixture(initialSupport = false, initialPhase = SessionPhase.AVAILABLE).use { f ->
@@ -143,6 +411,24 @@ class PairedMediaRecoveryTest {
         }
     }
 
+    @Test fun phoneProcessRebaseStaysAsleepUntilFreshWake() {
+        Fixture().use { f ->
+            val old = f.attachment(1)
+            f.sleep()
+            val rebase = WakeRevision.nextBase(f.wakeRevision)
+            f.wakeRevision = rebase
+            f.await("rebased demand received") { f.owner.snapshot().peer?.activation?.directive?.wakeRevision == rebase }
+            assertEquals(1, f.wakes.get())
+            old.close()
+            f.await("old media released") { f.owner.session == null }
+            val replacement = f.attachment(2)
+            assertFalse(f.power(replacement).interactive)
+            assertEquals(1, f.wakes.get())
+            f.wakeRevision = rebase + 1
+            f.await("explicit wake after clean rebase") { f.wakes.get() == 2 }
+        }
+    }
+
     @Test fun cleanEndWaitsForAuthoritativeFreshOwnerAndDoesNotWakeSameDemand() {
         Fixture().use { f ->
             val old = f.attachment(1)
@@ -250,6 +536,7 @@ class PairedMediaRecoveryTest {
     private inner class Fixture(
         initialSupport: Boolean = true,
         initialPhase: SessionPhase = SessionPhase.STREAMING,
+        initialConnect: () -> Unit = {},
     ) : AutoCloseable {
         val journal = temporary.newFolder().resolve("receiver.properties")
         val store = ReceiverActivationStore(journal)
@@ -261,6 +548,8 @@ class PairedMediaRecoveryTest {
         val inputs = AtomicInteger()
         val wakes = AtomicInteger()
         val configs = AtomicInteger()
+        val blockStatus = AtomicReference<(((Socket) -> Unit) -> SessionState)?>(null)
+        @Volatile var wakeRevision = 1L
         private val delivery = LinkedBlockingQueue<() -> Unit>()
         @Volatile var online = true
         @Volatile var refuseNext = false
@@ -280,18 +569,20 @@ class PairedMediaRecoveryTest {
                 { delivery.add(it) }, {}, {}, { _, _ -> inputs.incrementAndGet() },
                 feature = store, wake = { wakes.incrementAndGet() },
                 clientFactory = { state, unavailableCallback ->
-                    PairedSessionClient(temporary.newFolder(), state, unavailableCallback, { request, _ ->
+                    PairedSessionClient(temporary.newFolder(), state, unavailableCallback, { request, opened ->
                         commands.add(request)
                         if (!online) {
                             unavailable.incrementAndGet()
                             throw IOException("Modeled hotspot loss")
                         }
                         val ownerEpoch = epoch
-                        if (request.operation == SessionControl.Operation.STATUS &&
-                            request.cancelTrigger == null && request.cancelActivation == null) statusReplies.incrementAndGet()
-                        SessionState(ownerEpoch, phase, receipt = AttemptReceipt(request.startEpoch, ownerEpoch,
+                        val status = request.operation == SessionControl.Operation.STATUS &&
+                            request.cancelTrigger == null && request.cancelActivation == null
+                        if (status) statusReplies.incrementAndGet()
+                        val delayed = if (status) blockStatus.getAndSet(null) else null
+                        delayed?.invoke(opened) ?: SessionState(ownerEpoch, phase, receipt = AttemptReceipt(request.startEpoch, ownerEpoch,
                             AttemptDisposition.OBSERVED), activation = ActivationReply(
-                            ActivationDirective("H", true, 1, ownerEpoch),
+                            ActivationDirective("H", true, wakeRevision, ownerEpoch),
                             (request.intent?.triggerId ?: request.cancelTrigger?.triggerId)?.let {
                                 TriggerReceipt(it, "H", if (request.cancelTrigger == null) TriggerDisposition.MAPPED else TriggerDisposition.CANCELED)
                             }, request.cancelActivation?.activationId), supportsStreamAttachment = supportsStreamAttachment)
@@ -299,6 +590,7 @@ class PairedMediaRecoveryTest {
                 }, interactiveState = { awake }, connectMedia = {
                     Peer(setupTimeoutMs = 1000).also { peer ->
                         peers.add(peer)
+                        if (peers.size == 1) initialConnect()
                         if (refuseNext) { refuseNext = false; peer.close() }
                         else peer.offer(bytes(Wire::writeWelcome))
                     }
@@ -375,7 +667,10 @@ class PairedMediaRecoveryTest {
         fun stopAnswering(source: ProjectionSession) {
             val tick = 1_000_000_000L
             val now = SystemClock.elapsedRealtimeNanos() + 10 * tick
-            for (i in 0..10) source.heartbeat(elapsedNs = now + i * tick)
+            for (i in 0..10) {
+                if (!source.transportActive()) break
+                source.heartbeat(elapsedNs = now + i * tick)
+            }
         }
 
         fun replyToProbe(peer: Peer, source: ProjectionSession, sequence: Long) {

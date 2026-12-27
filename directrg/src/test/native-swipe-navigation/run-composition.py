@@ -34,7 +34,9 @@ friends = ','.join(entry['path'] for entry in jars if entry['kind'] in ['host-ko
 java = str(Path(os.environ['JAVA_HOME']) / 'bin/java') if os.environ.get('JAVA_HOME') else shutil.which('java')
 # Every protocol DTO used by this closure is actual current source, preceding old cached Wire10.
 sources = sorted(f for f in protocol.glob('*.kt') if f.name not in
-                 ['LanPairing.kt', 'Tls.kt', 'PairingPanel.kt', 'PairingExchange.kt', 'PeerStore.kt'])
+                 ['LanPairing.kt', 'Tls.kt', 'PairingPanel.kt', 'PairingExchange.kt', 'PeerStore.kt', 'PeerProof.kt',
+                  'AndroidBluetoothWake.kt', 'BluetoothWakeButton.kt', 'BluetoothWakeChannel.kt',
+                  'BluetoothWakeClient.kt', 'BluetoothWakeServer.kt'])
 sources += [rgmain / (n + '.kt') for n in ['ProjectionSession', 'ReceiverSessionOwner', 'AnchorFeedbackUi', 'AnchorHeldIndicator',
             'RetainedVideoOutput', 'SurfaceDecoder']]
 sources += [f for f in sorted((root / 'directrg/src/test/kotlin/android').rglob('*.kt'))

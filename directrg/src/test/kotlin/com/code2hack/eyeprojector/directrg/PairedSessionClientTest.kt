@@ -1,5 +1,9 @@
 package com.code2hack.eyeprojector.directrg
 
+import com.code2hack.eyeprojector.protocol.ActivationDirective
+import com.code2hack.eyeprojector.protocol.ActivationReply
+import com.code2hack.eyeprojector.protocol.TriggerDisposition
+import com.code2hack.eyeprojector.protocol.TriggerReceipt
 import com.code2hack.eyeprojector.protocol.AttemptReceipt
 import com.code2hack.eyeprojector.protocol.AttemptDisposition
 import com.code2hack.eyeprojector.protocol.SessionControl
@@ -17,6 +21,93 @@ import java.util.concurrent.LinkedBlockingQueue
 
 /** Real client executor/cancellation with modeled network admission; TLS is tested in protocol. */
 class PairedSessionClientTest {
+    @Test fun reconciledScopeExitWaitsForItsActivationAcknowledgment() = controlLogs { logs ->
+        val directory = java.nio.file.Files.createTempDirectory("reconciled-exit").toFile()
+        val store = ReceiverActivationStore(directory.resolve("feature"))
+        val original = ReceiverLaunchScope("original", "first", 1)
+        val current = ReceiverLaunchScope("current", "second", 2)
+        store.startIncarnation()
+        store.launch(original, store.newAdmission())
+        val first = store.intent()!!.triggerId
+        store.launch(current, store.newAdmission())
+        val second = store.intent()!!.triggerId
+        val directive = ActivationDirective("H", true, 1, "owner")
+        store.accept(ActivationReply(directive, TriggerReceipt(second, "H", TriggerDisposition.MAPPED)))
+        val newer = directive.copy(wakeRevision = 2)
+        assertTrue(store.acceptStreamWake(newer, "owner"))
+        store.accept(ActivationReply(directive, TriggerReceipt(first, "H", TriggerDisposition.MAPPED)))
+        assertEquals(newer, store.directive)
+        assertTrue(store.cancellationTargetsCurrent(original, null))
+        val completed = CountDownLatch(1)
+        val lost = CountDownLatch(1)
+        val observed = CountDownLatch(1)
+        var allowAck = false
+        val client = PairedSessionClient(directory, { observed.countDown() }, {}, { request, _ ->
+            val cancel = request.cancelTrigger
+            when {
+                cancel != null -> SessionState("owner", SessionPhase.AVAILABLE, activation =
+                    ActivationReply(directive, TriggerReceipt(cancel.triggerId, null, TriggerDisposition.CANCELED)))
+                request.cancelActivation != null && !allowAck -> { lost.countDown(); null }
+                request.cancelActivation != null -> SessionState("owner", SessionPhase.STOPPING, activation =
+                    ActivationReply(directive.copy(desired = false), cancelAcknowledged = request.cancelActivation!!.activationId))
+                else -> SessionState("owner", SessionPhase.INACTIVE)
+            }
+        }, feature = store)
+        try {
+            client.disconnect(null, scope = original, activationId = null, complete = { completed.countDown() })
+            assertTrue(lost.await(2, TimeUnit.SECONDS))
+            assertTrue(store.pendingTriggers().isEmpty())
+            assertEquals(setOf("H"), store.state.pendingCancel)
+            assertFalse(completed.await(100, TimeUnit.MILLISECONDS))
+            allowAck = true
+            client.presentationChanged()
+            assertTrue(completed.await(2, TimeUnit.SECONDS))
+            assertTrue(store.state.pendingCancel.isEmpty())
+            // Reconciliation completes before poll() allocates the next admission.
+            // Wait for that admission before checking its final STOP in closeObserved.
+            assertTrue(observed.await(2, TimeUnit.SECONDS))
+        } finally { closeObserved(client, logs); directory.deleteRecursively() }
+    }
+
+    @Test fun networkReturnCoalescesQueuedPollsWithoutDiscardingTheOriginalStop() = controlLogs { logs ->
+        val directory = java.nio.file.Files.createTempDirectory("paired-reobserve-stop-").toFile()
+        val feature = ReceiverActivationStore(directory.resolve("feature"))
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        val observed = CountDownLatch(1)
+        val status = java.util.concurrent.atomic.AtomicInteger()
+        val client = PairedSessionClient(directory, { observed.countDown() }, {}, { request, opened ->
+            when (request.operation) {
+                SessionControl.Operation.RENDERED -> {
+                    opened(Socket())
+                    started.countDown()
+                    check(release.await(3, TimeUnit.SECONDS))
+                }
+                SessionControl.Operation.STOP -> if (request.epoch == "original") stopped.countDown()
+                SessionControl.Operation.STATUS -> status.incrementAndGet()
+                else -> Unit
+            }
+            SessionState("original", SessionPhase.INACTIVE)
+        }, feature = feature)
+        try {
+            client.command(SessionControl.Operation.RENDERED, "original")
+            assertTrue(started.await(2, TimeUnit.SECONDS))
+            client.disconnect("original")
+            repeat(20) {
+                client.connectivityReturned(routeChanged = true)
+                client.presentationChanged()
+            }
+            release.countDown()
+            assertTrue(stopped.await(2, TimeUnit.SECONDS))
+            assertTrue(observed.await(2, TimeUnit.SECONDS))
+            val executor = client.javaClass.getDeclaredField("executor").apply { isAccessible = true }
+                .get(client) as java.util.concurrent.ScheduledExecutorService
+            executor.submit {}.get(2, TimeUnit.SECONDS)
+            assertEquals(1, status.get())
+        } finally { release.countDown(); closeObserved(client, logs); directory.deleteRecursively() }
+    }
+
     @Test fun mediaLossFencesQueuedOwnerRepliesAndReobservesSameWorkspace() = controlLogs { logs ->
         val delivery = LinkedBlockingQueue<() -> Unit>()
         val reported = mutableListOf<SessionState>()
@@ -54,7 +145,7 @@ class PairedSessionClientTest {
         val old = ReceiverLaunchScope("old-scope", "old-T", 7)
         feature.launch(old, "old-admission"); feature.cancel(old, null)
         feature.accept(com.code2hack.eyeprojector.protocol.ActivationReply(trigger =
-            com.code2hack.eyeprojector.protocol.TriggerReceipt(old.trigger, null,
+            com.code2hack.eyeprojector.protocol.TriggerReceipt(feature.state.triggers.getValue(old.trigger).wireId, null,
                 com.code2hack.eyeprojector.protocol.TriggerDisposition.CANCELED)))
         val initial = CountDownLatch(1); val entered = CountDownLatch(1); val release = CountDownLatch(1)
         val requests = Collections.synchronizedList(mutableListOf<SessionControl.Request>())
@@ -96,7 +187,7 @@ class PairedSessionClientTest {
             val next = ReceiverLaunchScope("new-scope", "new-T", 8)
             feature.launch(old, "old-admission"); feature.cancel(old, null)
             feature.accept(com.code2hack.eyeprojector.protocol.ActivationReply(trigger =
-                com.code2hack.eyeprojector.protocol.TriggerReceipt(old.trigger, null,
+                com.code2hack.eyeprojector.protocol.TriggerReceipt(feature.state.triggers.getValue(old.trigger).wireId, null,
                     com.code2hack.eyeprojector.protocol.TriggerDisposition.CANCELED)))
             val initial = CountDownLatch(1); val entered = CountDownLatch(1); val release = CountDownLatch(1)
             val changed = CountDownLatch(1); val fresh = CountDownLatch(1)
@@ -117,7 +208,7 @@ class PairedSessionClientTest {
                     if (replacement == "close") client.close("S1")
                     changed.countDown()
                 }
-                val epoch = if (replacement == "epoch" && poll >= 2 || request.intent?.triggerId == next.trigger) "S2" else "S1"
+                val epoch = if (replacement == "epoch" && poll >= 2 || request.intent?.triggerId == feature.state.triggers[next.trigger]?.wireId && request.intent != null) "S2" else "S1"
                 SessionState(epoch, SessionPhase.AVAILABLE,
                     receipt = AttemptReceipt(request.startEpoch, epoch, AttemptDisposition.OBSERVED))
             }, feature = feature)
@@ -170,7 +261,7 @@ class PairedSessionClientTest {
                         receipt = AttemptReceipt(request.startEpoch, "S1", AttemptDisposition.OBSERVED))
                 }
                 else -> {
-                    val epoch = if (request.intent?.triggerId == second.trigger) "S2" else "S1"
+                    val epoch = if (request.intent?.triggerId == feature.state.triggers[second.trigger]?.wireId && request.intent != null) "S2" else "S1"
                     if (epoch == "S2") fresh.countDown()
                     SessionState(epoch, SessionPhase.AVAILABLE,
                         receipt = AttemptReceipt(request.startEpoch, epoch, AttemptDisposition.OBSERVED))
@@ -208,7 +299,7 @@ class PairedSessionClientTest {
             requests.add(request)
             if (request.cancelTrigger != null) SessionState("S2", SessionPhase.AVAILABLE,
                 activation = com.code2hack.eyeprojector.protocol.ActivationReply(trigger =
-                    com.code2hack.eyeprojector.protocol.TriggerReceipt(old.trigger, null,
+                    com.code2hack.eyeprojector.protocol.TriggerReceipt(feature.state.triggers.getValue(old.trigger).wireId, null,
                         com.code2hack.eyeprojector.protocol.TriggerDisposition.CANCELED)))
             else SessionState("S2", SessionPhase.AVAILABLE,
                 receipt = AttemptReceipt(request.startEpoch, "S2", AttemptDisposition.OBSERVED))

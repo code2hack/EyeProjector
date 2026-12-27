@@ -3,9 +3,13 @@ package com.code2hack.eyeprojector.protocol
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.Key
 import java.security.KeyStore
+import java.security.KeyStoreException
 import java.security.KeyStoreSpi
 import java.security.Provider
 import java.security.Security
@@ -17,13 +21,154 @@ import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.KeyManager
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.KeyManagerFactorySpi
+import javax.net.ssl.ManagerFactoryParameters
 import org.junit.Assert.*
 import org.junit.Test
 
 /** Synthetic directories and a delegating provider exercise the actual PeerStore monitor boundaries. */
 class PeerStoreConcurrencyTest {
+    @Test fun coldPairingProofAndConcurrentControlShareOneLoadPerPeer() = withDirectory { directory ->
+        val phone = PeerStore(File(directory, "phone"))
+        val glasses = PeerStore(File(directory, "glasses"))
+        val phoneCertificate = phone.ensureIdentity()
+        val glassesCertificate = glasses.ensureIdentity()
+        val alias = PeerStore(File(glasses.directory, "."))
+        ServerSocket(0, 4, InetAddress.getLoopbackAddress()).use { listener ->
+            listener.soTimeout = 5000
+            val endpoint = PeerEndpoint(listener.inetAddress.hostAddress, listener.localPort)
+            phone.remember(RememberedPeer(glassesCertificate, endpoint))
+            glasses.remember(RememberedPeer(phoneCertificate, endpoint))
+            withProvider { control ->
+                // The same startup sequence as LanPairing, with the first disk load deliberately paused.
+                val pairing = Task("pairing-startup") {
+                    glasses.ensureIdentity()
+                    glasses.identityId()
+                }
+                val proof = Task("wake-proof") { PeerProof.privateKey(alias) }
+                val server = Task("control-server") {
+                    repeat(4) {
+                        listener.accept().use { socket ->
+                            SessionControl.serve(phone.directory, socket) { request ->
+                                assertEquals(SessionControl.Operation.STATUS, request.operation)
+                                SessionState(request.epoch, SessionPhase.AVAILABLE)
+                            }
+                        }
+                    }
+                }
+                val clients = List(4) { index ->
+                    Task("control-$index") {
+                        val request = SessionControl.Request(SessionControl.Operation.STATUS, "status-$index")
+                        SessionControl.exchange(alias.directory, alias.pairedPeer()!!, request)
+                    }
+                }
+                val tasks = listOf(pairing, proof, server) + clients
+                control.pauseThread.set(pairing.thread)
+                pairing.start()
+                try {
+                    assertTrue(control.entered.await(5, TimeUnit.SECONDS))
+                    tasks.drop(1).forEach { it.start() }
+                    clients.forEach { assertTrue(it.started.await(5, TimeUnit.SECONDS)) }
+                    assertTrue(proof.started.await(5, TimeUnit.SECONDS))
+                    assertFalse(proof.finished.await(0, TimeUnit.SECONDS))
+                    control.release.countDown()
+                    assertEquals(PeerStore.fingerprint(glassesCertificate), pairing.result())
+                    assertSame(proof.result(), PeerProof.privateKey(glasses))
+                    clients.forEachIndexed { index, client ->
+                        assertEquals("status-$index", client.result().epoch)
+                    }
+                    server.result()
+                    assertSame(alias.keyManagers(), glasses.keyManagers())
+                    assertSame(glasses.pairedPeer(), alias.pairedPeer())
+                    assertEquals(2, control.diskLoads.get())
+                    assertEquals(2, control.managerInitializations.get())
+                    assertTrue(control.password.get()!!.all { it == '\u0000' })
+                } finally {
+                    control.release.countDown()
+                    listener.close()
+                    tasks.filter { it.thread.state != Thread.State.NEW }.forEach { it.join() }
+                }
+            }
+        }
+    }
+
+    @Test fun failedKeyManagerInitializationPublishesNothingAndCanRetry() = withDirectory { directory ->
+        val store = PeerStore(directory)
+        val certificate = store.ensureIdentity()
+        withProvider { control ->
+            control.observePasswordThread.set(Thread.currentThread())
+            control.failManager.set(true)
+            assertThrows(KeyStoreException::class.java) { Tls.context(directory) }
+            assertTrue(control.password.get()!!.all { it == '\u0000' })
+            assertEquals(certificate, store.identityCertificate())
+            val key = PeerProof.privateKey(store)
+            repeat(3) {
+                Tls.context(directory)
+                assertSame(key, PeerProof.privateKey(store))
+            }
+            assertEquals(2, control.diskLoads.get())
+            assertEquals(2, control.managerInitializations.get())
+            assertTrue(control.password.get()!!.all { it == '\u0000' })
+        }
+    }
+
+    @Test fun replacingEitherIdentityFileInvalidatesAllAliases() = withDirectory { directory ->
+        val local = PeerStore(File(directory, "local"))
+        val alias = PeerStore(File(local.directory, "."))
+        val replacement = PeerStore(File(directory, "replacement"))
+        val original = local.ensureIdentity()
+        val next = replacement.ensureIdentity()
+        val key = PeerProof.privateKey(local)
+        val managers = alias.keyManagers()
+        assertEquals(original, alias.identityCertificate())
+        val password = local.directory.resolve("password")
+        val changed = replacement.directory.resolve("password")
+        Files.setLastModifiedTime(changed.toPath(), Files.getLastModifiedTime(password.toPath()))
+        Files.move(changed.toPath(), password.toPath(), REPLACE_EXISTING)
+        assertThrows(java.io.IOException::class.java) { Tls.context(local.directory) }
+        Files.move(replacement.directory.resolve("identity.p12").toPath(),
+            local.directory.resolve("identity.p12").toPath(), REPLACE_EXISTING)
+        assertEquals(next, alias.identityCertificate())
+        assertNotSame(key, PeerProof.privateKey(local))
+        assertNotSame(managers, local.keyManagers())
+        assertSame(local.keyManagers(), alias.keyManagers())
+        assertTrue(local.directory.resolve("identity.p12").delete())
+        assertThrows(java.io.IOException::class.java) { PeerProof.privateKey(alias) }
+    }
+
+    @Test fun peerFileChangesAreVisibleAcrossAliasesWithoutRememberOrForget() = withDirectory { directory ->
+        val local = PeerStore(directory)
+        val alias = PeerStore(File(directory, "."))
+        val endpoint = PeerEndpoint("127.0.0.1", 28700)
+        val first = RememberedPeer(local.ensureIdentity(), endpoint)
+        val next = RememberedPeer(PeerStore(File(directory, "other")).ensureIdentity(), endpoint)
+        local.remember(first)
+        val file = directory.resolve("paired-peer.properties")
+        val cached = local.pairedPeer()!!
+        assertSame(cached, alias.pairedPeer())
+        val changed = directory.resolve("replacement")
+        changed.writeText(file.readText().replace(first.identityId, next.identityId))
+        Files.setLastModifiedTime(changed.toPath(), Files.getLastModifiedTime(file.toPath()))
+        Files.move(changed.toPath(), file.toPath(), REPLACE_EXISTING)
+        assertThrows(IllegalArgumentException::class.java) { alias.pairedPeer() }
+        file.writeText(file.readText().replace(next.identityId, first.identityId))
+        assertEquals(first.identityId, local.pairedPeer()!!.identityId)
+        assertTrue(file.delete())
+        assertNull(alias.pairedPeer())
+        local.remember(next)
+        assertEquals(next.identityId, alias.pairedPeer()!!.identityId)
+        val moved = endpoint.copy(pairingPort = 28701)
+        assertTrue(alias.updateEndpoint(next.identityId, moved))
+        assertEquals(moved, local.pairedPeer()!!.endpoint)
+        alias.forget()
+        assertNull(local.pairedPeer())
+    }
+
     @Test fun pausedIdentityLoadDoesNotBlockPeerReadsCancellationForgetOrCompletion() = withDirectory { directory ->
         val store = PeerStore(directory)
         val identity = store.ensureIdentity()
@@ -210,8 +355,12 @@ class PeerStoreConcurrencyTest {
         val release = CountDownLatch(1)
         val password = AtomicReference<CharArray>()
         val initializationLoads = AtomicInteger()
+        val diskLoads = AtomicInteger()
+        val managerInitializations = AtomicInteger()
+        val failManager = AtomicBoolean()
         fun beforeLoad(stream: InputStream?, suppliedPassword: CharArray?) {
             val current = Thread.currentThread()
+            if (stream != null) diskLoads.incrementAndGet()
             if (current in observedThreads && stream == null) initializationLoads.incrementAndGet()
             if (current == pauseThread.get() || current == observePasswordThread.get()) password.set(suppliedPassword)
             if (current == pauseThread.get()) {
@@ -224,11 +373,17 @@ class PeerStoreConcurrencyTest {
     private fun withProvider(block: (LoadControl) -> Unit) = synchronized(providerLock) {
         val providersBefore = Security.getProviders().toList()
         val original = KeyStore.getInstance("PKCS12").provider
+        val algorithm = KeyManagerFactory.getDefaultAlgorithm()
+        val managerProvider = KeyManagerFactory.getInstance(algorithm).provider
         val control = LoadControl()
         val provider = object : Provider("EyeProjectorPeerStoreTest", 1.0, "Test-only delegating PKCS12 load gate") {
             init {
                 putService(object : Service(this, "KeyStore", "PKCS12", DelegatingKeyStore::class.java.name, emptyList(), emptyMap()) {
                     override fun newInstance(constructorParameter: Any?): Any = DelegatingKeyStore(KeyStore.getInstance("PKCS12", original), control)
+                })
+                putService(object : Service(this, "KeyManagerFactory", algorithm, DelegatingManagers::class.java.name, emptyList(), emptyMap()) {
+                    override fun newInstance(constructorParameter: Any?): Any =
+                        DelegatingManagers(KeyManagerFactory.getInstance(algorithm, managerProvider), control)
                 })
             }
         }
@@ -239,6 +394,16 @@ class PeerStoreConcurrencyTest {
             check(Security.getProvider(provider.name) == null)
             assertEquals("provider list/order must be restored", providersBefore, Security.getProviders().toList())
         }
+    }
+
+    private class DelegatingManagers(private val delegate: KeyManagerFactory, private val control: LoadControl) : KeyManagerFactorySpi() {
+        override fun engineInit(store: KeyStore?, password: CharArray?) {
+            control.managerInitializations.incrementAndGet()
+            if (control.failManager.getAndSet(false)) throw KeyStoreException("Test initialization failure")
+            delegate.init(store, password)
+        }
+        override fun engineInit(parameters: ManagerFactoryParameters?) = delegate.init(parameters)
+        override fun engineGetKeyManagers(): Array<KeyManager> = delegate.keyManagers
     }
 
     private class DelegatingKeyStore(private val delegate: KeyStore, private val control: LoadControl) : KeyStoreSpi() {
