@@ -2,6 +2,7 @@ package com.code2hack.eyeprojector.directhost.activation
 
 import com.code2hack.eyeprojector.directhost.ProjectionContext
 import com.code2hack.eyeprojector.directhost.SessionController
+import com.code2hack.eyeprojector.directhost.history
 import com.code2hack.eyeprojector.protocol.*
 import java.util.UUID
 
@@ -46,7 +47,12 @@ internal class PhoneActivationEngine(
     val ready get() = handle?.let { local.state(it).phase == ActivationPhase.READY } == true
     private fun save(value: ActivationJournal) {
         try { write(value); journal = value }
-        catch (error: Exception) { journal = read(); throw error }
+        catch (error: Exception) {
+            // A failed return can follow publication. Complete this turn only if the durable
+            // journal confirms the exact transition, so a retry never issues a second wake.
+            journal = read()
+            if (journal != value) throw error
+        }
     }
     fun resolve(id: String) = journal.aliases[id] ?: id
     private fun retireLocal(id: String) {
@@ -60,11 +66,11 @@ internal class PhoneActivationEngine(
         val original = journal.aliases[id]
         if (original != null && (original != journal.current?.id || !desired)) return ActivationHandle(original, cause)
         if (desired) {
-            if (id != handle!!.id && original == null) save(journal.copy(aliases = journal.aliases + (id to handle!!.id)))
             val h = handle!!
+            val aliases = if (id != h.id && original == null) journal.aliases.history().withEntry(id, h.id) else journal.aliases
             val originalDemand = journal.current!!
             if (demandId != null && originalDemand.demandId != demandId) {
-                save(journal.copy(current = originalDemand.copy(goal = ActivationGoal.PROJECTED,
+                save(journal.copy(aliases = aliases, current = originalDemand.copy(goal = ActivationGoal.PROJECTED,
                     demandId = demandId, wakeRevision = originalDemand.wakeRevision + 1)))
                 presentation = null; demandPending = true
                 localAttempt?.let(local::awaitingPresentation)
@@ -72,13 +78,13 @@ internal class PhoneActivationEngine(
             // Weaker requests join the current PROJECTED demand; only a new wake after loss advances it.
             else if (!ready && !demandPending) {
                 val c = journal.current!!
-                save(journal.copy(current = c.copy(wakeRevision = c.wakeRevision + 1)))
+                save(journal.copy(aliases = aliases, current = c.copy(wakeRevision = c.wakeRevision + 1)))
                 presentation = null; demandPending = true
-            }
+            } else if (aliases !== journal.aliases) save(journal.copy(aliases = aliases))
             return h
         }
         save(journal.copy(current = DesiredActivation(id, goal = if (demandId == null) ActivationGoal.USABLE else ActivationGoal.PROJECTED,
-            demandId = demandId), aliases = journal.aliases + (id to id)))
+            demandId = demandId), aliases = journal.aliases.history().withEntry(id, id)))
         handle = local.restoreActivation(id, cause)
         localAttempt = null; presentation = null; inputPresentation = null; presentationRevision = -1; demandPending = true
         return handle!!
@@ -123,7 +129,7 @@ internal class PhoneActivationEngine(
         // Unknown remote T / arbitrary stale H cancellation never resolves against journal.current.
         val id = journal.aliases[requested] ?: initialOriginal ?: requested
         val c = journal.current
-        save(journal.copy(aliases = journal.aliases + (requested to id), canceled = journal.canceled + id,
+        save(journal.copy(aliases = journal.aliases.history().withEntry(requested, id), canceled = journal.canceled.withEntry(id),
             current = c?.takeIf { it.id == id }?.copy(desired = false) ?: c))
         retireLocal(id)
         cancelActualOwner()
@@ -199,18 +205,20 @@ internal class PhoneActivationEngine(
             // The paired reconciler sends T cancellation and then its H cancellation for one action.
             pendingConsumedControls.add(RemoteControlKey(RemoteControlKind.CANCEL_ACTIVATION, resolve(activation)))
         } }
-        var triggers = journal.triggers
+        var triggers = journal.triggers.history()
+        var consumed = journal.consumedControls
+        for (key in pendingConsumedControls) consumed = consumed.withEntry(key)
         for (key in pendingConsumedControls) when (key.kind) {
             RemoteControlKind.INTENT -> if (key.id !in triggers)
-                triggers = triggers + (key.id to TriggerBinding(null, pendingConsumedAdmissions[key.id].orEmpty(), canceled = true))
-            RemoteControlKind.CANCEL_TRIGGER -> triggers = triggers + (key.id to
+                triggers = triggers.withEntry(key.id, TriggerBinding(null, pendingConsumedAdmissions[key.id].orEmpty(), canceled = true))
+            RemoteControlKind.CANCEL_TRIGGER -> triggers = triggers.withEntry(key.id,
                 (triggers[key.id] ?: TriggerBinding(null, pendingConsumedAdmissions[key.id].orEmpty())).copy(canceled = true))
             else -> Unit
         }
-        val next = journal.copy(triggers = triggers, consumedControls = journal.consumedControls + pendingConsumedControls)
-        if (next != journal) save(next)
-        pendingConsumedControls.removeAll(journal.consumedControls)
-        pendingConsumedAdmissions.keys.removeAll(journal.triggers.keys)
+        if (triggers !== journal.triggers || consumed !== journal.consumedControls)
+            save(journal.copy(triggers = triggers, consumedControls = consumed))
+        pendingConsumedControls.clear()
+        pendingConsumedAdmissions.clear()
         val result = reply(core.state(), request.cancelTrigger?.triggerId ?: request.intent?.triggerId)
         return result.copy(activation = result.activation?.copy(cancelAcknowledged = request.cancelActivation?.activationId))
     }
@@ -229,9 +237,9 @@ internal class PhoneActivationEngine(
             // Original T and its mapped whole-H cancellation are one durable transition.
             val h = old?.activation
             val c = journal.current
-            save(journal.copy(triggers = journal.triggers + (cancel.triggerId to
+            save(journal.copy(triggers = journal.triggers.history().withEntry(cancel.triggerId,
                 (old ?: TriggerBinding(null, cancel.admissionId)).copy(canceled = true)),
-                canceled = journal.canceled + listOfNotNull(h),
+                canceled = if (h == null) journal.canceled else journal.canceled.withEntry(h),
                 current = c?.takeIf { it.id == h }?.copy(desired = false) ?: c))
             h?.let(::retireLocal)
             cancelActualOwner()
@@ -252,7 +260,7 @@ internal class PhoneActivationEngine(
                 val id = if (desired) handle!!.id else newId()
                 // H and T->H are ONE journal write. A crash cannot leave an orphan desired H.
                 save(journal.copy(current = if (desired) journal.current else DesiredActivation(id),
-                    triggers = journal.triggers + (incoming.triggerId to TriggerBinding(id, request.startEpoch))))
+                    triggers = journal.triggers.history().withEntry(incoming.triggerId, TriggerBinding(id, request.startEpoch))))
                 if (handle == null) handle = local.restoreActivation(id, ActivationCause.GLASSES_LAUNCH)
             }
         }
@@ -300,7 +308,7 @@ internal class PhoneActivationEngine(
             journal.attempts[actual.resourceOwner] == null) {
             val a = actual.resourceOwner
             save(journal.copy(current = c.copy(attempt = a, ownerEpoch = a),
-                attempts = journal.attempts + (a to FeatureAttempt(c.id, a))))
+                attempts = journal.attempts.history().withEntry(a, FeatureAttempt(c.id, a))))
             c = journal.current!!
         }
         if (c.attempt == null) {
@@ -308,7 +316,8 @@ internal class PhoneActivationEngine(
             setup()?.let { return }
             val a = newId()
             // Journal A->H before core admission; a crash between these writes can only retry this A.
-            save(journal.copy(current = c.copy(attempt = a), attempts = journal.attempts + (a to FeatureAttempt(c.id, actual.state.epoch))))
+            save(journal.copy(current = c.copy(attempt = a),
+                attempts = journal.attempts.history().withEntry(a, FeatureAttempt(c.id, actual.state.epoch))))
             c = journal.current!!
         }
         val a = c.attempt!!

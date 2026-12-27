@@ -169,6 +169,75 @@ class SessionAttemptStoreTest {
         assertEquals(1, starts)
     }
 
+    @Test fun pendingStopSurvivesLegacyUpgradeAndAnUncommittedTail() {
+        val file = directory.root.resolve("session-attempts.properties")
+        val legacy = """
+            owner=old
+            baseline=before
+            stopOwner=old
+            count=2
+            attempt.0.id=retired
+            attempt.0.baseline=earlier
+            attempt.0.canceled=true
+            attempt.0.retired=true
+            attempt.1.id=admission
+            attempt.1.baseline=before
+            attempt.1.owner=old
+        """.trimIndent()
+        file.writeText(legacy)
+        val store = SessionAttemptStore(file)
+        val original = store.read()
+        val stops = mutableListOf<String>()
+        val session = SessionController({}, { stops.add("old") }, initialPhase = SessionPhase.UNKNOWN,
+            initialCorrelation = original, retainCorrelation = store::write)
+        session.command(SessionControl.Request.observeAttempt("another"))
+        val base = directory.root.resolve(file.name + ".base")
+        val history = directory.root.resolve(file.name + ".history")
+        assertEquals(legacy, base.readText())
+        val before = history.length()
+        repeat(100) { session.state() }
+        assertEquals(before, history.length())
+        history.appendBytes(ByteArray(256) { 1 })
+        val reopened = SessionAttemptStore(file)
+        val restored = SessionController({}, { stops.add("old") }, initialPhase = SessionPhase.UNKNOWN,
+            initialCorrelation = reopened.read(), retainCorrelation = reopened::write)
+        restored.restore("old", "READY")
+        assertEquals(listOf("old"), stops)
+        restored.backend("old", "STOPPED")
+        val committed = SessionAttemptStore(file).read()
+        assertNull(committed.owner)
+        assertNull(committed.stopOwner)
+        assertEquals(3, committed.attempts.size)
+        assertTrue(committed.attempts.values.all { it.retired })
+        assertTrue(committed.attempts.getValue("retired").canceled)
+        assertTrue(history.length() < before + 256)
+        assertEquals(2, original.attempts.size)
+    }
+
+    @Test fun unknownCommitOutcomeRetriesCancellationWithoutDispatchingTwice() {
+        val file = directory.root.resolve("session-attempts.properties")
+        val store = SessionAttemptStore(file)
+        var fail = false
+        var stops = 0
+        val session = SessionController({}, { stops++ }, retainCorrelation = {
+            store.write(it)
+            if (fail) throw IOException("Uncertain result after commit")
+        })
+        val owner = session.start().epoch
+        session.backend(owner, "READY")
+        fail = true
+        val cancel = SessionControl.Request.cancelStart(owner, "proposal")
+        assertEquals(AttemptDisposition.RETRYABLE, session.command(cancel).receipt!!.disposition)
+        assertEquals(0, stops)
+        assertTrue(SessionAttemptStore(file).read().attempts.getValue("proposal").canceled)
+        val history = directory.root.resolve(file.name + ".history")
+        val before = history.length()
+        fail = false
+        assertEquals(AttemptDisposition.CANCEL_PENDING, session.command(cancel).receipt!!.disposition)
+        assertEquals(1, stops)
+        assertEquals(before, history.length())
+    }
+
     @Test fun correlationSurvivesPhoneProcessRestartUntilActualOwnerRelease() {
         restartCorrelation(false)
     }
