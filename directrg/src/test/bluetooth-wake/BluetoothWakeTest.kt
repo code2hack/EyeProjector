@@ -75,6 +75,10 @@ class BluetoothWakeTest {
             glasses.permitted = true
             glassesButton.permissionResult(glasses.requestCode)
             await { radio.listener != null }
+            grantPhone()
+        }
+
+        fun grantPhone() {
             phoneButton.performClick()
             assertEquals(listOf(Manifest.permission.BLUETOOTH_CONNECT), phone.requested)
             phone.permitted = true
@@ -119,6 +123,29 @@ class BluetoothWakeTest {
             receiver.close()
             owner.close()
         }
+    }
+
+    @Test fun adbSetupPreparesOnlyThePreviouslyFailedSelectedLinkWithoutWaking() = Pair().use { pair ->
+        pair.grantPhone()
+        pair.sender.prepareAfterAdbSetup()
+        assertEquals(0, pair.radio.connects.get())
+        pair.sender.update(pair.initial, pair.incarnation)
+        await { "CONNECT_FAILED" in Log.wake }
+        assertEquals(1, pair.radio.connects.get())
+        pair.glasses.permitted = true
+        pair.receiver.refresh()
+        await { pair.radio.listener != null }
+        pair.sender.prepareAfterAdbSetup()
+        await { Log.wake.count { it == "CONNECTED" } == 2 }
+        pair.sender.prepareAfterAdbSetup()
+        assertEquals(2, pair.radio.connects.get())
+        assertEquals(0, pair.radio.accessory.contacts)
+        assertTrue(pair.glasses.requested.isEmpty())
+        assertTrue(pair.glasses.launches.isEmpty())
+        assertTrue("BT_SENT" !in Log.wake)
+        pair.issue()
+        await { "BT_ACK" in Log.wake }
+        assertEquals(1, pair.glasses.launches.size)
     }
 
     @Test fun retainedSocketWakesOncePerDemandAndNeverTouchesTheOtherBond() = Pair().use { pair ->
